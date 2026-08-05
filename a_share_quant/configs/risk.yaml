@@ -1,0 +1,24 @@
+# 风控与仓位参数
+# 比例均使用小数表示：0.12 = 12%，0.80 = 80%。
+
+max_stock_position_pct: 0.12        # 单个普通个股建议仓位上限，占总资金比例。
+max_etf_position_pct: 0.30          # 单个 ETF 建议仓位上限，占总资金比例。
+max_single_stock_position_pct: 0.15 # 单只个股绝对仓位硬上限；任何策略都不能超过此值。
+max_total_position_strong: 0.80     # 强势市场下全部持仓总上限，占总资金比例。
+max_total_position_range: 0.60      # 震荡市场下全部持仓总上限，占总资金比例。
+max_total_position_weak: 0.30       # 弱势市场下全部持仓总上限，占总资金比例。
+
+# “今日可执行组合”风控。所有仓位参数均为总资金比例。
+portfolio_risk_per_trade_pct: 0.006       # 单笔最大计划亏损 0.6%；按买入价到止损位反推仓位。
+portfolio_max_industry_pct: 0.25          # 单一行业或 ETF 类别最高合计仓位 25%。
+portfolio_correlation_threshold: 0.75     # 最近 60 个交易日收益相关系数达到此值，视为高相关。
+portfolio_max_correlated_group_pct: 0.25  # 高相关标的合计最高仓位 25%。
+portfolio_min_confirming_periods: 2       # 至少需要 2 个报告周期同向，且必须包含有效日报触发。
+portfolio_position_tolerance_pct: 0.02    # 持仓与目标仓位相差不超过 2 个百分点时给出“持有”。
+portfolio_min_position_pct: 0.01          # 风控后低于 1% 的碎片仓位不纳入可执行组合。
+
+# 组合级优化参数。优化只决定候选优先级，绝不突破上面的仓位、行业和相关性硬限制。
+portfolio_optimizer_risk_aversion: 0.15          # 历史波动惩罚系数；越高越偏好低波动标的。
+portfolio_optimizer_uncertainty_penalty: 0.15    # 模型预测分歧惩罚系数；越高越少做不确定机会。
+portfolio_optimizer_correlation_penalty: 1.50    # 与已选标的相关性惩罚系数，防止组合看似分散但实际同涨同跌。
+portfolio_estimated_round_trip_cost_pct: 0.15    # 预估买卖双边交易成本，单位为百分数；0.15 表示约 0.15%。

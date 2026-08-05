@@ -1,0 +1,22 @@
+.DS_Store
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local virtual environments
+.venv/
+venv/
+env/
+a_share_quant/.venv/
+
+# Local/generated quant data and model artifacts
+a_share_quant/data/
+*.sqlite
+*.sqlite3
+*.db
+
+# Local environment files
+.env
+.env.*

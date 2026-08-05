@@ -1,0 +1,4658 @@
+import html
+import datetime as dt
+import hashlib
+from importlib import import_module, util
+import json
+import math
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import yaml
+import pandas as pd
+
+from scripts.update_universe_lists import classify_etf, classify_stock, write_markdown
+from src.backtest_engine import (
+    OUTCOME_LABELS,
+    backtest_analysis_payload,
+    backtest_dashboard_payload,
+    update_backtest_results,
+)
+from src.cycle_engine import (
+    active_cycle_manifest,
+    cycle_status_payload as cycle_engine_status_payload,
+    load_cycle_config,
+    run_cycle_training,
+    scan_cycle_predictions,
+    validate_cycle_training_config,
+)
+from src.historical_experiment import (
+    list_historical_experiments,
+    load_historical_experiment,
+    run_historical_experiment,
+    validate_historical_experiment_config,
+)
+from src.ml_engine import (
+    active_ml_manifest,
+    load_ml_config,
+    ml_status_payload as ml_engine_status_payload,
+    run_ml_training,
+    validate_ml_training_config,
+)
+from src.model_governance import evaluate_challenger_promotion, model_governance_payload
+from src.portfolio_engine import (
+    build_executable_portfolio,
+    delete_portfolio_holding,
+    ensure_portfolio_schema,
+    list_portfolio_holdings,
+    upsert_portfolio_holding,
+)
+from src.portfolio_validation import (
+    portfolio_validation_payload,
+    update_portfolio_validation,
+)
+from src.quant_app import (
+    DATABASE_DISPLAY_NAME,
+    DEFAULT_RECOMMENDATION_ALGORITHM,
+    DEFAULT_REPORT_TITLE,
+    PLATFORM_NAME,
+    QuantApp,
+    _configured_pool_path,
+    _normalize_algorithm_key,
+    _report_date_window,
+)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DB_PATH = ROOT / "data" / "quant_data.sqlite"
+BACKTEST_LOCK = threading.Lock()
+REPORT_SYNC_LOCK = threading.Lock()
+REPORT_BATCH_LOCK = threading.Lock()
+POOL_WRITE_LOCK = threading.Lock()
+DATA_UPDATE_LOCK = threading.Lock()
+DATA_UPDATE_STATE_LOCK = threading.Lock()
+TASK_HISTORY_LOCK = threading.Lock()
+DATA_UPDATE_STATE = {
+    "running": False,
+    "command": None,
+    "trigger": None,
+    "requested_at": None,
+    "started_at": None,
+    "completed_at": None,
+    "last_success_at": None,
+    "last_error": None,
+    "waiting_manual": 0,
+}
+DATA_UPDATE_SCHEDULER_STOP = threading.Event()
+HISTORICAL_EXPERIMENT_RUN_LOCK = threading.Lock()
+HISTORICAL_EXPERIMENT_STATE_LOCK = threading.Lock()
+HISTORICAL_EXPERIMENT_STATE = {
+    "running": False,
+    "phase": "idle",
+    "message": "尚未启动历史随机截点盲测",
+    "percent": 0.0,
+    "started_at": None,
+    "completed_at": None,
+    "experiment_id": None,
+    "output_dir": None,
+    "error": None,
+    "config": None,
+    "result": None,
+}
+ML_TRAINING_RUN_LOCK = threading.Lock()
+ML_TRAINING_STATE_LOCK = threading.Lock()
+ML_TRAINING_STATE = {
+    "running": False,
+    "phase": "idle",
+    "message": "尚未启动机器学习训练",
+    "percent": 0.0,
+    "started_at": None,
+    "completed_at": None,
+    "training_run_id": None,
+    "output_dir": None,
+    "error": None,
+    "config": None,
+    "result": None,
+    "automatic": False,
+}
+CYCLE_TRAINING_RUN_LOCK = threading.Lock()
+CYCLE_TRAINING_STATE_LOCK = threading.Lock()
+CYCLE_TRAINING_STATE = {
+    "running": False,
+    "phase": "idle",
+    "message": "尚未启动周期顶底训练",
+    "percent": 0.0,
+    "started_at": None,
+    "completed_at": None,
+    "training_run_id": None,
+    "output_dir": None,
+    "error": None,
+    "config": None,
+    "result": None,
+}
+PROJECT_PYTHON = ROOT / ".venv" / "bin" / "python"
+PYTHON = PROJECT_PYTHON if PROJECT_PYTHON.exists() else Path(sys.executable)
+COMMANDS = {
+    "update_all_data": [str(PYTHON), "-B", str(ROOT / "scripts" / "update_all_data.py")],
+    "update_history_cache": [str(PYTHON), "-B", str(ROOT / "scripts" / "update_history_cache.py")],
+    "run_daily": [str(PYTHON), "-B", str(ROOT / "scripts" / "run_daily.py")],
+    "run_weekly": [str(PYTHON), "-B", str(ROOT / "scripts" / "run_weekly.py")],
+    "run_monthly": [str(PYTHON), "-B", str(ROOT / "scripts" / "run_monthly.py")],
+    "test_vnpy": [str(PYTHON), "-B", str(ROOT / "scripts" / "test_vnpy_deploy.py")],
+    "test_gateway": [str(PYTHON), "-B", str(ROOT / "scripts" / "test_vnpy_gateway.py")],
+}
+COMMAND_LABELS = {
+    "update_all_data": "一键更新全部数据",
+    "update_history_cache": "更新历史缓存",
+    "run_daily": "生成日报",
+    "run_weekly": "生成周报",
+    "run_monthly": "生成月报",
+    "run_all_reports": "一键生成所有报告",
+    "test_vnpy": "测试 vn.py 部署",
+    "test_gateway": "测试网关安装",
+}
+GATEWAY_CANDIDATES = [
+    ("vnpy_okx", "OkxGateway", "OKX", "本地已验证：可注册到MainEngine；需要OKX账号才能连接实盘行情/交易"),
+    ("vnpy_xtp", "XtpGateway", "XTP", "A股股票/ETF网关；本机安装失败，缺少XTP原生SDK库xtpquoteapi"),
+    ("vnpy_ctp", "CtpGateway", "CTP", "期货网关；不是A股股票/ETF网关"),
+]
+REPORT_COMMANDS = {"run_daily", "run_weekly", "run_monthly"}
+VALID_SCOPES = {"all", "sh", "cyb", "kcb"}
+REPORT_SCOPES = ("all", "sh", "cyb", "kcb")
+BATCH_REPORT_SCOPES = ("all",)
+REPORT_SCOPE_LABELS = {
+    "all": "全部",
+    "sh": "沪深股市",
+    "cyb": "创业板",
+    "kcb": "科创板",
+}
+REPORT_PERIOD_LABELS = {"daily": "日报", "weekly": "周报", "monthly": "月报"}
+REPORT_PERIODS = tuple(REPORT_PERIOD_LABELS)
+MARKDOWN_CATEGORIES = (
+    ("all", "全部文档"),
+    ("training", "训练报告"),
+    ("historical", "历史盲测报告"),
+    ("data_signal", "数据信号报告"),
+    ("daily", "日报"),
+    ("weekly", "周报"),
+    ("monthly", "月报"),
+    ("guide", "说明文档"),
+    ("other", "其他"),
+)
+ASSET_TYPE_LABELS = {"stock": "个股", "etf": "ETF"}
+SIGNAL_TYPE_LABELS = {
+    "buy_watch": "买入观察",
+    "watch": "观察",
+    "grid_watch": "网格观察",
+    "cycle_bottom_opportunity": "周期底部机会",
+    "cycle_top_risk": "周期顶部风险",
+}
+STRATEGY_LABELS = {
+    "trend_following": "趋势跟随",
+    "mean_reversion": "均值回归/低吸",
+    "stock_observation": "个股观察",
+    "grid": "ETF 网格",
+    "etf_rotation": "ETF 轮动",
+    "etf_rotation_spot_fallback": "ETF 实时轮动观察",
+    "daily_trigger": "日报趋势触发",
+    "daily_low_buy": "日报低吸",
+    "daily_etf_trigger": "日报 ETF 触发",
+    "weekly_trend_continuation": "周报趋势延续",
+    "weekly_etf_rotation": "周报 ETF 轮动",
+    "monthly_core_allocation": "月报核心配置",
+    "monthly_etf_allocation": "月报 ETF 配置",
+    "cycle_short_bottom": "短周期底部机会",
+    "cycle_medium_bottom": "中线周周期底部机会",
+    "cycle_long_bottom": "长周期底部机会",
+    "cycle_short_top": "短周期顶部风险",
+    "cycle_medium_top": "中线周周期顶部风险",
+    "cycle_long_top": "长周期顶部风险",
+}
+RECOMMENDATION_VOLUME_COLUMNS = {
+    "data_trade_date": "TEXT",
+    "daily_volume": "REAL",
+    "daily_amount": "REAL",
+    "volume_ratio_5": "REAL",
+    "volume_ratio_20": "REAL",
+    "amount_ratio_5": "REAL",
+    "amount_ratio_20": "REAL",
+    "turnover_rate": "REAL",
+    "volume_strength": "REAL",
+    "volume_score": "REAL NOT NULL DEFAULT 0",
+    "volume_state": "TEXT",
+    "cycle_used": "INTEGER NOT NULL DEFAULT 0",
+    "cycle_key": "TEXT",
+    "cycle_label": "TEXT",
+    "cycle_signal": "TEXT",
+    "cycle_model_key": "TEXT",
+    "cycle_model_label": "TEXT",
+    "cycle_training_run_id": "TEXT",
+    "cycle_top_probability": "REAL",
+    "cycle_bottom_probability": "REAL",
+    "cycle_rule_top_probability": "REAL",
+    "cycle_rule_bottom_probability": "REAL",
+    "cycle_quality_score": "REAL",
+    "cycle_confidence": "REAL",
+    "cycle_explanation": "TEXT",
+}
+MARKDOWN_IGNORE_PARTS = {".git", ".venv", ".pytest_cache", "__pycache__"}
+CONFIG_PATHS = {
+    "data": ROOT / "configs" / "data.yaml",
+    "strategy": ROOT / "configs" / "strategy.yaml",
+    "risk": ROOT / "configs" / "risk.yaml",
+    "report": ROOT / "configs" / "report.yaml",
+}
+CONFIG_LABELS = {
+    "data": "数据与股票池参数",
+    "strategy": "策略参数",
+    "risk": "风控参数",
+    "report": "报告与日期窗口参数",
+}
+
+POOL_ASSETS = {
+    "stock": {
+        "label": "个股",
+        "config_key": "stock_pool_file",
+        "default_path": "lists/stocks.csv",
+        "spot_path": "data/cache/spot/stock_zh_a_spot_em.csv",
+        "spot_table": "stock_spot",
+        "pool_table": "stock_list",
+        "columns": [
+            "code", "name", "enabled", "market_cap", "float_market_cap", "amount",
+            "price", "pct_change", "industry", "category", "note", "manual_added",
+        ],
+    },
+    "etf": {
+        "label": "ETF",
+        "config_key": "etf_pool_file",
+        "default_path": "lists/etfs.csv",
+        "spot_path": "data/cache/spot/fund_etf_spot_em.csv",
+        "spot_table": "etf_spot",
+        "pool_table": "etf_list",
+        "columns": [
+            "code", "name", "enabled", "type", "category", "tracking", "scale",
+            "amount", "price", "pct_change", "note", "manual_added",
+        ],
+    },
+}
+
+
+def load_config(root: Path = ROOT) -> dict:
+    with (root / "configs" / "data.yaml").open("r", encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+def config_bundle_payload() -> dict:
+    configs = {}
+    for key, path in CONFIG_PATHS.items():
+        configs[key] = {
+            "label": CONFIG_LABELS[key],
+            "path": path.relative_to(ROOT).as_posix(),
+            "content": path.read_text(encoding="utf-8") if path.exists() else "",
+        }
+    return {
+        "ok": True,
+        "loaded_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "configs": configs,
+        "pool_summary": pool_summary_payload(),
+    }
+
+
+def parse_config_texts(raw_configs: dict | None) -> tuple[dict[str, str], dict[str, dict]]:
+    supplied = raw_configs if isinstance(raw_configs, dict) else {}
+    texts: dict[str, str] = {}
+    parsed: dict[str, dict] = {}
+    errors = []
+    for key, path in CONFIG_PATHS.items():
+        content = supplied.get(key)
+        if content is None:
+            content = path.read_text(encoding="utf-8") if path.exists() else ""
+        if not isinstance(content, str):
+            errors.append(f"{CONFIG_LABELS[key]}：内容必须是 YAML 文本")
+            continue
+        if len(content.encode("utf-8")) > 2_000_000:
+            errors.append(f"{CONFIG_LABELS[key]}：文件过大")
+            continue
+        texts[key] = content
+        try:
+            value = yaml.safe_load(content) or {}
+        except yaml.YAMLError as exc:
+            errors.append(f"{CONFIG_LABELS[key]}：YAML 语法错误：{exc}")
+            continue
+        if not isinstance(value, dict):
+            errors.append(f"{CONFIG_LABELS[key]}：顶层必须是键值对")
+            continue
+        parsed[key] = value
+    if errors:
+        raise ValueError("\n".join(errors))
+    return texts, parsed
+
+
+def validate_config_values(parsed: dict[str, dict]) -> None:
+    errors = []
+    data_cfg = parsed.get("data", {})
+    risk_cfg = parsed.get("risk", {})
+    strategy_cfg = parsed.get("strategy", {})
+    report_cfg = parsed.get("report", {})
+
+    def number(value, label: str, minimum: float | None = None, maximum: float | None = None) -> float | None:
+        try:
+            result = float(value)
+        except Exception:
+            errors.append(f"{label}必须是数字")
+            return None
+        if minimum is not None and result < minimum:
+            errors.append(f"{label}不能小于 {minimum}")
+        if maximum is not None and result > maximum:
+            errors.append(f"{label}不能大于 {maximum}")
+        return result
+
+    number(data_cfg.get("capital", 0), "data.capital", minimum=1)
+    for key in ["min_market_cap", "min_float_market_cap", "min_daily_amount", "min_etf_amount", "min_history_days", "lookback_days"]:
+        if key in data_cfg:
+            number(data_cfg[key], f"data.{key}", minimum=0)
+    if "data_update_workers" in data_cfg:
+        number(data_cfg["data_update_workers"], "data.data_update_workers", minimum=1, maximum=32)
+    if "history_update_overlap_days" in data_cfg:
+        number(data_cfg["history_update_overlap_days"], "data.history_update_overlap_days", minimum=1, maximum=120)
+    if "history_start_date" in data_cfg:
+        try:
+            history_start = dt.date.fromisoformat(str(data_cfg["history_start_date"]))
+            if history_start > dt.date.today():
+                errors.append("data.history_start_date不能晚于今天")
+        except ValueError:
+            errors.append("data.history_start_date必须是 YYYY-MM-DD 格式日期")
+    if "history_request_retries" in data_cfg:
+        number(data_cfg["history_request_retries"], "data.history_request_retries", minimum=1, maximum=10)
+    if "history_retry_delay_seconds" in data_cfg:
+        number(data_cfg["history_retry_delay_seconds"], "data.history_retry_delay_seconds", minimum=0, maximum=30)
+    schedule_cfg = data_cfg.get("scheduled_full_update", {})
+    if not isinstance(schedule_cfg, dict):
+        errors.append("data.scheduled_full_update必须是键值对")
+    else:
+        schedule_times = schedule_cfg.get("times", [])
+        if not isinstance(schedule_times, list):
+            errors.append("data.scheduled_full_update.times必须是时间列表")
+        else:
+            for raw_time in schedule_times:
+                value = str(raw_time).strip()
+                match = re.fullmatch(r"(\d{2}):(\d{2})", value)
+                if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
+                    errors.append(f"data.scheduled_full_update.times包含无效时间：{value}")
+        timezone_name = str(schedule_cfg.get("timezone", "Asia/Shanghai")).strip()
+        try:
+            ZoneInfo(timezone_name)
+        except Exception:
+            errors.append(f"data.scheduled_full_update.timezone无效：{timezone_name}")
+    for key, default, label in [
+        ("stock_pool_file", "lists/stocks.csv", "个股池文件"),
+        ("etf_pool_file", "lists/etfs.csv", "ETF 池文件"),
+    ]:
+        path = _configured_pool_path(ROOT, data_cfg, key, default)
+        if not path.exists() or not path.is_file():
+            errors.append(f"data.{key}：{label}不存在：{path}")
+
+    for key, value in risk_cfg.items():
+        if key.endswith("_pct"):
+            number(value, f"risk.{key}", minimum=0, maximum=1)
+    if "portfolio_correlation_threshold" in risk_cfg:
+        number(
+            risk_cfg["portfolio_correlation_threshold"],
+            "risk.portfolio_correlation_threshold",
+            minimum=-1,
+            maximum=1,
+        )
+    if "portfolio_min_confirming_periods" in risk_cfg:
+        number(
+            risk_cfg["portfolio_min_confirming_periods"],
+            "risk.portfolio_min_confirming_periods",
+            minimum=1,
+            maximum=3,
+        )
+    for group in ["trend", "mean_reversion"]:
+        stop_value = strategy_cfg.get(group, {}).get("stop_loss_pct")
+        if stop_value is not None:
+            number(stop_value, f"strategy.{group}.stop_loss_pct", minimum=0.001, maximum=0.5)
+
+    period_rules = strategy_cfg.get("period_rules", {})
+    if not isinstance(period_rules, dict):
+        errors.append("strategy.period_rules必须是键值对")
+        period_rules = {}
+    period_rule_limits = {
+        "daily": {
+            "volume_score_weight": (0.0, 5.0),
+            "trigger_max_entry_gap_pct": (0.0, 0.30),
+            "trigger_max_stop_risk_pct": (0.01, 0.50),
+            "low_buy_max_invalid_gap_pct": (0.01, 0.50),
+            "low_buy_max_stop_risk_pct": (0.01, 0.50),
+            "etf_max_stop_risk_pct": (0.01, 0.50),
+        },
+        "weekly": {
+            "volume_score_weight": (0.0, 5.0),
+            "stock_max_stop_risk_pct": (0.01, 0.60),
+            "etf_max_stop_risk_pct": (0.01, 0.50),
+        },
+        "monthly": {
+            "volume_score_weight": (0.0, 5.0),
+            "stock_max_stop_risk_pct": (0.01, 0.80),
+            "etf_max_stop_risk_pct": (0.01, 0.60),
+        },
+    }
+    for period, limits in period_rule_limits.items():
+        cfg = period_rules.get(period, {})
+        if not isinstance(cfg, dict):
+            errors.append(f"strategy.period_rules.{period}必须是键值对")
+            continue
+        for key, (minimum, maximum) in limits.items():
+            if key in cfg:
+                number(cfg[key], f"strategy.period_rules.{period}.{key}", minimum=minimum, maximum=maximum)
+
+    ml_cfg = strategy_cfg.get("machine_learning", {})
+    if not isinstance(ml_cfg, dict):
+        errors.append("strategy.machine_learning必须是键值对")
+        ml_cfg = {}
+    supported_ml_models = {"random_forest", "extra_trees", "gradient_boosting", "xgboost"}
+    configured_models = ml_cfg.get("models", list(supported_ml_models))
+    if not isinstance(configured_models, list) or not configured_models:
+        errors.append("strategy.machine_learning.models至少需要一个模型")
+    elif any(str(model) not in supported_ml_models for model in configured_models):
+        errors.append("strategy.machine_learning.models包含不支持的模型")
+    configured_periods = ml_cfg.get("periods", ["daily", "weekly", "monthly"])
+    if not isinstance(configured_periods, list) or not configured_periods:
+        errors.append("strategy.machine_learning.periods至少需要一个周期")
+    elif any(str(period) not in {"daily", "weekly", "monthly"} for period in configured_periods):
+        errors.append("strategy.machine_learning.periods只支持daily/weekly/monthly")
+    for key, minimum, maximum in [
+        ("validation_folds", 1, 5),
+        ("validation_fraction", 0.05, 0.30),
+        ("max_training_rows", 5000, 500000),
+        ("max_validation_rows", 1000, 200000),
+        ("min_training_rows", 500, 500000),
+        ("min_outcome_samples", 100, 1000000),
+        ("retrain_min_new_results", 1, 1000000),
+        ("retrain_max_age_days", 1, 3650),
+        ("promotion_min_rank_ic", -1, 1),
+        ("promotion_min_auc", 0, 1),
+    ]:
+        if key in ml_cfg:
+            number(ml_cfg[key], f"strategy.machine_learning.{key}", minimum=minimum, maximum=maximum)
+
+    cycle_cfg = strategy_cfg.get("cycle_turning", {})
+    if not isinstance(cycle_cfg, dict):
+        errors.append("strategy.cycle_turning必须是键值对")
+    else:
+        try:
+            validate_cycle_training_config(cycle_cfg)
+        except ValueError as exc:
+            errors.extend(f"strategy.cycle_turning：{line}" for line in str(exc).splitlines() if line.strip())
+
+    backtest_cfg = strategy_cfg.get("backtest", {})
+    if not isinstance(backtest_cfg, dict):
+        errors.append("strategy.backtest必须是键值对")
+        backtest_cfg = {}
+    if backtest_cfg.get("entry_rule", "limit_touch") not in {"limit_touch", "market_open"}:
+        errors.append("strategy.backtest.entry_rule只支持 limit_touch 或 market_open")
+    if backtest_cfg.get("same_day_conflict", "stop_first") not in {"stop_first", "target_first"}:
+        errors.append("strategy.backtest.same_day_conflict只支持 stop_first 或 target_first")
+    for key in ["commission_pct", "slippage_pct", "stock_stamp_duty_pct", "etf_stamp_duty_pct"]:
+        number(backtest_cfg.get(key, 0), f"strategy.backtest.{key}", minimum=0, maximum=0.05)
+    try:
+        ranking_min_samples = int(backtest_cfg.get("ranking_min_samples", 5))
+        if ranking_min_samples < 1:
+            raise ValueError
+    except Exception:
+        errors.append("strategy.backtest.ranking_min_samples必须是大于等于 1 的整数")
+
+    algorithm_cfg = strategy_cfg.get("recommendation_algorithms", {})
+    if not isinstance(algorithm_cfg, dict):
+        errors.append("strategy.recommendation_algorithms必须是键值对")
+        algorithm_cfg = {}
+    definitions = algorithm_cfg.get("definitions", {})
+    if not isinstance(definitions, dict) or not definitions:
+        errors.append("strategy.recommendation_algorithms.definitions至少需要一个算法")
+        definitions = {}
+    normalized_keys = {_normalize_algorithm_key(key) for key in definitions}
+    default_algorithm = _normalize_algorithm_key(algorithm_cfg.get("default", DEFAULT_RECOMMENDATION_ALGORITHM))
+    raw_disabled = algorithm_cfg.get("disabled", [])
+    if not isinstance(raw_disabled, list):
+        errors.append("strategy.recommendation_algorithms.disabled必须是列表")
+        raw_disabled = []
+    disabled_algorithms = {_normalize_algorithm_key(key) for key in raw_disabled}
+    if definitions and default_algorithm not in normalized_keys:
+        errors.append("strategy.recommendation_algorithms.default必须指向已定义算法")
+    if default_algorithm in disabled_algorithms:
+        errors.append("strategy.recommendation_algorithms.default不能指向已停用算法")
+    for raw_key, profile in definitions.items():
+        key = _normalize_algorithm_key(raw_key)
+        if str(raw_key) != key:
+            errors.append(f"strategy.recommendation_algorithms.definitions.{raw_key}：算法键只能使用小写字母、数字和下划线")
+        # 停用算法保留在 YAML 中仅用于历史报告和参数追溯。它们可能引用已经
+        # 淘汰的模型实现，不应阻断当前启用算法的参数保存和报告生成。
+        if key in disabled_algorithms:
+            continue
+        if not isinstance(profile, dict):
+            errors.append(f"strategy.recommendation_algorithms.definitions.{key}必须是键值对")
+            continue
+        if not str(profile.get("label", "")).strip():
+            errors.append(f"strategy.recommendation_algorithms.definitions.{key}.label不能为空")
+        number(profile.get("min_algorithm_score", -999), f"strategy.recommendation_algorithms.definitions.{key}.min_algorithm_score", minimum=-1000, maximum=1000)
+        number(profile.get("min_base_score", -999), f"strategy.recommendation_algorithms.definitions.{key}.min_base_score", minimum=-1000, maximum=1000)
+        number(profile.get("max_stop_risk_pct", 1), f"strategy.recommendation_algorithms.definitions.{key}.max_stop_risk_pct", minimum=0.001, maximum=1)
+        number(profile.get("min_reward_risk", 0), f"strategy.recommendation_algorithms.definitions.{key}.min_reward_risk", minimum=0, maximum=20)
+        number(profile.get("risk_penalty", 0), f"strategy.recommendation_algorithms.definitions.{key}.risk_penalty", minimum=0, maximum=20)
+        number(profile.get("reward_risk_bonus", 0), f"strategy.recommendation_algorithms.definitions.{key}.reward_risk_bonus", minimum=0, maximum=20)
+        number(profile.get("observation_weight", 1), f"strategy.recommendation_algorithms.definitions.{key}.observation_weight", minimum=0, maximum=5)
+        number(profile.get("ml_blend_weight", 0.35), f"strategy.recommendation_algorithms.definitions.{key}.ml_blend_weight", minimum=0, maximum=1)
+        number(profile.get("ml_score_weight", 1.0), f"strategy.recommendation_algorithms.definitions.{key}.ml_score_weight", minimum=0, maximum=10)
+        number(profile.get("ml_min_probability", 0.0), f"strategy.recommendation_algorithms.definitions.{key}.ml_min_probability", minimum=0, maximum=1)
+        number(profile.get("ml_min_expected_return_pct", -999), f"strategy.recommendation_algorithms.definitions.{key}.ml_min_expected_return_pct", minimum=-1000, maximum=1000)
+        ml_model_key = str(profile.get("ml_model_key", "ensemble"))
+        if ml_model_key not in {"ensemble", "champion", *supported_ml_models}:
+            errors.append(f"strategy.recommendation_algorithms.definitions.{key}.ml_model_key不受支持")
+        for weight_group in ["asset_weights", "strategy_weights"]:
+            weights = profile.get(weight_group, {})
+            if not isinstance(weights, dict):
+                errors.append(f"strategy.recommendation_algorithms.definitions.{key}.{weight_group}必须是键值对")
+                continue
+            for item_key, value in weights.items():
+                number(value, f"strategy.recommendation_algorithms.definitions.{key}.{weight_group}.{item_key}", minimum=0, maximum=5)
+        excluded = profile.get("excluded_strategies", [])
+        if not isinstance(excluded, list):
+            errors.append(f"strategy.recommendation_algorithms.definitions.{key}.excluded_strategies必须是列表")
+        period_overrides = profile.get("period_overrides", {})
+        if period_overrides is not None and not isinstance(period_overrides, dict):
+            errors.append(f"strategy.recommendation_algorithms.definitions.{key}.period_overrides必须是键值对")
+            period_overrides = {}
+        for period, override in (period_overrides or {}).items():
+            period_key = str(period)
+            if period_key not in REPORT_PERIODS:
+                errors.append(f"strategy.recommendation_algorithms.definitions.{key}.period_overrides.{period_key}不是支持的报告周期")
+                continue
+            if not isinstance(override, dict):
+                errors.append(f"strategy.recommendation_algorithms.definitions.{key}.period_overrides.{period_key}必须是键值对")
+                continue
+            number(override.get("min_algorithm_score", profile.get("min_algorithm_score", -999)), f"strategy.recommendation_algorithms.definitions.{key}.period_overrides.{period_key}.min_algorithm_score", minimum=-1000, maximum=1000)
+            number(override.get("min_base_score", profile.get("min_base_score", -999)), f"strategy.recommendation_algorithms.definitions.{key}.period_overrides.{period_key}.min_base_score", minimum=-1000, maximum=1000)
+            number(override.get("max_stop_risk_pct", profile.get("max_stop_risk_pct", 1)), f"strategy.recommendation_algorithms.definitions.{key}.period_overrides.{period_key}.max_stop_risk_pct", minimum=0.001, maximum=1)
+            number(override.get("min_reward_risk", profile.get("min_reward_risk", 0)), f"strategy.recommendation_algorithms.definitions.{key}.period_overrides.{period_key}.min_reward_risk", minimum=0, maximum=20)
+
+    windows = report_cfg.get("date_windows", {})
+    for period in ["daily", "weekly", "monthly"]:
+        cfg = windows.get(period, {})
+        keys = [
+            "buy_start_trade_days",
+            "buy_end_trade_days",
+            "sell_start_trade_days",
+            "sell_end_trade_days",
+            "valid_trade_days",
+        ]
+        values = {}
+        for key in keys:
+            raw = cfg.get(key)
+            if raw is None:
+                continue
+            try:
+                value = int(raw)
+                if value < 0:
+                    raise ValueError
+                values[key] = value
+            except Exception:
+                errors.append(f"report.date_windows.{period}.{key}必须是非负整数")
+        if values.get("buy_end_trade_days", 0) < values.get("buy_start_trade_days", 0):
+            errors.append(f"report.date_windows.{period}：买入结束天数不能早于开始天数")
+        if values.get("sell_end_trade_days", 0) < values.get("sell_start_trade_days", 0):
+            errors.append(f"report.date_windows.{period}：卖出结束天数不能早于开始天数")
+        if values.get("valid_trade_days", 0) < values.get("buy_end_trade_days", 0):
+            errors.append(f"report.date_windows.{period}：有效天数不能早于买入区间结束")
+    if errors:
+        raise ValueError("\n".join(errors))
+
+
+def flatten_config(value, prefix: str = "") -> dict[str, object]:
+    if isinstance(value, dict):
+        out = {}
+        for key, child in value.items():
+            child_prefix = f"{prefix}.{key}" if prefix else str(key)
+            out.update(flatten_config(child, child_prefix))
+        return out
+    return {prefix: value}
+
+
+def config_debug_payload(raw_configs: dict | None, scope: str = "all") -> dict:
+    texts, parsed = parse_config_texts(raw_configs)
+    validate_config_values(parsed)
+    scope_key = normalize_scope(scope)
+
+    app = QuantApp()
+    app.data_cfg = parsed["data"].copy()
+    app.strategy_cfg = parsed["strategy"].copy()
+    app.risk_cfg = parsed["risk"].copy()
+    app.report_cfg = parsed["report"].copy()
+    algorithm_catalog = app.recommendation_algorithm_catalog()
+    stock_pool = app._stock_list_universe()
+    local_stocks = app._filter_universe(stock_pool)
+    scoped_stocks = app._filter_stock_scope(local_stocks, scope_key)
+    etfs = app._etf_universe()
+
+    current_flat = {}
+    edited_flat = {}
+    for key, path in CONFIG_PATHS.items():
+        current = yaml.safe_load(path.read_text(encoding="utf-8")) or {} if path.exists() else {}
+        current_flat.update({f"{key}.{k}": v for k, v in flatten_config(current).items()})
+        edited_flat.update({f"{key}.{k}": v for k, v in flatten_config(parsed[key]).items()})
+    changed = sorted(
+        key for key in set(current_flat) | set(edited_flat)
+        if current_flat.get(key) != edited_flat.get(key)
+    )
+    windows = {
+        period: _report_date_window(parsed["report"], dt.date.today(), period)
+        for period in ["daily", "weekly", "monthly"]
+    }
+    return {
+        "ok": True,
+        "message": "参数校验通过，可以生成报告",
+        "scope": scope_key,
+        "scope_label": REPORT_SCOPE_LABELS.get(scope_key, scope_key),
+        "stock_pool_count": len(stock_pool),
+        "etf_pool_count": len(etfs),
+        "stock_candidates_before_strategy": len(scoped_stocks),
+        "etf_candidates_before_strategy": len(etfs),
+        "parameter_count": len(edited_flat),
+        "changed_count": len(changed),
+        "changed_parameters": changed[:200],
+        "date_windows": windows,
+        "recommendation_algorithms": algorithm_catalog,
+        "risk_preview": {
+            "capital": parsed["data"].get("capital"),
+            "max_stock_position_pct": parsed["risk"].get("max_stock_position_pct"),
+            "max_etf_position_pct": parsed["risk"].get("max_etf_position_pct"),
+        },
+        "config_sizes": {key: len(value.encode("utf-8")) for key, value in texts.items()},
+    }
+
+
+def save_config_bundle(raw_configs: dict | None) -> dict:
+    texts, parsed = parse_config_texts(raw_configs)
+    validate_config_values(parsed)
+    temp_paths = {}
+    try:
+        for key, path in CONFIG_PATHS.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            temp.write_text(texts[key], encoding="utf-8")
+            temp_paths[key] = temp
+        for key, path in CONFIG_PATHS.items():
+            if path.exists():
+                shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
+            os.replace(temp_paths[key], path)
+        return {
+            "ok": True,
+            "saved_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "files": {key: path.relative_to(ROOT).as_posix() for key, path in CONFIG_PATHS.items()},
+            "pool_summary": pool_summary_payload(),
+        }
+    finally:
+        for temp in temp_paths.values():
+            if temp.exists():
+                temp.unlink()
+
+
+def enabled_value(value) -> bool:
+    return str(value).strip().lower() not in {"false", "0", "no", "n", "否", "停用"}
+
+
+def manual_added_value(value) -> bool:
+    return str(value).strip().lower() in {"true", "1", "yes", "y", "是", "手动"}
+
+
+def load_stock_list() -> list[dict]:
+    cfg = load_config()
+    path = _configured_pool_path(ROOT, cfg, "stock_pool_file", "lists/stocks.csv")
+    if path.exists():
+        df = pd.read_csv(path, dtype={"code": str})
+        if "enabled" in df.columns:
+            df = df[df["enabled"].map(enabled_value)]
+        rows = []
+        for _, row in df.iterrows():
+            manual_added = manual_added_value(row.get("manual_added", False))
+            rows.append({
+                "code": str(row.get("code", "")).zfill(6),
+                "name": row.get("name", ""),
+                "market_cap_text": money_text(row.get("market_cap")),
+                "industry": row.get("industry", ""),
+                "category": row.get("category", ""),
+                "note": row.get("note", ""),
+                "manual_added": manual_added,
+                "source_label": "前端手动加入" if manual_added else "自动基础池",
+            })
+        return rows
+    return [
+        {"code": str(x.get("code", "")).zfill(6), "name": x.get("name", ""), "market_cap_text": money_text(x.get("market_cap")), "industry": "", "category": "", "note": ""}
+        for x in cfg.get("stock_seed_universe", [])
+    ]
+
+
+def load_etf_list() -> list[dict]:
+    cfg = load_config()
+    path = _configured_pool_path(ROOT, cfg, "etf_pool_file", "lists/etfs.csv")
+    if path.exists():
+        df = pd.read_csv(path, dtype={"code": str})
+        if "enabled" in df.columns:
+            df = df[df["enabled"].map(enabled_value)]
+        rows = []
+        for _, row in df.iterrows():
+            manual_added = manual_added_value(row.get("manual_added", False))
+            rows.append({
+                "code": str(row.get("code", "")).zfill(6),
+                "name": row.get("name", ""),
+                "type": row.get("type", ""),
+                "category": row.get("category", ""),
+                "tracking": row.get("tracking", ""),
+                "note": row.get("note", ""),
+                "manual_added": manual_added,
+                "source_label": "前端手动加入" if manual_added else "自动基础池",
+            })
+        return rows
+    return [{"code": str(x).zfill(6), "name": str(x).zfill(6), "type": "", "category": "", "tracking": "", "note": ""} for x in cfg.get("etf_universe", [])]
+
+
+def normalize_pool_asset_type(value: str) -> str:
+    key = str(value or "").strip().lower()
+    aliases = {"stock": "stock", "股票": "stock", "个股": "stock", "etf": "etf", "基金": "etf"}
+    normalized = aliases.get(key)
+    if normalized not in POOL_ASSETS:
+        raise ValueError("标的类型必须是个股或 ETF")
+    return normalized
+
+
+def normalize_pool_code(value) -> str:
+    raw = str(value or "").strip().upper()
+    if not raw or raw in {"NAN", "NONE"}:
+        return ""
+    if raw.endswith(".0") and raw[:-2].isdigit():
+        raw = raw[:-2]
+    match = re.fullmatch(r"(?:(?:SH|SZ)[.\-:]?)?(\d{6})(?:[.\-:]?(?:SH|SZ))?", raw)
+    return match.group(1) if match else ""
+
+
+def pool_file_path(asset_type: str, root: Path = ROOT, cfg: dict | None = None) -> Path:
+    key = normalize_pool_asset_type(asset_type)
+    meta = POOL_ASSETS[key]
+    data_cfg = cfg if isinstance(cfg, dict) else load_config(root)
+    return _configured_pool_path(root, data_cfg, meta["config_key"], meta["default_path"])
+
+
+def read_pool_frame(asset_type: str, root: Path = ROOT, cfg: dict | None = None) -> pd.DataFrame:
+    key = normalize_pool_asset_type(asset_type)
+    columns = list(POOL_ASSETS[key]["columns"])
+    path = pool_file_path(key, root, cfg)
+    if path.exists():
+        try:
+            df = pd.read_csv(path, dtype={"code": str})
+        except Exception as exc:
+            raise ValueError(f"无法读取{POOL_ASSETS[key]['label']}名单：{exc}") from exc
+    else:
+        df = pd.DataFrame(columns=columns)
+    for column in columns:
+        if column not in df.columns:
+            df[column] = False if column in {"enabled", "manual_added"} else ""
+    if "code" in df.columns:
+        df["code"] = df["code"].map(normalize_pool_code)
+    return df
+
+
+def _first_source_column(df: pd.DataFrame, names: list[str]) -> str | None:
+    exact = {str(column).lower(): column for column in df.columns}
+    for name in names:
+        if name in df.columns:
+            return name
+        if name.lower() in exact:
+            return exact[name.lower()]
+    return None
+
+
+def _source_series(df: pd.DataFrame, names: list[str], default="") -> pd.Series:
+    column = _first_source_column(df, names)
+    if column is None:
+        return pd.Series(default, index=df.index)
+    return df[column]
+
+
+def _standardize_pool_source(df: pd.DataFrame, asset_type: str, source: str) -> pd.DataFrame:
+    key = normalize_pool_asset_type(asset_type)
+    if df.empty:
+        return pd.DataFrame()
+    code = _source_series(df, ["代码", "code", "symbol"]).map(normalize_pool_code)
+    name = _source_series(df, ["名称", "name"]).map(lambda value: str(value).strip() if not pd.isna(value) else "")
+    out = pd.DataFrame({"code": code, "name": name})
+    out["price"] = pd.to_numeric(_source_series(df, ["最新价", "price", "close"], None), errors="coerce")
+    out["pct_change"] = pd.to_numeric(_source_series(df, ["涨跌幅", "pct_change"], None), errors="coerce")
+    out["amount"] = pd.to_numeric(_source_series(df, ["成交额", "amount"], None), errors="coerce")
+    if key == "stock":
+        out["market_cap"] = pd.to_numeric(_source_series(df, ["总市值", "market_cap"], None), errors="coerce")
+        out["float_market_cap"] = pd.to_numeric(_source_series(df, ["流通市值", "float_market_cap"], None), errors="coerce")
+        out["industry"] = _source_series(df, ["industry", "行业"], "")
+        out["category"] = _source_series(df, ["category", "分类"], "")
+    else:
+        out["scale"] = pd.to_numeric(_source_series(df, ["总市值", "scale", "流通市值"], None), errors="coerce")
+        out["type"] = _source_series(df, ["type", "类型"], "")
+        out["category"] = _source_series(df, ["category", "分类"], "")
+        out["tracking"] = _source_series(df, ["tracking", "跟踪标的"], "")
+    out["source"] = source
+    return out[(out["code"] != "") & (out["name"] != "")].drop_duplicates("code")
+
+
+def _read_sqlite_spot(db_path: Path, table: str) -> pd.DataFrame:
+    if not db_path.exists():
+        return pd.DataFrame()
+    try:
+        with sqlite3.connect(db_path) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table,),
+            ).fetchone()
+            if not exists:
+                return pd.DataFrame()
+            return pd.read_sql_query(f'SELECT * FROM "{table}"', conn)
+    except Exception:
+        return pd.DataFrame()
+
+
+def _pool_candidate_frame(asset_type: str, root: Path = ROOT, db_path: Path = DB_PATH) -> tuple[pd.DataFrame, pd.DataFrame]:
+    key = normalize_pool_asset_type(asset_type)
+    meta = POOL_ASSETS[key]
+    cfg = load_config(root)
+    pool = read_pool_frame(key, root, cfg)
+    frames = []
+    spot_path = root / meta["spot_path"]
+    if spot_path.exists():
+        try:
+            cached = pd.read_csv(spot_path, dtype={"代码": str, "code": str})
+            frames.append(_standardize_pool_source(cached, key, "实时行情缓存"))
+        except Exception:
+            pass
+    sqlite_spot = _read_sqlite_spot(db_path, meta["spot_table"])
+    if not sqlite_spot.empty:
+        frames.append(_standardize_pool_source(sqlite_spot, key, "SQLite 实时行情"))
+    if not pool.empty:
+        frames.append(_standardize_pool_source(pool, key, "当前名单"))
+    candidates = pd.concat([frame for frame in frames if not frame.empty], ignore_index=True) if any(not frame.empty for frame in frames) else pd.DataFrame()
+    if not candidates.empty:
+        candidates = candidates.drop_duplicates("code", keep="first").reset_index(drop=True)
+    return candidates, pool
+
+
+def _normalized_pool_name(value) -> str:
+    return re.sub(r"\s+", "", str(value or "")).casefold()
+
+
+def _json_number(value):
+    number = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
+    return None if pd.isna(number) else float(number)
+
+
+def _candidate_record(row: pd.Series, asset_type: str, active_codes: set[str]) -> dict:
+    key = normalize_pool_asset_type(asset_type)
+    record = {
+        "asset_type": key,
+        "asset_type_label": POOL_ASSETS[key]["label"],
+        "code": str(row.get("code", "")),
+        "name": str(row.get("name", "")),
+        "price": _json_number(row.get("price")),
+        "pct_change": _json_number(row.get("pct_change")),
+        "amount": _json_number(row.get("amount")),
+        "source": str(row.get("source", "")),
+        "already_added": str(row.get("code", "")) in active_codes,
+    }
+    if key == "stock":
+        record.update({
+            "market_cap": _json_number(row.get("market_cap")),
+            "float_market_cap": _json_number(row.get("float_market_cap")),
+            "industry": "" if pd.isna(row.get("industry")) else str(row.get("industry", "")),
+            "category": "" if pd.isna(row.get("category")) else str(row.get("category", "")),
+        })
+    else:
+        record.update({
+            "scale": _json_number(row.get("scale")),
+            "type": "" if pd.isna(row.get("type")) else str(row.get("type", "")),
+            "category": "" if pd.isna(row.get("category")) else str(row.get("category", "")),
+            "tracking": "" if pd.isna(row.get("tracking")) else str(row.get("tracking", "")),
+        })
+    return record
+
+
+def search_pool_candidates(
+    query: str,
+    asset_type: str,
+    root: Path = ROOT,
+    db_path: Path = DB_PATH,
+    limit: int = 20,
+) -> dict:
+    key = normalize_pool_asset_type(asset_type)
+    text_query = str(query or "").strip()
+    if not text_query:
+        raise ValueError("请输入股票或 ETF 的名称、简称或 6 位代码")
+    limit = max(1, min(int(limit or 20), 50))
+    candidates, pool = _pool_candidate_frame(key, root, db_path)
+    active_codes = set()
+    if not pool.empty:
+        enabled = pool["enabled"].map(enabled_value) if "enabled" in pool.columns else pd.Series(True, index=pool.index)
+        active_codes = set(pool.loc[enabled, "code"].astype(str))
+    if candidates.empty:
+        return {"ok": True, "query": text_query, "asset_type": key, "asset_type_label": POOL_ASSETS[key]["label"], "count": 0, "candidates": []}
+
+    code_query = normalize_pool_code(text_query)
+    query_name = _normalized_pool_name(text_query)
+    work = candidates.copy()
+    work["_name"] = work["name"].map(_normalized_pool_name)
+    if code_query:
+        work = work[work["code"] == code_query].copy()
+        work["_score"] = 0
+    else:
+        raw_code_query = re.sub(r"\D", "", text_query)
+
+        def match_score(row) -> int | None:
+            name = row["_name"]
+            code = str(row["code"])
+            if name == query_name:
+                return 0
+            if name.startswith(query_name):
+                return 1
+            if raw_code_query and code.startswith(raw_code_query):
+                return 2
+            if query_name in name:
+                return 3
+            if raw_code_query and raw_code_query in code:
+                return 4
+            return None
+
+        work["_score"] = work.apply(match_score, axis=1)
+        work = work[work["_score"].notna()].copy()
+    if not work.empty:
+        work["_amount_sort"] = pd.to_numeric(work.get("amount"), errors="coerce").fillna(-1)
+        work = work.sort_values(["_score", "_amount_sort", "code"], ascending=[True, False, True]).head(limit)
+    records = [_candidate_record(row, key, active_codes) for _, row in work.iterrows()]
+    return {
+        "ok": True,
+        "query": text_query,
+        "asset_type": key,
+        "asset_type_label": POOL_ASSETS[key]["label"],
+        "count": len(records),
+        "candidates": records,
+    }
+
+
+def _sqlite_identifier(value: str) -> str:
+    return '"' + str(value).replace('"', '""') + '"'
+
+
+def _sqlite_column_type(column: str, series: pd.Series) -> str:
+    if column in {"enabled", "manual_added"}:
+        return "INTEGER"
+    if column in {"market_cap", "float_market_cap", "amount", "price", "pct_change", "scale"}:
+        return "REAL"
+    if pd.api.types.is_integer_dtype(series.dtype):
+        return "INTEGER"
+    if pd.api.types.is_float_dtype(series.dtype):
+        return "REAL"
+    return "TEXT"
+
+
+def _sqlite_value(value):
+    if value is None or (not isinstance(value, (list, dict, tuple)) and pd.isna(value)):
+        return None
+    if hasattr(value, "item"):
+        value = value.item()
+    if isinstance(value, bool):
+        return int(value)
+    return value
+
+
+def _sync_pool_row_to_database(conn: sqlite3.Connection, asset_type: str, frame: pd.DataFrame, row_index: int) -> None:
+    key = normalize_pool_asset_type(asset_type)
+    table = POOL_ASSETS[key]["pool_table"]
+    table_sql = _sqlite_identifier(table)
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table,),
+    ).fetchone()
+    if not exists:
+        definitions = ", ".join(
+            f"{_sqlite_identifier(column)} {_sqlite_column_type(column, frame[column])}"
+            for column in frame.columns
+        )
+        conn.execute(f"CREATE TABLE {table_sql} ({definitions})")
+    existing_columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table_sql})")}
+    for column in frame.columns:
+        if column not in existing_columns:
+            conn.execute(
+                f"ALTER TABLE {table_sql} ADD COLUMN {_sqlite_identifier(column)} {_sqlite_column_type(column, frame[column])}"
+            )
+            existing_columns.add(column)
+    code = str(frame.at[row_index, "code"])
+    conn.execute(
+        f"DELETE FROM {table_sql} WHERE substr('000000' || trim(CAST({_sqlite_identifier('code')} AS TEXT)), -6, 6) = ?",
+        (code,),
+    )
+    columns = [column for column in frame.columns if column in existing_columns]
+    placeholders = ", ".join("?" for _ in columns)
+    conn.execute(
+        f"INSERT INTO {table_sql} ({', '.join(_sqlite_identifier(column) for column in columns)}) VALUES ({placeholders})",
+        tuple(_sqlite_value(frame.at[row_index, column]) for column in columns),
+    )
+
+
+def _atomic_write_pool_csv(frame: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        frame.to_csv(temp, index=False, encoding="utf-8-sig")
+        os.replace(temp, path)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
+def _restore_pool_csv(path: Path, original: bytes | None) -> None:
+    if original is None:
+        path.unlink(missing_ok=True)
+        return
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.restore")
+    try:
+        temp.write_bytes(original)
+        os.replace(temp, path)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
+def _refresh_pool_markdown(root: Path, cfg: dict) -> str | None:
+    try:
+        stocks = read_pool_frame("stock", root, cfg)
+        etfs = read_pool_frame("etf", root, cfg)
+        write_markdown(stocks, etfs, root=root)
+        return None
+    except Exception as exc:
+        return f"名单明细 Markdown 刷新失败：{type(exc).__name__}: {exc}"
+
+
+def add_pool_instrument(
+    query: str,
+    asset_type: str,
+    root: Path = ROOT,
+    db_path: Path = DB_PATH,
+) -> dict:
+    key = normalize_pool_asset_type(asset_type)
+    text_query = str(query or "").strip()
+    if not text_query:
+        return {"ok": False, "status": 400, "error": "请输入股票或 ETF 的名称或代码"}
+    with POOL_WRITE_LOCK:
+        try:
+            search = search_pool_candidates(text_query, key, root, db_path, limit=50)
+        except ValueError as exc:
+            return {"ok": False, "status": 400, "error": str(exc)}
+        candidates = search["candidates"]
+        code_query = normalize_pool_code(text_query)
+        if code_query:
+            exact = [item for item in candidates if item["code"] == code_query]
+        else:
+            normalized_name = _normalized_pool_name(text_query)
+            exact = [item for item in candidates if _normalized_pool_name(item["name"]) == normalized_name]
+        if len(exact) == 1:
+            candidate = exact[0]
+        elif not exact and len(candidates) == 1:
+            candidate = candidates[0]
+        elif candidates:
+            return {
+                "ok": False,
+                "status": 409,
+                "error": "名称匹配到多个标的，请从候选结果中选择准确代码后再加入",
+                "candidates": candidates,
+            }
+        else:
+            return {
+                "ok": False,
+                "status": 404,
+                "error": f"在当前{POOL_ASSETS[key]['label']}实时行情和本地名单中未找到“{text_query}”",
+                "candidates": [],
+            }
+
+        cfg = load_config(root)
+        path = pool_file_path(key, root, cfg)
+        frame = read_pool_frame(key, root, cfg)
+        matches = frame.index[frame["code"] == candidate["code"]].tolist()
+        active_match = next(
+            (index for index in matches if "enabled" not in frame.columns or enabled_value(frame.at[index, "enabled"])),
+            None,
+        )
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if active_match is not None:
+            with sqlite3.connect(db_path) as conn:
+                _sync_pool_row_to_database(conn, key, frame, active_match)
+            return {
+                "ok": True,
+                "added": False,
+                "already_exists": True,
+                "message": f"{candidate['code']} {candidate['name']} 已在{POOL_ASSETS[key]['label']}名单中，数据库记录已确认同步",
+                "instrument": candidate,
+                "pool_count": int(frame["enabled"].map(enabled_value).sum()) if "enabled" in frame.columns else len(frame),
+                "pool_path": display_project_path(path),
+                "database_table": POOL_ASSETS[key]["pool_table"],
+            }
+
+        now = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+        if key == "stock":
+            industry, category = classify_stock(candidate["name"])
+            values = {
+                "code": candidate["code"], "name": candidate["name"], "enabled": True,
+                "market_cap": candidate.get("market_cap"), "float_market_cap": candidate.get("float_market_cap"),
+                "amount": candidate.get("amount"), "price": candidate.get("price"), "pct_change": candidate.get("pct_change"),
+                "industry": candidate.get("industry") or industry, "category": candidate.get("category") or category,
+                "note": f"前端手动加入（{now}），自动名单刷新时保留；后续行情与历史缓存更新均纳入",
+                "manual_added": True,
+            }
+        else:
+            etf_type, category, tracking = classify_etf(candidate["name"])
+            values = {
+                "code": candidate["code"], "name": candidate["name"], "enabled": True,
+                "type": candidate.get("type") or etf_type, "category": candidate.get("category") or category,
+                "tracking": candidate.get("tracking") or tracking, "scale": candidate.get("scale"),
+                "amount": candidate.get("amount"), "price": candidate.get("price"), "pct_change": candidate.get("pct_change"),
+                "note": f"前端手动加入（{now}），自动名单刷新时保留；后续行情与历史缓存更新均纳入",
+                "manual_added": True,
+            }
+        if matches:
+            row_index = matches[0]
+            for column, value in values.items():
+                if column not in frame.columns:
+                    frame[column] = False if column in {"enabled", "manual_added"} else ""
+                frame.at[row_index, column] = value
+            action = "重新启用"
+        else:
+            row = {column: values.get(column, "") for column in frame.columns}
+            for column, value in values.items():
+                if column not in frame.columns:
+                    frame[column] = False if column in {"enabled", "manual_added"} else ""
+                    row[column] = value
+            frame = pd.concat([frame, pd.DataFrame([row], columns=frame.columns)], ignore_index=True)
+            row_index = len(frame) - 1
+            action = "加入"
+        frame["code"] = frame["code"].map(normalize_pool_code)
+        frame = frame.drop_duplicates("code", keep="last").reset_index(drop=True)
+        row_index = int(frame.index[frame["code"] == candidate["code"]][0])
+
+        original = path.read_bytes() if path.exists() else None
+        csv_written = False
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            _sync_pool_row_to_database(conn, key, frame, row_index)
+            _atomic_write_pool_csv(frame, path)
+            csv_written = True
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            if csv_written:
+                _restore_pool_csv(path, original)
+            raise
+        finally:
+            conn.close()
+
+        markdown_warning = _refresh_pool_markdown(root, cfg)
+        pool_count = int(frame["enabled"].map(enabled_value).sum()) if "enabled" in frame.columns else len(frame)
+        return {
+            "ok": True,
+            "added": True,
+            "already_exists": False,
+            "message": f"已将 {candidate['code']} {candidate['name']} {action}{POOL_ASSETS[key]['label']}名单，并同步写入数据库",
+            "instrument": candidate,
+            "pool_count": pool_count,
+            "pool_path": display_project_path(path),
+            "database_table": POOL_ASSETS[key]["pool_table"],
+            "manual_preserved": True,
+            "update_hint": "下次点击“更新历史缓存”或“一键更新全部数据”时会自动更新该标的行情；自动重建基础名单也不会移除它。",
+            "warning": markdown_warning,
+        }
+
+
+def display_project_path(path: Path) -> str:
+    try:
+        return path.relative_to(ROOT).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def pool_summary_payload() -> dict:
+    cfg = load_config()
+    stock_path = _configured_pool_path(ROOT, cfg, "stock_pool_file", "lists/stocks.csv")
+    etf_path = _configured_pool_path(ROOT, cfg, "etf_pool_file", "lists/etfs.csv")
+    return {
+        "stock": {
+            "label": "当前正式个股池",
+            "count": len(load_stock_list()),
+            "unit": "只",
+            "path": display_project_path(stock_path),
+        },
+        "etf": {
+            "label": "当前正式 ETF 池",
+            "count": len(load_etf_list()),
+            "unit": "只",
+            "path": display_project_path(etf_path),
+        },
+        "note": "名单实时读取 CSV 文件；旧版十几只 stock_seed_universe / etf_universe 内嵌种子名单已停用。",
+    }
+
+
+def count_files(path: Path) -> int:
+    if not path.exists():
+        return 0
+    return len([x for x in path.iterdir() if x.is_file() and x.suffix == ".csv"])
+
+
+def count_csv_rows(path: Path) -> int:
+    if not path.exists():
+        return 0
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="ignore") as f:
+            return max(0, sum(1 for _ in f) - 1)
+    except Exception:
+        return 0
+
+
+def count_folder_csv_rows(path: Path) -> int:
+    if not path.exists():
+        return 0
+    return sum(count_csv_rows(item) for item in path.glob("*.csv"))
+
+
+def database_status() -> dict:
+    path = ROOT / "data" / "quant_data.sqlite"
+    status = {
+        "exists": path.exists(),
+        "path": str(path),
+        "display_name": DATABASE_DISPLAY_NAME,
+        "platform_name": PLATFORM_NAME,
+        "tables": {},
+        "updated_at": "",
+    }
+    if not path.exists():
+        return status
+    try:
+        with sqlite3.connect(path) as conn:
+            rows = conn.execute("select name from sqlite_master where type='table' order by name").fetchall()
+            for (name,) in rows:
+                try:
+                    count = conn.execute(f"select count(*) from {name}").fetchone()[0]
+                except Exception:
+                    count = 0
+                status["tables"][name] = count
+            try:
+                updated = conn.execute("select value from meta where key='updated_at'").fetchone()
+                status["updated_at"] = updated[0] if updated else ""
+            except Exception:
+                status["updated_at"] = ""
+            try:
+                platform = conn.execute("select value from meta where key='platform_name'").fetchone()
+                display_name = conn.execute("select value from meta where key='database_display_name'").fetchone()
+                if platform:
+                    status["platform_name"] = platform[0]
+                if display_name:
+                    status["display_name"] = display_name[0]
+            except Exception:
+                pass
+    except Exception as exc:
+        status["error"] = f"{type(exc).__name__}: {exc}"
+    return status
+
+
+def normalize_scope(scope: str) -> str:
+    value = str(scope or "all").strip().lower()
+    aliases = {
+        "全部": "all",
+        "all": "all",
+        "沪深股市": "sh",
+        "沪深": "sh",
+        "main": "sh",
+        "sh": "sh",
+        "主板": "sh",
+        "创业板": "cyb",
+        "gem": "cyb",
+        "cyb": "cyb",
+        "科创板": "kcb",
+        "star": "kcb",
+        "kcb": "kcb",
+    }
+    return aliases.get(value, "all")
+
+
+def requested_scope(raw_scope: str | None) -> str | None:
+    """严格解析来自 HTTP 的范围参数；未知值返回 ``None``。"""
+    value = str(raw_scope or "all").strip().lower()
+    aliases = {
+        "": "all",
+        "全部": "all",
+        "all": "all",
+        "沪深股市": "sh",
+        "沪深": "sh",
+        "main": "sh",
+        "sh": "sh",
+        "主板": "sh",
+        "创业板": "cyb",
+        "gem": "cyb",
+        "cyb": "cyb",
+        "科创板": "kcb",
+        "star": "kcb",
+        "kcb": "kcb",
+    }
+    return aliases.get(value)
+
+
+def _historical_period_metrics(root: Path) -> dict[tuple[str, str, str], dict]:
+    """读取最新的同版本历史盲测周期结果，旧版本不会替当前算法背书。"""
+    experiment_root = Path(root) / "data" / "historical_experiments"
+    if not experiment_root.exists():
+        return {}
+    summaries: list[tuple[float, dict]] = []
+    for path in experiment_root.glob("*/summary.json"):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if str(payload.get("status") or "") != "complete":
+                continue
+            summaries.append((path.stat().st_mtime, payload))
+        except Exception:
+            continue
+    output: dict[tuple[str, str, str], dict] = {}
+    for _, payload in sorted(summaries, key=lambda item: item[0], reverse=True):
+        experiment_id = str(payload.get("experiment_id") or "")
+        for raw in payload.get("period_ranking") or []:
+            row = dict(raw or {})
+            key = (
+                _normalize_algorithm_key(row.get("algorithm_key")),
+                str(row.get("algorithm_version") or ""),
+                str(row.get("period") or ""),
+            )
+            if key[2] not in REPORT_PERIODS or key in output:
+                continue
+            row["experiment_id"] = experiment_id
+            output[key] = row
+    return output
+
+
+def _historical_gate(metrics: dict | None) -> dict:
+    if not metrics:
+        return {
+            "enabled": False,
+            "status": "missing_experiment",
+            "reason": "缺少当前算法版本对应的历史盲测周期结果",
+            "evidence": {},
+        }
+    evaluated = int(metrics.get("evaluated_count") or 0)
+    avg_return = float(metrics.get("avg_return_pct") or 0.0)
+    profit_factor = float(metrics.get("profit_factor") or 0.0)
+    sample_sufficient = bool(metrics.get("sample_sufficient")) and evaluated >= 100
+    enabled = sample_sufficient and avg_return > 0 and profit_factor > 1.0
+    evidence = {
+        "experiment_id": metrics.get("experiment_id"),
+        "evaluated_count": evaluated,
+        "avg_return_pct": avg_return,
+        "median_return_pct": metrics.get("median_return_pct"),
+        "win_rate": metrics.get("win_rate"),
+        "profit_factor": profit_factor,
+        "avg_max_drawdown_pct": metrics.get("avg_max_drawdown_pct"),
+    }
+    if enabled:
+        reason = f"历史盲测通过：{evaluated:,}笔，平均净收益{avg_return:+.2f}%，盈利因子{profit_factor:.2f}"
+        status = "historical_passed"
+    elif not sample_sufficient:
+        reason = f"历史盲测样本不足：仅{evaluated:,}笔完成交易"
+        status = "insufficient_samples"
+    else:
+        reason = f"历史盲测未通过：平均净收益{avg_return:+.2f}%，盈利因子{profit_factor:.2f}"
+        status = "historical_failed"
+    return {"enabled": enabled, "status": status, "reason": reason, "evidence": evidence}
+
+
+def _ml_period_gate(profile: dict, period: str, manifest: dict) -> dict:
+    period_meta = dict(((manifest or {}).get("periods") or {}).get(period) or {})
+    if not period_meta:
+        return {
+            "enabled": False,
+            "status": "model_period_missing",
+            "reason": f"当前活动机器学习模型未训练{REPORT_PERIOD_LABELS[period]}周期",
+            "evidence": {},
+        }
+    models = dict(period_meta.get("models") or {})
+    requested = str(profile.get("ml_model_key") or "ensemble")
+    if requested == "ensemble":
+        usable = [row for row in models.values() if bool((row or {}).get("is_usable"))]
+        enabled = bool(usable)
+        model_label = "、".join(str(row.get("model_label") or row.get("model_key") or "") for row in usable)
+        reason = (
+            f"{REPORT_PERIOD_LABELS[period]}集成模型已通过质量门槛：{model_label}"
+            if enabled else f"{REPORT_PERIOD_LABELS[period]}没有通过质量门槛的集成成员"
+        )
+        evidence = {"usable_model_count": len(usable), "model_keys": [row.get("model_key") for row in usable]}
+    else:
+        row = dict(models.get(requested) or {})
+        enabled = bool(row.get("is_usable"))
+        label = str(row.get("model_label") or requested)
+        capabilities = []
+        if row.get("return_usable"):
+            capabilities.append("收益排序")
+        if row.get("probability_usable"):
+            capabilities.append("涨跌概率")
+        reason = (
+            f"{label}已通过{REPORT_PERIOD_LABELS[period]}质量门槛（{'、'.join(capabilities) or '有效能力'}）"
+            if enabled else f"{label}未通过{REPORT_PERIOD_LABELS[period]}质量门槛"
+        )
+        evidence = {
+            "model_key": requested,
+            "quality_score": row.get("activation_quality_score"),
+            "return_usable": bool(row.get("return_usable")),
+            "probability_usable": bool(row.get("probability_usable")),
+        }
+    return {
+        "enabled": enabled,
+        "status": "model_passed" if enabled else "model_failed",
+        "reason": reason,
+        "evidence": evidence,
+    }
+
+
+def _cycle_period_gate(period: str, manifest: dict) -> dict:
+    cycle_by_period = {"daily": "short", "weekly": "medium", "monthly": "long"}
+    cycle_key = cycle_by_period[period]
+    row = dict(((manifest or {}).get("cycles") or {}).get(cycle_key) or {})
+    enabled = bool(row.get("is_usable")) and bool(row.get("top_usable") or row.get("bottom_usable"))
+    cycle_label = {
+        "short": "短线10日",
+        "medium": "中线周周期20个交易日",
+        "long": "长线60日",
+    }[cycle_key]
+    reason = (
+        f"{cycle_label}顶部/底部模型已通过样本外质量门槛"
+        if enabled else f"{cycle_label}模型缺失或未通过样本外质量门槛"
+    )
+    return {
+        "enabled": enabled,
+        "status": "model_passed" if enabled else "model_failed",
+        "reason": reason,
+        "evidence": {
+            "cycle_key": cycle_key,
+            "model_key": row.get("model_key"),
+            "quality_score": row.get("quality_score"),
+            "top_usable": bool(row.get("top_usable")),
+            "bottom_usable": bool(row.get("bottom_usable")),
+        },
+    }
+
+
+def algorithm_catalog_payload(root: Path | None = None) -> dict:
+    """算法目录附带逐周期生产可用性，前后端共用同一质量门禁。"""
+    selected_root = Path(root or ROOT).resolve()
+    catalog = QuantApp().recommendation_algorithm_catalog()
+    history = _historical_period_metrics(selected_root)
+    ml_manifest = active_ml_manifest(selected_root) or {}
+    cycle_manifest = active_cycle_manifest(selected_root) or {}
+    algorithms = []
+    for raw in catalog.get("algorithms", []):
+        item = dict(raw)
+        profile = dict(item.get("parameters") or {})
+        version = str(item.get("version") or profile.get("version") or "")
+        period_availability = {}
+        for period in REPORT_PERIODS:
+            if profile.get("cycle_required"):
+                gate = _cycle_period_gate(period, cycle_manifest)
+            elif profile.get("ml_required"):
+                gate = _ml_period_gate(profile, period, ml_manifest)
+            else:
+                gate = _historical_gate(history.get((str(item.get("key") or ""), version, period)))
+            period_availability[period] = gate
+        item["period_availability"] = period_availability
+        item["available_periods"] = [period for period, gate in period_availability.items() if gate.get("enabled")]
+        item["production_ready"] = bool(item["available_periods"])
+        algorithms.append(item)
+    return {"ok": True, **catalog, "algorithms": algorithms}
+
+
+def algorithm_period_gate(algorithm: str, period: str, root: Path | None = None) -> dict | None:
+    if period not in REPORT_PERIODS:
+        return None
+    key = _normalize_algorithm_key(algorithm)
+    for item in algorithm_catalog_payload(root).get("algorithms", []):
+        if item.get("key") == key:
+            return dict((item.get("period_availability") or {}).get(period) or {})
+    return None
+
+
+def all_report_jobs(root: Path | None = None, scopes: tuple[str, ...] = BATCH_REPORT_SCOPES) -> tuple[list[dict], list[dict]]:
+    catalog = algorithm_catalog_payload(root)
+    jobs: list[dict] = []
+    skipped: list[dict] = []
+    for item in catalog.get("algorithms", []):
+        algorithm_key = str(item.get("key") or "").strip()
+        algorithm_label = str(item.get("label") or algorithm_key)
+        if not algorithm_key:
+            continue
+        availability = item.get("period_availability") or {}
+        for period in REPORT_PERIODS:
+            gate = dict(availability.get(period) or {})
+            if not gate.get("enabled"):
+                skipped.append({
+                    "algorithm": algorithm_key,
+                    "algorithm_label": algorithm_label,
+                    "period": period,
+                    "period_label": REPORT_PERIOD_LABELS.get(period, period),
+                    "reason": gate.get("reason") or "当前算法不支持该报告周期",
+                })
+                continue
+            for scope in scopes:
+                jobs.append({
+                    "algorithm": algorithm_key,
+                    "algorithm_label": algorithm_label,
+                    "period": period,
+                    "period_label": REPORT_PERIOD_LABELS.get(period, period),
+                    "scope": scope,
+                    "scope_label": REPORT_SCOPE_LABELS.get(scope, scope),
+                })
+    return jobs, skipped
+
+
+def generate_all_reports(
+    task_id: str = "",
+    source: str = "web",
+    detail_prefix: str = "",
+    scopes: tuple[str, ...] = BATCH_REPORT_SCOPES,
+) -> dict:
+    history_task_id = str(task_id or "").strip() or f"reports-all-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    jobs, skipped = all_report_jobs(ROOT, scopes)
+    if not REPORT_BATCH_LOCK.acquire(blocking=False):
+        return {
+            "ok": False,
+            "status": 409,
+            "output": "已有一键生成所有报告任务正在运行，请稍后再试。",
+            "generated": 0,
+            "failed": 0,
+            "skipped": len(skipped),
+        }
+    started = dt.datetime.now()
+    record_task_event({
+        "action": "begin",
+        "task_id": history_task_id,
+        "label": COMMAND_LABELS["run_all_reports"],
+        "category": "report",
+        "source": source,
+        "detail": detail_prefix or f"准备生成 {len(jobs)} 份全部范围报告，跳过 {len(skipped)} 个不可用算法周期；沪深/创业板/科创板请按需手动生成。",
+        "current_step": "准备算法、周期和市场范围",
+    })
+    generated: list[dict] = []
+    failures: list[dict] = []
+    try:
+        app = QuantApp()
+        total = len(jobs)
+        for index, job in enumerate(jobs, start=1):
+            step = (
+                f"{index}/{total} {job['algorithm_label']} · {job['period_label']} · "
+                f"{job['scope_label']}"
+            )
+            record_task_event({
+                "action": "step",
+                "task_id": history_task_id,
+                "label": COMMAND_LABELS["run_all_reports"],
+                "category": "report",
+                "current_step": step,
+            })
+            try:
+                path = app.run(job["period"], scope=job["scope"], algorithm=job["algorithm"])
+                generated.append({**job, "path": path.relative_to(ROOT).as_posix()})
+            except Exception as exc:
+                failures.append({**job, "error": f"{type(exc).__name__}: {exc}"})
+        try:
+            sync_report_files()
+        except Exception as exc:
+            failures.append({
+                "algorithm": "report_sync",
+                "algorithm_label": "报告同步",
+                "period": "",
+                "period_label": "报告同步",
+                "scope": "",
+                "scope_label": "",
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+        duration_ms = int((dt.datetime.now() - started).total_seconds() * 1000)
+        output_lines = [
+            f"已生成 {len(generated)} 份全部范围报告。",
+            f"跳过 {len(skipped)} 个不可用算法周期。",
+        ]
+        if failures:
+            output_lines.append(f"失败 {len(failures)} 项：")
+            output_lines.extend(
+                f"- {item.get('algorithm_label')} {item.get('period_label')} {item.get('scope_label')}: {item.get('error')}"
+                for item in failures[:20]
+            )
+        else:
+            output_lines.append("全部可用报告生成完成。")
+        output = "\n".join(output_lines)
+        record_task_event({
+            "action": "failed" if failures else "complete",
+            "task_id": history_task_id,
+            "label": COMMAND_LABELS["run_all_reports"],
+            "category": "report",
+            "source": source,
+            "detail": output,
+            "duration_ms": duration_ms,
+            "failure_step": failures[0].get("error", "") if failures else "",
+            "error": output if failures else "",
+        })
+        return {
+            "ok": not failures,
+            "output": output,
+            "task_id": history_task_id,
+            "generated": len(generated),
+            "failed": len(failures),
+            "skipped": len(skipped),
+            "reports": generated,
+            "failures": failures,
+            "skipped_items": skipped,
+        }
+    finally:
+        REPORT_BATCH_LOCK.release()
+
+
+def include_unrun_algorithms_in_backtest(result: dict) -> dict:
+    """让尚未生成推荐批次的有效算法也出现在页面，并明确说明为何没有收益数据。"""
+    output = dict(result or {})
+    options = dict(output.get("options") or {})
+    option_rows = [dict(row) for row in options.get("algorithms", [])]
+    option_map = {str(row.get("value") or ""): row for row in option_rows}
+    comparison_rows = [dict(row) for row in output.get("algorithm_comparison", [])]
+    comparison_keys = {str(row.get("algorithm_key") or "") for row in comparison_rows}
+    selected = str((output.get("filters") or {}).get("algorithm") or "")
+    for item in algorithm_catalog_payload().get("algorithms", []):
+        key = str(item.get("key") or "")
+        if not key or (selected and key != selected):
+            continue
+        if key not in option_map:
+            row = {
+                "value": key,
+                "label": item.get("label") or key,
+                "version": item.get("version") or "-",
+                "count": 0,
+                "data_status": "尚未生成推荐批次",
+            }
+            option_rows.append(row)
+            option_map[key] = row
+        if key not in comparison_keys:
+            comparison_rows.append({
+                "algorithm_key": key,
+                "algorithm_label": item.get("label") or key,
+                "algorithm_version": item.get("version") or "-",
+                "recommendation_count": 0,
+                "evaluated_count": 0,
+                "comparison_rank": None,
+                "data_status": "尚未生成推荐批次",
+            })
+    option_rows.sort(key=lambda row: (str(row.get("label") or ""), str(row.get("value") or "")))
+    options["algorithms"] = option_rows
+    output["options"] = options
+    output["algorithm_comparison"] = comparison_rows
+    return output
+
+
+def requested_algorithm(raw_algorithm: str | None) -> str | None:
+    catalog = algorithm_catalog_payload()
+    available = {item["key"] for item in catalog.get("algorithms", [])}
+    key = _normalize_algorithm_key(raw_algorithm or catalog.get("default", DEFAULT_RECOMMENDATION_ALGORITHM))
+    return key if key in available else None
+
+
+REPORT_SYNC_PARSER_VERSION = "4"
+
+
+def _report_project_root(db_path: Path | None = None, root: Path | None = None) -> Path:
+    if root is not None:
+        return root.resolve()
+    if db_path is not None:
+        return db_path.resolve().parent.parent
+    return ROOT.resolve()
+
+
+def _report_number(value, default=None):
+    try:
+        number = float(str(value).strip().rstrip("%").replace(",", ""))
+        return number if pd.notna(number) else default
+    except Exception:
+        return default
+
+
+def _report_file_metadata(path: Path) -> dict | None:
+    period = path.parent.name
+    if period not in REPORT_PERIOD_LABELS:
+        return None
+    prefix = f"{period}_recommendation_"
+    if not path.name.startswith(prefix) or path.suffix.lower() != ".md":
+        return None
+    remainder = path.stem[len(prefix):]
+    algorithm_keys = {
+        str(item.get("key") or "")
+        for item in algorithm_catalog_payload().get("algorithms", [])
+        if item.get("key")
+    }
+    algorithm_keys.add(DEFAULT_RECOMMENDATION_ALGORITHM)
+    algorithm = DEFAULT_RECOMMENDATION_ALGORITHM
+    for key in sorted(algorithm_keys, key=len, reverse=True):
+        suffix = f"_{key}"
+        if remainder.endswith(suffix):
+            algorithm = key
+            remainder = remainder[:-len(suffix)]
+            break
+    scope = "all"
+    explicit_scope = False
+    for candidate in REPORT_SCOPES:
+        suffix = f"_{candidate}"
+        if remainder.endswith(suffix):
+            scope = candidate
+            remainder = remainder[:-len(suffix)]
+            explicit_scope = True
+            break
+    if not remainder:
+        return None
+    return {
+        "period": period,
+        "scope": scope,
+        "algorithm": _normalize_algorithm_key(algorithm),
+        "period_token": remainder,
+        "explicit_scope": explicit_scope,
+    }
+
+
+def _report_sync_candidates(root: Path) -> list[tuple[Path, dict]]:
+    selected: dict[tuple[str, str, str, str], tuple[Path, dict]] = {}
+    base = root / "data" / "reports"
+    if not base.exists():
+        return []
+    for period in REPORT_PERIOD_LABELS:
+        folder = base / period
+        if not folder.exists():
+            continue
+        for path in folder.glob("*.md"):
+            meta = _report_file_metadata(path)
+            if meta is None:
+                continue
+            key = (meta["period"], meta["period_token"], meta["scope"], meta["algorithm"])
+            previous = selected.get(key)
+            if previous is None or (meta["explicit_scope"] and not previous[1]["explicit_scope"]):
+                selected[key] = (path, meta)
+    return sorted(selected.values(), key=lambda item: item[0].as_posix())
+
+
+def _infer_report_signal_type(strategy_name: str, section: str) -> str:
+    text = f"{strategy_name} {section}".lower()
+    if "cycle" in text and ("top" in text or "顶部" in text):
+        return "cycle_top_risk"
+    if "cycle" in text and ("bottom" in text or "底部" in text):
+        return "cycle_bottom_opportunity"
+    if "grid" in text or "网格" in text:
+        return "grid_watch"
+    if any(token in text for token in ["trigger", "trend", "rotation", "allocation", "触发", "主线", "配置"]):
+        return "buy_watch"
+    return "watch"
+
+
+def parse_report_markdown(
+    path: Path,
+    period: str,
+    scope: str,
+    algorithm: str,
+    root: Path | None = None,
+) -> dict:
+    """把控制台生成的 Markdown 报告解析为推荐实验和结构化明细。"""
+    selected_root = (root or ROOT).resolve()
+    text = path.read_text(encoding="utf-8")
+    catalog = algorithm_catalog_payload()
+    profile = next(
+        (item for item in catalog.get("algorithms", []) if item.get("key") == algorithm),
+        {"key": algorithm, "label": algorithm, "version": "1.0", "description": "由 Markdown 报告同步。"},
+    )
+    report_date_match = re.search(r"^推荐日期：([^\s]+)", text, re.MULTILINE)
+    report_date = report_date_match.group(1).strip() if report_date_match else dt.date.today().isoformat()
+    algorithm_match = re.search(r"^- 推荐算法：(.+?)（([a-zA-Z0-9_-]+) v([^）]+)）", text, re.MULTILINE)
+    algorithm_label = algorithm_match.group(1).strip() if algorithm_match else str(profile.get("label") or algorithm)
+    algorithm_key = _normalize_algorithm_key(algorithm_match.group(2) if algorithm_match else algorithm)
+    algorithm_version = algorithm_match.group(3).strip() if algorithm_match else str(profile.get("version") or "1.0")
+    description_match = re.search(r"^- 算法说明：(.+)$", text, re.MULTILINE)
+    algorithm_description = description_match.group(1).strip() if description_match else str(profile.get("description") or "由 Markdown 报告同步。")
+    run_match = re.search(r"^- 实验编号：([^\s]+)", text, re.MULTILINE)
+    source_run_id = run_match.group(1).strip() if run_match else ""
+    candidate_match = re.search(r"^- 算法筛选前候选：([\d,]+) 条", text, re.MULTILINE)
+    market_regime_match = re.search(r"^- 结论：(.+)$", text, re.MULTILINE)
+    market_position_match = re.search(r"^- 建议总仓位：([\d.]+)%", text, re.MULTILINE)
+    market_reason_match = re.search(r"^- 说明：(.+)$", text, re.MULTILINE)
+
+    current_section = ""
+    current_item: dict | None = None
+    items: list[dict] = []
+    field_names = [
+        ("建议减仓/卖出", "predicted_sell_price"),
+        ("预测卖出", "predicted_sell_price"),
+        ("参考价", "entry_price"),
+        ("原始分", "base_score"),
+        ("分数", "algorithm_score"),
+        ("买入", "entry_price"),
+        ("预警失效", "invalid_price"),
+        ("失效", "invalid_price"),
+        ("止损", "stop_loss"),
+        ("建议新增仓位", "max_position_pct"),
+        ("仓位", "max_position_pct"),
+    ]
+    date_pattern = re.compile(
+        r"日期：推荐 ([^|]+?) \| 买入 ([^ ]+) 至 ([^ ]+) \| 预计卖出 ([^ ]+) 至 ([^ ]+) \| 有效 ([^ ]+) 至 ([^ ]+)"
+    )
+    cycle_date_pattern = re.compile(
+        r"日期：预警 ([^|]+?) \| 减仓观察 ([^ ]+) 至 ([^ ]+) \| 风险观察 ([^ ]+) 至 ([^ ]+) \| 有效 ([^ ]+) 至 ([^ ]+)"
+    )
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        if line.startswith("## "):
+            current_section = re.sub(r"（[\d,]+）$", "", line[3:].strip())
+            current_item = None
+            continue
+        main_match = re.match(r"^- ([0-9]{6}[.](?:SH|SZ|BJ)) (.+?) \| (.+)$", line)
+        if main_match:
+            symbol = main_match.group(1).strip()
+            name = main_match.group(2).strip()
+            parts = [part.strip() for part in main_match.group(3).split(" | ")]
+            strategy_name = parts[0] if parts else ""
+            values: dict[str, float | None] = {}
+            for part in parts[1:]:
+                for label, key in field_names:
+                    if part.startswith(f"{label} "):
+                        values[key] = _report_number(part[len(label) + 1:])
+                        break
+            algorithm_score = values.get("algorithm_score")
+            base_score = values.get("base_score") if values.get("base_score") is not None else algorithm_score
+            entry_price = values.get("entry_price")
+            predicted_sell_price = values.get("predicted_sell_price")
+            stop_loss = values.get("stop_loss")
+            reward_risk_ratio = None
+            if entry_price and predicted_sell_price and stop_loss and entry_price > stop_loss:
+                reward_risk_ratio = round((predicted_sell_price - entry_price) / (entry_price - stop_loss), 4)
+            asset_type = "etf" if "etf" in strategy_name.lower() or "grid" in strategy_name.lower() or "ETF" in current_section else "stock"
+            current_item = {
+                "rank": len(items) + 1,
+                "symbol": symbol,
+                "name": name,
+                "asset_type": asset_type,
+                "strategy_name": strategy_name,
+                "signal_type": _infer_report_signal_type(strategy_name, current_section),
+                "base_score": base_score,
+                "algorithm_score": algorithm_score,
+                "entry_price": entry_price,
+                "predicted_sell_price": predicted_sell_price,
+                "invalid_price": values.get("invalid_price"),
+                "stop_loss": stop_loss,
+                "max_position_pct": values.get("max_position_pct") / 100.0 if values.get("max_position_pct") is not None else None,
+                "reward_risk_ratio": reward_risk_ratio,
+                "data_trade_date": None,
+                "daily_volume": None,
+                "daily_amount": None,
+                "volume_ratio_5": None,
+                "volume_ratio_20": None,
+                "amount_ratio_5": None,
+                "amount_ratio_20": None,
+                "turnover_rate": None,
+                "volume_strength": None,
+                "volume_score": 0.0,
+                "volume_state": "暂无量能",
+                "buy_start": None,
+                "buy_end": None,
+                "sell_start": None,
+                "sell_end": None,
+                "valid_until": None,
+                "take_profit_rule": "",
+                "reason": "",
+                "risk_note": "",
+                "ml_used": False,
+                "ml_model_label": "",
+                "ml_expected_return_pct": None,
+                "ml_win_probability": None,
+                "ml_expected_upside_pct": None,
+                "ml_expected_drawdown_pct": None,
+                "ml_confidence": None,
+                "ml_return_signal_available": False,
+                "ml_probability_signal_available": False,
+                "ml_calibrated": False,
+                "ml_explanation": "",
+                "cycle_used": False,
+                "cycle_key": "",
+                "cycle_label": "",
+                "cycle_signal": "top" if "cycle_" in strategy_name and strategy_name.endswith("_top") else "bottom" if "cycle_" in strategy_name and strategy_name.endswith("_bottom") else "",
+                "cycle_model_key": "",
+                "cycle_model_label": "",
+                "cycle_training_run_id": "",
+                "cycle_top_probability": None,
+                "cycle_bottom_probability": None,
+                "cycle_rule_top_probability": None,
+                "cycle_rule_bottom_probability": None,
+                "cycle_quality_score": None,
+                "cycle_confidence": None,
+                "cycle_explanation": "",
+                "outcome_status": "pending",
+            }
+            items.append(current_item)
+            continue
+        if current_item is None or not line.startswith("  - "):
+            continue
+        detail = line[4:].strip()
+        date_match = date_pattern.search(detail)
+        if not date_match:
+            date_match = cycle_date_pattern.search(detail)
+        if date_match:
+            current_item.update({
+                "buy_start": date_match.group(2).strip(),
+                "buy_end": date_match.group(3).strip(),
+                "sell_start": date_match.group(4).strip(),
+                "sell_end": date_match.group(5).strip(),
+                "valid_until": date_match.group(7).strip(),
+            })
+        elif detail.startswith("量能："):
+            volume_parts = [part.strip() for part in detail[len("量能："):].split(" | ")]
+            volume_fields = {
+                "数据日": "data_trade_date",
+                "成交量": "daily_volume",
+                "成交额": "daily_amount",
+                "量比5": "volume_ratio_5",
+                "量比20": "volume_ratio_20",
+                "成交额比5": "amount_ratio_5",
+                "成交额比20": "amount_ratio_20",
+                "换手率": "turnover_rate",
+                "综合强度": "volume_strength",
+                "状态": "volume_state",
+                "量能分": "volume_score",
+            }
+            text_fields = {"data_trade_date", "volume_state"}
+            for part in volume_parts:
+                for label, key in volume_fields.items():
+                    prefix = f"{label} "
+                    if not part.startswith(prefix):
+                        continue
+                    raw_value = part[len(prefix):].strip()
+                    current_item[key] = raw_value if key in text_fields else _report_number(raw_value)
+                    break
+        elif detail.startswith("卖出规则："):
+            current_item["take_profit_rule"] = detail[len("卖出规则："):].strip()
+        elif detail.startswith("机器学习："):
+            ml_text = detail[len("机器学习："):].strip()
+            current_item["ml_used"] = True
+            current_item["ml_explanation"] = ml_text
+            current_item["ml_calibrated"] = "已结合历史真实结果校准" in ml_text
+            current_item["ml_return_signal_available"] = "收益排序" in ml_text and "收益回归未通过门槛" not in ml_text
+            current_item["ml_probability_signal_available"] = "涨跌概率" in ml_text and "方向分类未通过门槛" not in ml_text
+            label_match = re.match(r"(.+?)(?:（已验证能力：.*?）)?：", ml_text)
+            if label_match:
+                current_item["ml_model_label"] = label_match.group(1).strip()
+            return_match = re.search(r"净收益\s*([+-]?[\d.]+)%", ml_text)
+            probability_match = re.search(r"上涨概率\s*([\d.]+)%", ml_text)
+            range_match = re.search(r"预期区间\s*([+-]?[\d.]+)%~([+-]?[\d.]+)%", ml_text)
+            confidence_match = re.search(r"置信度\s*([\d.]+)%", ml_text)
+            if return_match:
+                current_item["ml_expected_return_pct"] = _report_number(return_match.group(1))
+            if probability_match:
+                current_item["ml_win_probability"] = _report_number(probability_match.group(1), 0.0) / 100.0
+            if range_match:
+                current_item["ml_expected_drawdown_pct"] = _report_number(range_match.group(1))
+                current_item["ml_expected_upside_pct"] = _report_number(range_match.group(2))
+            if confidence_match:
+                current_item["ml_confidence"] = _report_number(confidence_match.group(1), 0.0) / 100.0
+        elif detail.startswith("周期顶底："):
+            cycle_text = detail[len("周期顶底："):].strip()
+            current_item["cycle_used"] = True
+            current_item["cycle_explanation"] = cycle_text
+            parts = [part.strip() for part in cycle_text.split(" | ")]
+            if parts:
+                current_item["cycle_label"] = parts[0]
+                current_item["cycle_key"] = "short" if "短" in parts[0] else "long" if "长" in parts[0] else ""
+            for part in parts[1:]:
+                if part.startswith("标的类型 "):
+                    current_item["asset_type"] = "etf" if "ETF" in part else "stock"
+                elif part.startswith("顶部概率 "):
+                    current_item["cycle_top_probability"] = _report_number(part[len("顶部概率 "):], 0.0) / 100.0
+                elif part.startswith("底部概率 "):
+                    current_item["cycle_bottom_probability"] = _report_number(part[len("底部概率 "):], 0.0) / 100.0
+                elif part.startswith("模型 "):
+                    current_item["cycle_model_label"] = part[len("模型 "):].strip()
+                elif part.startswith("质量 "):
+                    current_item["cycle_quality_score"] = _report_number(part[len("质量 "):], 0.0) / 100.0
+                elif part.startswith("置信度 "):
+                    current_item["cycle_confidence"] = _report_number(part[len("置信度 "):], 0.0) / 100.0
+        elif detail.startswith("理由："):
+            current_item["reason"] = detail[len("理由："):].strip()
+        elif detail.startswith("风险："):
+            current_item["risk_note"] = detail[len("风险："):].strip()
+
+    try:
+        report_path = path.resolve().relative_to(selected_root).as_posix()
+    except Exception:
+        report_path = str(path.resolve())
+    return {
+        "source_run_id": source_run_id,
+        "report_date": report_date,
+        "period": period,
+        "scope": scope,
+        "algorithm_key": algorithm_key,
+        "algorithm_label": algorithm_label,
+        "algorithm_version": algorithm_version,
+        "algorithm_description": algorithm_description,
+        "market_regime": market_regime_match.group(1).strip() if market_regime_match else "",
+        "market_position": _report_number(market_position_match.group(1), 0.0) / 100.0 if market_position_match else 0.0,
+        "market_reason": market_reason_match.group(1).strip() if market_reason_match else "",
+        "base_candidate_count": int(str(candidate_match.group(1)).replace(",", "")) if candidate_match else len(items),
+        "recommendation_count": len(items),
+        "report_path": report_path,
+        "items": items,
+    }
+
+
+def _ensure_report_sync_state(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS report_sync_state (
+            report_path TEXT PRIMARY KEY,
+            source_mtime_ns INTEGER NOT NULL,
+            source_size INTEGER NOT NULL,
+            content_hash TEXT NOT NULL,
+            parser_version TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            synced_at TEXT NOT NULL,
+            suppressed INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+
+
+def _ensure_recommendation_volume_columns(conn: sqlite3.Connection) -> None:
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(recommendation_items)")}
+    for column, sql_type in RECOMMENDATION_VOLUME_COLUMNS.items():
+        if column not in existing:
+            conn.execute(f"ALTER TABLE recommendation_items ADD COLUMN {column} {sql_type}")
+
+
+def _insert_report_sync_items(conn: sqlite3.Connection, run_id: str, items: list[dict]) -> None:
+    columns = [
+        "run_id", "rank", "symbol", "name", "asset_type", "strategy_name", "signal_type",
+        "base_score", "algorithm_score", "entry_price", "predicted_sell_price",
+        "invalid_price", "stop_loss", "max_position_pct", "reward_risk_ratio",
+        "data_trade_date", "daily_volume", "daily_amount", "volume_ratio_5",
+        "volume_ratio_20", "amount_ratio_5", "amount_ratio_20", "turnover_rate",
+        "volume_strength", "volume_score", "volume_state",
+        "buy_start", "buy_end", "sell_start", "sell_end", "valid_until",
+        "take_profit_rule", "reason", "risk_note", "ml_used", "ml_model_label",
+        "ml_expected_return_pct", "ml_win_probability", "ml_expected_upside_pct",
+        "ml_expected_drawdown_pct", "ml_confidence",
+        "ml_return_signal_available", "ml_probability_signal_available", "ml_calibrated",
+        "ml_explanation", "cycle_used", "cycle_key", "cycle_label", "cycle_signal",
+        "cycle_model_key", "cycle_model_label", "cycle_training_run_id",
+        "cycle_top_probability", "cycle_bottom_probability",
+        "cycle_rule_top_probability", "cycle_rule_bottom_probability",
+        "cycle_quality_score", "cycle_confidence", "cycle_explanation", "outcome_status",
+    ]
+    rows = [
+        (
+            run_id, item["rank"], item["symbol"], item["name"], item["asset_type"],
+            item["strategy_name"], item["signal_type"], item["base_score"],
+            item["algorithm_score"], item["entry_price"], item["predicted_sell_price"],
+            item["invalid_price"], item["stop_loss"], item["max_position_pct"],
+            item["reward_risk_ratio"], item.get("data_trade_date"), item.get("daily_volume"),
+            item.get("daily_amount"), item.get("volume_ratio_5"), item.get("volume_ratio_20"),
+            item.get("amount_ratio_5"), item.get("amount_ratio_20"), item.get("turnover_rate"),
+            item.get("volume_strength"), item.get("volume_score", 0.0), item.get("volume_state", "暂无量能"),
+            item["buy_start"], item["buy_end"], item["sell_start"], item["sell_end"], item["valid_until"],
+            item["take_profit_rule"], item["reason"], item["risk_note"],
+            int(bool(item.get("ml_used"))), item.get("ml_model_label", ""),
+            item.get("ml_expected_return_pct"), item.get("ml_win_probability"),
+            item.get("ml_expected_upside_pct"), item.get("ml_expected_drawdown_pct"),
+            item.get("ml_confidence"), int(bool(item.get("ml_return_signal_available"))),
+            int(bool(item.get("ml_probability_signal_available"))), int(bool(item.get("ml_calibrated"))),
+            item.get("ml_explanation", ""), int(bool(item.get("cycle_used"))),
+            item.get("cycle_key", ""), item.get("cycle_label", ""), item.get("cycle_signal", ""),
+            item.get("cycle_model_key", ""), item.get("cycle_model_label", ""),
+            item.get("cycle_training_run_id", ""), item.get("cycle_top_probability"),
+            item.get("cycle_bottom_probability"), item.get("cycle_rule_top_probability"),
+            item.get("cycle_rule_bottom_probability"), item.get("cycle_quality_score"),
+            item.get("cycle_confidence"), item.get("cycle_explanation", ""), item["outcome_status"],
+        )
+        for item in items
+    ]
+    conn.executemany(
+        f"INSERT INTO recommendation_items ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+        rows,
+    )
+
+
+def sync_report_files(db_path: Path | None = None, root: Path | None = None) -> dict:
+    with REPORT_SYNC_LOCK:
+        return _sync_report_files(db_path, root)
+
+
+def _sync_report_files(db_path: Path | None = None, root: Path | None = None) -> dict:
+    """按文件修改时间增量同步 Markdown 报告到推荐实验表。"""
+    selected_db = db_path or DB_PATH
+    selected_root = _report_project_root(db_path, root)
+    candidates = _report_sync_candidates(selected_root)
+    if not selected_db.exists() or not candidates:
+        return {"ok": True, "scanned": len(candidates), "synced": 0, "skipped": len(candidates)}
+    synced = skipped = 0
+    with sqlite3.connect(selected_db) as conn:
+        conn.row_factory = sqlite3.Row
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if not {"recommendation_runs", "recommendation_items"}.issubset(tables):
+            return {"ok": True, "scanned": len(candidates), "synced": 0, "skipped": len(candidates)}
+        _ensure_recommendation_volume_columns(conn)
+        _ensure_report_sync_state(conn)
+        for path, meta in candidates:
+            stat = path.stat()
+            rel_path = path.resolve().relative_to(selected_root).as_posix()
+            state = conn.execute("SELECT * FROM report_sync_state WHERE report_path = ?", (rel_path,)).fetchone()
+            state_run_exists = bool(state and conn.execute(
+                "SELECT 1 FROM recommendation_runs WHERE run_id = ?", (state["run_id"],)
+            ).fetchone())
+            if (
+                state
+                and int(state["source_mtime_ns"]) == int(stat.st_mtime_ns)
+                and int(state["source_size"]) == int(stat.st_size)
+                and str(state["parser_version"]) == REPORT_SYNC_PARSER_VERSION
+            ):
+                if int(state["suppressed"] or 0) or state_run_exists:
+                    skipped += 1
+                    continue
+            text = path.read_text(encoding="utf-8")
+            content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            parsed = parse_report_markdown(path, meta["period"], meta["scope"], meta["algorithm"], selected_root)
+            synthetic_id = f"sync-{parsed['report_date'].replace('-', '')}-{meta['period']}-{meta['scope']}-{meta['algorithm']}-{content_hash[:10]}"
+            run_id = parsed["source_run_id"] or synthetic_id
+            existing = conn.execute("SELECT * FROM recommendation_runs WHERE run_id = ?", (run_id,)).fetchone()
+            existing_items = int(conn.execute(
+                "SELECT COUNT(*) FROM recommendation_items WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]) if existing else 0
+            refresh_existing = bool(
+                existing
+                and (
+                    (state and str(state["run_id"]) == run_id and str(state["content_hash"]) != content_hash)
+                    or (state and str(state["run_id"]) == run_id and str(state["parser_version"]) != REPORT_SYNC_PARSER_VERSION)
+                    or (existing_items == 0 and parsed["recommendation_count"] > 0)
+                )
+            )
+            created_at = dt.datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds")
+            sync_snapshot = json.dumps({"source": "markdown_sync", "content_hash": content_hash}, ensure_ascii=False)
+            if existing is None:
+                conn.execute("""
+                    INSERT INTO recommendation_runs (
+                        run_id, created_at, report_date, period, scope, algorithm_key,
+                        algorithm_label, algorithm_version, algorithm_description,
+                        config_hash, config_snapshot, algorithm_config, market_regime,
+                        market_position, market_reason, base_candidate_count,
+                        recommendation_count, report_path, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'complete')
+                """, (
+                    run_id, created_at, parsed["report_date"], parsed["period"], parsed["scope"],
+                    parsed["algorithm_key"], parsed["algorithm_label"], parsed["algorithm_version"],
+                    parsed["algorithm_description"], content_hash, sync_snapshot, sync_snapshot,
+                    parsed["market_regime"], parsed["market_position"], parsed["market_reason"],
+                    parsed["base_candidate_count"], parsed["recommendation_count"], parsed["report_path"],
+                ))
+                _insert_report_sync_items(conn, run_id, parsed["items"])
+                synced += 1
+            elif refresh_existing:
+                conn.execute("DELETE FROM recommendation_items WHERE run_id = ?", (run_id,))
+                conn.execute("""
+                    UPDATE recommendation_runs SET
+                        report_date = ?, period = ?, scope = ?, algorithm_key = ?,
+                        algorithm_label = ?, algorithm_version = ?, algorithm_description = ?,
+                        base_candidate_count = ?, recommendation_count = ?, report_path = ?, status = 'complete'
+                    WHERE run_id = ?
+                """, (
+                    parsed["report_date"], parsed["period"], parsed["scope"], parsed["algorithm_key"],
+                    parsed["algorithm_label"], parsed["algorithm_version"], parsed["algorithm_description"],
+                    parsed["base_candidate_count"], parsed["recommendation_count"], parsed["report_path"], run_id,
+                ))
+                _insert_report_sync_items(conn, run_id, parsed["items"])
+                synced += 1
+            else:
+                skipped += 1
+            conn.execute("""
+                INSERT INTO report_sync_state (
+                    report_path, source_mtime_ns, source_size, content_hash,
+                    parser_version, run_id, synced_at, suppressed
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                ON CONFLICT(report_path) DO UPDATE SET
+                    source_mtime_ns = excluded.source_mtime_ns,
+                    source_size = excluded.source_size,
+                    content_hash = excluded.content_hash,
+                    parser_version = excluded.parser_version,
+                    run_id = excluded.run_id,
+                    synced_at = excluded.synced_at,
+                    suppressed = 0
+            """, (
+                rel_path, int(stat.st_mtime_ns), int(stat.st_size), content_hash,
+                REPORT_SYNC_PARSER_VERSION, run_id, dt.datetime.now().isoformat(timespec="seconds"),
+            ))
+    return {"ok": True, "scanned": len(candidates), "synced": synced, "skipped": skipped}
+
+
+def recommendation_history_payload(
+    page: int = 1,
+    page_size: int = 10,
+    db_path: Path | None = None,
+    root: Path | None = None,
+) -> dict:
+    """分页返回推荐算法实验记录，并补充报告文件与回测进度。"""
+    safe_page = max(1, int(page))
+    safe_page_size = max(1, min(int(page_size), 200))
+    selected_db = db_path or DB_PATH
+    selected_root = _report_project_root(db_path, root)
+    empty = {
+        "ok": True,
+        "runs": [],
+        "summary": [],
+        "page": safe_page,
+        "page_size": safe_page_size,
+        "total": 0,
+        "total_pages": 1,
+    }
+    if not selected_db.exists():
+        return empty
+    try:
+        sync_info = sync_report_files(selected_db, selected_root)
+    except Exception as exc:
+        sync_info = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    try:
+        with sqlite3.connect(selected_db) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = {
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if not {"recommendation_runs", "recommendation_items"}.issubset(tables):
+                return empty
+            total = int(conn.execute("SELECT COUNT(*) FROM recommendation_runs").fetchone()[0])
+            total_pages = max(1, (total + safe_page_size - 1) // safe_page_size)
+            safe_page = min(safe_page, total_pages)
+            offset = (safe_page - 1) * safe_page_size
+            runs = [dict(row) for row in conn.execute("""
+                SELECT
+                    r.run_id, r.created_at, r.report_date, r.period, r.scope,
+                    r.algorithm_key, r.algorithm_label, r.algorithm_version,
+                    r.config_hash, r.base_candidate_count, r.recommendation_count,
+                    r.report_path, r.status,
+                    COALESCE(SUM(CASE WHEN i.outcome_status = 'evaluated' THEN 1 ELSE 0 END), 0) AS evaluated_count,
+                    COALESCE(SUM(CASE WHEN i.outcome_status = 'open' THEN 1 ELSE 0 END), 0) AS open_count,
+                    COALESCE(SUM(CASE WHEN i.outcome_status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count,
+                    COALESCE(SUM(CASE WHEN i.outcome_status = 'not_filled' THEN 1 ELSE 0 END), 0) AS not_filled_count,
+                    AVG(CASE WHEN i.outcome_status = 'evaluated' THEN i.return_pct END) AS avg_return_pct,
+                    AVG(CASE WHEN i.outcome_status = 'evaluated' AND i.return_pct > 0 THEN 1.0
+                             WHEN i.outcome_status = 'evaluated' THEN 0.0 END) AS win_rate
+                FROM recommendation_runs r
+                LEFT JOIN recommendation_items i ON i.run_id = r.run_id
+                GROUP BY r.run_id
+                ORDER BY r.created_at DESC, r.run_id DESC
+                LIMIT ? OFFSET ?
+            """, (safe_page_size, offset)).fetchall()]
+            summary = [dict(row) for row in conn.execute("""
+                WITH item_metrics AS (
+                    SELECT
+                        run_id,
+                        SUM(CASE WHEN outcome_status = 'evaluated' THEN 1 ELSE 0 END) AS evaluated_count,
+                        SUM(CASE WHEN outcome_status = 'evaluated' THEN return_pct ELSE 0 END) AS return_sum,
+                        SUM(CASE WHEN outcome_status = 'evaluated' AND return_pct > 0 THEN 1 ELSE 0 END) AS win_count
+                    FROM recommendation_items
+                    GROUP BY run_id
+                )
+                SELECT
+                    r.algorithm_key, r.algorithm_label,
+                    COUNT(*) AS run_count,
+                    SUM(r.recommendation_count) AS recommendation_count,
+                    COALESCE(SUM(m.evaluated_count), 0) AS evaluated_count,
+                    CASE WHEN COALESCE(SUM(m.evaluated_count), 0) > 0
+                         THEN SUM(m.return_sum) / SUM(m.evaluated_count) END AS avg_return_pct,
+                    CASE WHEN COALESCE(SUM(m.evaluated_count), 0) > 0
+                         THEN 1.0 * SUM(m.win_count) / SUM(m.evaluated_count) END AS win_rate
+                FROM recommendation_runs r
+                LEFT JOIN item_metrics m ON m.run_id = r.run_id
+                GROUP BY r.algorithm_key, r.algorithm_label
+                ORDER BY run_count DESC, r.algorithm_key
+            """).fetchall()]
+        for row in runs:
+            row["config_hash_short"] = str(row.get("config_hash", ""))[:12]
+            row["avg_return_pct"] = round(float(row["avg_return_pct"]), 4) if row.get("avg_return_pct") is not None else None
+            row["win_rate"] = round(float(row["win_rate"]) * 100, 2) if row.get("win_rate") is not None else None
+            evaluated_count = int(row.get("evaluated_count") or 0)
+            open_count = int(row.get("open_count") or 0)
+            row["backtest_status"] = "已回测" if evaluated_count else "持仓中" if open_count else "待回测"
+            report = resolve_markdown_path(str(row.get("report_path") or ""), root=selected_root)
+            row["report_exists"] = report is not None
+            row["report_name"] = report.name if report is not None else ""
+        for row in summary:
+            row["win_rate"] = round(float(row["win_rate"]) * 100, 2) if row.get("win_rate") is not None else None
+            row["avg_return_pct"] = round(float(row["avg_return_pct"]), 4) if row.get("avg_return_pct") is not None else None
+        return {
+            "ok": True,
+            "runs": runs,
+            "summary": summary,
+            "page": safe_page,
+            "page_size": safe_page_size,
+            "total": total,
+            "total_pages": total_pages,
+            "report_sync": sync_info,
+        }
+    except sqlite3.Error as exc:
+        return {**empty, "ok": False, "error": f"SQLite: {exc}"}
+
+
+def recommendation_run_report_payload(
+    run_id: str,
+    db_path: Path | None = None,
+    root: Path | None = None,
+) -> dict:
+    """安全读取某次算法实验保存的 Markdown 报告。"""
+    selected_db = db_path or DB_PATH
+    selected_root = _report_project_root(db_path, root)
+    safe_run_id = str(run_id or "").strip()
+    if not safe_run_id:
+        return {"ok": False, "error": "缺少实验记录编号", "status": 400}
+    if not selected_db.exists():
+        return {"ok": False, "error": "实验记录数据库不存在", "status": 404}
+    try:
+        with sqlite3.connect(selected_db) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("""
+                SELECT run_id, created_at, period, scope, algorithm_label,
+                       algorithm_key, report_path
+                FROM recommendation_runs
+                WHERE run_id = ?
+            """, (safe_run_id,)).fetchone()
+    except sqlite3.Error as exc:
+        return {"ok": False, "error": f"SQLite: {exc}", "status": 500}
+    if row is None:
+        return {"ok": False, "error": "实验记录不存在或已删除", "status": 404}
+    result = dict(row)
+    report = resolve_markdown_path(str(result.get("report_path") or ""), root=selected_root)
+    if report is None:
+        return {"ok": False, "error": "报告文件不存在或路径不安全", "status": 404}
+    return {
+        "ok": True,
+        "run": result,
+        "report_path": report.relative_to(selected_root.resolve()).as_posix(),
+        "html": markdown_to_html(report.read_text(encoding="utf-8")),
+    }
+
+
+def delete_recommendation_run(run_id: str, db_path: Path | None = None) -> dict:
+    """在一个事务中删除实验及其推荐明细，保留磁盘上的报告文件。"""
+    selected_db = db_path or DB_PATH
+    safe_run_id = str(run_id or "").strip()
+    if not safe_run_id:
+        return {"ok": False, "error": "缺少实验记录编号", "status": 400}
+    if not selected_db.exists():
+        return {"ok": False, "error": "实验记录数据库不存在", "status": 404}
+    try:
+        with sqlite3.connect(selected_db) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT run_id, report_path FROM recommendation_runs WHERE run_id = ?",
+                (safe_run_id,),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "error": "实验记录不存在或已删除", "status": 404}
+            item_count = int(conn.execute(
+                "SELECT COUNT(*) FROM recommendation_items WHERE run_id = ?",
+                (safe_run_id,),
+            ).fetchone()[0])
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "report_sync_state" in tables:
+                conn.execute(
+                    "UPDATE report_sync_state SET suppressed = 1 WHERE run_id = ?",
+                    (safe_run_id,),
+                )
+            if "ml_prediction_log" in tables:
+                conn.execute("DELETE FROM ml_prediction_log WHERE recommendation_run_id = ?", (safe_run_id,))
+            conn.execute("DELETE FROM recommendation_items WHERE run_id = ?", (safe_run_id,))
+            conn.execute("DELETE FROM recommendation_runs WHERE run_id = ?", (safe_run_id,))
+        return {
+            "ok": True,
+            "run_id": safe_run_id,
+            "deleted_items": item_count,
+            "report_path": str(row["report_path"] or ""),
+            "report_file_deleted": False,
+        }
+    except sqlite3.Error as exc:
+        return {"ok": False, "error": f"SQLite: {exc}", "status": 500}
+
+
+def report_data_payload(
+    period: str,
+    scope: str,
+    algorithm: str,
+    db_path: Path | None = None,
+    run_id: str = "",
+    root: Path | None = None,
+) -> dict:
+    """返回指定报告组合或实验编号的结构化推荐，供统一报告查看器使用。"""
+    selected_db = db_path or DB_PATH
+    selected_root = _report_project_root(db_path, root)
+    safe_run_id = str(run_id or "").strip()
+    empty = {
+        "ok": True,
+        "run": None,
+        "items": [],
+        "available": [],
+        "labels": {
+            "periods": REPORT_PERIOD_LABELS,
+            "scopes": REPORT_SCOPE_LABELS,
+            "assets": ASSET_TYPE_LABELS,
+            "strategies": STRATEGY_LABELS,
+            "signals": SIGNAL_TYPE_LABELS,
+            "outcomes": OUTCOME_LABELS,
+        },
+    }
+    if not selected_db.exists():
+        return empty
+    try:
+        sync_info = sync_report_files(selected_db, selected_root)
+    except Exception as exc:
+        sync_info = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    with sqlite3.connect(selected_db) as conn:
+        conn.row_factory = sqlite3.Row
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if not {"recommendation_runs", "recommendation_items"}.issubset(tables):
+            return empty
+
+        available = [dict(row) for row in conn.execute("""
+            WITH latest_runs AS (
+                SELECT r.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY period, scope, algorithm_key
+                           ORDER BY created_at DESC, run_id DESC
+                       ) AS latest_rank
+                FROM recommendation_runs r
+                WHERE status = 'complete'
+            )
+            SELECT run_id, period, scope, algorithm_key, algorithm_label,
+                   algorithm_version, report_date, created_at,
+                   recommendation_count, report_path
+            FROM latest_runs
+            WHERE latest_rank = 1
+            ORDER BY period, scope, algorithm_key
+        """).fetchall()]
+
+        if safe_run_id:
+            run_row = conn.execute("""
+                SELECT * FROM recommendation_runs
+                WHERE run_id = ? AND status = 'complete'
+                LIMIT 1
+            """, (safe_run_id,)).fetchone()
+        else:
+            run_row = conn.execute("""
+                SELECT *
+                FROM recommendation_runs
+                WHERE period = ? AND scope = ? AND algorithm_key = ? AND status = 'complete'
+                ORDER BY created_at DESC, run_id DESC
+                LIMIT 1
+            """, (period, scope, algorithm)).fetchone()
+        if run_row is None:
+            return {**empty, "available": available, "report_sync": sync_info}
+
+        run = dict(run_row)
+        run["period_label"] = REPORT_PERIOD_LABELS.get(str(run.get("period")), str(run.get("period") or ""))
+        run["scope_label"] = REPORT_SCOPE_LABELS.get(str(run.get("scope")), str(run.get("scope") or ""))
+        item_rows = [dict(row) for row in conn.execute("""
+            SELECT *
+            FROM recommendation_items
+            WHERE run_id = ?
+            ORDER BY rank
+        """, (run["run_id"],)).fetchall()]
+
+    items = []
+    for row in item_rows:
+        asset_type = str(row.get("asset_type") or "")
+        strategy_name = str(row.get("strategy_name") or "")
+        outcome_status = str(row.get("outcome_status") or "pending")
+        row["asset_type_label"] = ASSET_TYPE_LABELS.get(asset_type, asset_type or "未分类")
+        row["strategy_label"] = STRATEGY_LABELS.get(strategy_name, strategy_name or "未分类")
+        signal_type = str(row.get("signal_type") or "")
+        row["signal_type_label"] = SIGNAL_TYPE_LABELS.get(signal_type, signal_type or "未分类")
+        row["outcome_label"] = OUTCOME_LABELS.get(outcome_status, outcome_status)
+        row["volume_state"] = str(row.get("volume_state") or "暂无量能")
+        row["ml_used"] = bool(row.get("ml_used"))
+        row["ml_calibrated"] = bool(row.get("ml_calibrated"))
+        row["cycle_used"] = bool(row.get("cycle_used"))
+        if not row["ml_used"]:
+            row["ml_model_label"] = "规则回退"
+        if row["cycle_used"] and not row.get("cycle_model_label"):
+            row["cycle_model_label"] = "周期规则回退"
+        row["display_return_pct"] = (
+            row.get("return_pct")
+            if outcome_status == "evaluated"
+            else row.get("unrealized_return_pct") if outcome_status == "open" else None
+        )
+        items.append(row)
+
+    return {
+        **empty,
+        "run": run,
+        "items": items,
+        "available": available,
+        "report_sync": sync_info,
+    }
+
+
+def table_or_fallback(tables: dict, table: str, fallback) -> int:
+    if table in tables:
+        try:
+            return int(tables.get(table) or 0)
+        except Exception:
+            return 0
+    return int(fallback())
+
+
+def report_info(
+    kind: str,
+    scope: str = "all",
+    algorithm: str = DEFAULT_RECOMMENDATION_ALGORITHM,
+) -> dict:
+    scope_key = normalize_scope(scope)
+    algorithm_key = _normalize_algorithm_key(algorithm)
+    path = latest_report(kind, scope_key, algorithm_key)
+    if path is None:
+        return {
+            "exists": False,
+            "scope": scope_key,
+            "scope_label": REPORT_SCOPE_LABELS.get(scope_key, scope_key),
+            "algorithm": algorithm_key,
+            "path": "",
+            "updated_at": "",
+            "size": 0,
+        }
+    stat = path.stat()
+    return {
+        "exists": True,
+        "scope": scope_key,
+        "scope_label": REPORT_SCOPE_LABELS.get(scope_key, scope_key),
+        "algorithm": algorithm_key,
+        "path": path.relative_to(ROOT).as_posix(),
+        "updated_at": pd.Timestamp.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+        "size": stat.st_size,
+    }
+
+
+def report_scope_info() -> dict[str, dict[str, dict]]:
+    """返回每种报告在四个范围下的文件状态。
+
+    ``/api/status`` 保留旧的 ``reports[kind]`` 结构，同时通过这个附加字段
+    暴露四个范围，前端可以切换查看而不会丢失其它范围的报告。
+    """
+    return {
+        kind: {scope: report_info(kind, scope, DEFAULT_RECOMMENDATION_ALGORITHM) for scope in REPORT_SCOPES}
+        for kind in ["daily", "weekly", "monthly"]
+    }
+
+
+def data_overview(stocks: list[dict], etfs: list[dict], database: dict) -> list[dict]:
+    tables = database.get("tables", {}) if isinstance(database, dict) else {}
+    cfg = load_config()
+    stock_source = display_project_path(_configured_pool_path(ROOT, cfg, "stock_pool_file", "lists/stocks.csv"))
+    etf_source = display_project_path(_configured_pool_path(ROOT, cfg, "etf_pool_file", "lists/etfs.csv"))
+    return [
+        {"key": "stock_list", "label": "个股名单", "value": len(stocks), "unit": "只", "source": stock_source},
+        {"key": "etf_list", "label": "ETF名单", "value": len(etfs), "unit": "只", "source": etf_source},
+        {"key": "stock_spot", "label": "个股实时行情", "value": table_or_fallback(tables, "stock_spot", lambda: count_csv_rows(ROOT / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv")), "unit": "行", "source": "stock_spot"},
+        {"key": "etf_spot", "label": "ETF实时行情", "value": table_or_fallback(tables, "etf_spot", lambda: count_csv_rows(ROOT / "data" / "cache" / "spot" / "fund_etf_spot_em.csv")), "unit": "行", "source": "etf_spot"},
+        {"key": "stock_hist", "label": "个股历史日线入库", "value": table_or_fallback(tables, "stock_hist", lambda: count_folder_csv_rows(ROOT / "data" / "cache" / "stock_hist")), "unit": "行", "source": "stock_hist"},
+        {"key": "etf_hist", "label": "ETF历史日线入库", "value": table_or_fallback(tables, "etf_hist", lambda: count_folder_csv_rows(ROOT / "data" / "cache" / "etf_hist")), "unit": "行", "source": "etf_hist"},
+        {"key": "lhb", "label": "龙虎榜", "value": table_or_fallback(tables, "lhb", lambda: count_csv_rows(ROOT / "data" / "cache" / "lhb" / "stock_lhb_detail_em.csv")), "unit": "行", "source": "lhb"},
+        {"key": "margin", "label": "融资融券", "value": table_or_fallback(tables, "margin", lambda: count_csv_rows(ROOT / "data" / "cache" / "margin" / "stock_margin_detail_sse.csv")), "unit": "行", "source": "margin"},
+        {"key": "announcements", "label": "公告", "value": table_or_fallback(tables, "announcements", lambda: count_csv_rows(ROOT / "data" / "cache" / "announcements" / "stock_notice_report.csv")), "unit": "行", "source": "announcements"},
+        {"key": "northbound", "label": "北向资金", "value": table_or_fallback(tables, "northbound", lambda: count_csv_rows(ROOT / "data" / "cache" / "northbound" / "stock_hsgt_hist_em.csv")), "unit": "行", "source": "northbound"},
+    ]
+
+
+def money_text(value) -> str:
+    try:
+        amount = float(value)
+    except Exception:
+        return "-"
+    if amount >= 1e12:
+        return f"{amount / 1e12:.2f}万亿"
+    if amount >= 1e8:
+        return f"{amount / 1e8:.0f}亿"
+    return f"{amount:.0f}"
+
+
+def vnpy_status() -> dict:
+    status = {"installed": False, "version": "", "database": "", "core_ok": False, "gateways": []}
+    try:
+        import vnpy
+        from vnpy.event import EventEngine
+        from vnpy.trader.engine import MainEngine
+        from vnpy.trader.setting import SETTINGS
+        status["installed"] = True
+        status["version"] = getattr(vnpy, "__version__", "")
+        status["database"] = SETTINGS.get("database.name", "")
+        event_engine = EventEngine()
+        main_engine = MainEngine(event_engine)
+        main_engine.close()
+        status["core_ok"] = True
+    except Exception as exc:
+        status["error"] = f"{type(exc).__name__}: {exc}"
+        return status
+
+    for module_name, class_name, name, note in GATEWAY_CANDIDATES:
+        item = {"module": module_name, "class": class_name, "name": name, "installed": False, "registered": False, "note": note, "error": ""}
+        item["installed"] = util.find_spec(module_name) is not None
+        if item["installed"]:
+            try:
+                from vnpy.event import EventEngine
+                from vnpy.trader.engine import MainEngine
+                module = import_module(module_name)
+                gateway_class = getattr(module, class_name)
+                main_engine = MainEngine(EventEngine())
+                main_engine.add_gateway(gateway_class)
+                item["registered"] = name in main_engine.get_all_gateway_names()
+                main_engine.close()
+            except Exception as exc:
+                item["error"] = f"{type(exc).__name__}: {exc}"
+        status["gateways"].append(item)
+    return status
+
+
+def latest_report(
+    kind: str,
+    scope: str = "all",
+    algorithm: str = DEFAULT_RECOMMENDATION_ALGORITHM,
+) -> Path | None:
+    """返回指定报告类型/范围的最新文件。
+
+    新文件带 ``_<scope>`` 后缀；为兼容旧版本，``all`` 范围在没有新文件时
+    还会读取旧的无后缀文件。不同范围绝不会互相回退或覆盖。
+    """
+    folder = ROOT / "data" / "reports" / kind
+    if not folder.exists():
+        return None
+    scope_key = normalize_scope(scope)
+    algorithm_key = _normalize_algorithm_key(algorithm)
+    suffix = (
+        f"_{scope_key}.md"
+        if algorithm_key == DEFAULT_RECOMMENDATION_ALGORITHM
+        else f"_{scope_key}_{algorithm_key}.md"
+    )
+    files = [
+        path for path in folder.glob("*.md")
+        if path.name.endswith(suffix)
+    ]
+    if not files and scope_key == "all" and algorithm_key == DEFAULT_RECOMMENDATION_ALGORITHM:
+        # 旧版本的报告文件名没有范围后缀，只能安全地作为“全部”回退。
+        files = [
+            path for path in folder.glob("*.md")
+            if re.search(r"_(all|sh|cyb|kcb)(?:_[a-z0-9_]+)?[.]md$", path.name) is None
+        ]
+    files = sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
+    return files[0] if files else None
+
+
+def resolve_markdown_path(
+    raw_path: str,
+    must_exist: bool = True,
+    root: Path | None = None,
+) -> Path | None:
+    if not raw_path:
+        return None
+    selected_root = (root or ROOT).resolve()
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        candidate = selected_root / candidate
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(selected_root)
+    except Exception:
+        return None
+    if resolved.suffix.lower() != ".md":
+        return None
+    if any(part in MARKDOWN_IGNORE_PARTS for part in resolved.parts):
+        return None
+    if must_exist and not resolved.exists():
+        return None
+    return resolved
+
+
+def classify_markdown_doc(relative_path: str) -> dict:
+    path = str(relative_path or "").replace("\\", "/")
+    lowered = path.lower()
+    name = Path(path).name
+    tags: list[str] = []
+    if lowered.startswith("data/reports/daily/"):
+        category, label = "daily", "日报"
+    elif lowered.startswith("data/reports/weekly/"):
+        category, label = "weekly", "周报"
+    elif lowered.startswith("data/reports/monthly/"):
+        category, label = "monthly", "月报"
+    elif "训练报告" in name or lowered.startswith(("data/ml_models/", "data/cycle_models/")):
+        category, label = "training", "训练报告"
+        if "周期顶底" in name or "/cycle_models/" in lowered:
+            tags.append("周期顶底训练")
+        elif "机器学习" in name or "/ml_models/" in lowered:
+            tags.append("机器学习训练")
+    elif "盲测" in name or lowered.startswith(("data/historical_experiments/", "data/model_research/")):
+        category, label = "historical", "历史盲测报告"
+    elif lowered == "data/history_update_summary.md" or any(
+        token in name for token in ["数据", "信号", "行情", "历史更新", "名单明细"]
+    ):
+        category, label = "data_signal", "数据信号报告"
+    elif lowered == "readme.md" or lowered.startswith("docs/") or "说明" in name:
+        category, label = "guide", "说明文档"
+    else:
+        category, label = "other", "其他"
+    if label not in tags:
+        tags.insert(0, label)
+    return {"category": category, "category_label": label, "tags": tags}
+
+
+def markdown_category_catalog(files: list[dict]) -> list[dict]:
+    counts = {key: 0 for key, _ in MARKDOWN_CATEGORIES}
+    counts["all"] = len(files)
+    for item in files:
+        category = str(item.get("category") or "other")
+        counts[category] = counts.get(category, 0) + 1
+    return [
+        {"key": key, "label": label, "count": counts.get(key, 0)}
+        for key, label in MARKDOWN_CATEGORIES
+    ]
+
+
+def list_markdown_docs(root: Path | None = None) -> list[dict]:
+    selected_root = Path(root or ROOT).resolve()
+    docs = []
+    for path in selected_root.rglob("*.md"):
+        if any(part in MARKDOWN_IGNORE_PARTS for part in path.parts):
+            continue
+        if not path.is_file():
+            continue
+        stat = path.stat()
+        relative_path = path.relative_to(selected_root).as_posix()
+        docs.append({
+            "path": relative_path,
+            "name": path.name,
+            "size": stat.st_size,
+            "updated_at": pd.Timestamp.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+            **classify_markdown_doc(relative_path),
+        })
+    order = {key: index for index, (key, _) in enumerate(MARKDOWN_CATEGORIES)}
+    return sorted(docs, key=lambda item: (order.get(item["category"], 999), item["path"].lower()))
+
+
+def markdown_to_html(text: str) -> str:
+    rendered = []
+    in_list = False
+    source_lines = text.splitlines()
+
+    def close_list() -> None:
+        nonlocal in_list
+        if in_list:
+            rendered.append("</ul>")
+            in_list = False
+
+    def table_cells(line: str) -> list[str]:
+        value = line.strip()
+        if value.startswith("|"):
+            value = value[1:]
+        if value.endswith("|"):
+            value = value[:-1]
+        return [cell.strip() for cell in value.split("|")]
+
+    def is_table_separator(line: str) -> bool:
+        cells = table_cells(line)
+        return bool(cells) and all(re.fullmatch(r":?-{3,}:?", cell.replace(" ", "")) for cell in cells)
+
+    index = 0
+    while index < len(source_lines):
+        line = source_lines[index].rstrip()
+        next_line = source_lines[index + 1].rstrip() if index + 1 < len(source_lines) else ""
+
+        if "|" in line and "|" in next_line and is_table_separator(next_line):
+            close_list()
+            headers = table_cells(line)
+            alignments = []
+            for marker in table_cells(next_line):
+                marker = marker.replace(" ", "")
+                if marker.startswith(":") and marker.endswith(":"):
+                    alignments.append("center")
+                elif marker.endswith(":"):
+                    alignments.append("right")
+                else:
+                    alignments.append("left")
+            rendered.append("<div class='table-wrap'><table><thead><tr>")
+            for column, header in enumerate(headers):
+                align = alignments[column] if column < len(alignments) else "left"
+                rendered.append(f"<th style='text-align:{align}'>{html.escape(header)}</th>")
+            rendered.append("</tr></thead><tbody>")
+            index += 2
+            while index < len(source_lines):
+                row_line = source_lines[index].rstrip()
+                if "|" not in row_line or not row_line.strip():
+                    break
+                rendered.append("<tr>")
+                for column, cell in enumerate(table_cells(row_line)):
+                    align = alignments[column] if column < len(alignments) else "left"
+                    rendered.append(f"<td style='text-align:{align}'>{html.escape(cell)}</td>")
+                rendered.append("</tr>")
+                index += 1
+            rendered.append("</tbody></table></div>")
+            continue
+
+        if line.startswith("# "):
+            close_list()
+            rendered.append(f"<h1>{html.escape(line[2:])}</h1>")
+        elif line.startswith("## "):
+            close_list()
+            rendered.append(f"<h2>{html.escape(line[3:])}</h2>")
+        elif line.startswith("### "):
+            close_list()
+            rendered.append(f"<h3>{html.escape(line[4:])}</h3>")
+        elif line.startswith("- "):
+            if not in_list:
+                rendered.append("<ul>")
+                in_list = True
+            rendered.append(f"<li>{html.escape(line[2:])}</li>")
+        elif line.startswith("  - "):
+            if not in_list:
+                rendered.append("<ul>")
+                in_list = True
+            rendered.append(f"<li class='sub'>{html.escape(line[4:])}</li>")
+        elif line:
+            close_list()
+            rendered.append(f"<p>{html.escape(line)}</p>")
+        else:
+            close_list()
+        index += 1
+    close_list()
+    body = "\n".join(rendered)
+    return f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><style>
+body {{ margin:0; padding:18px 22px; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; color:#1f2937; background:#fff; }}
+h1 {{ font-size:22px; margin:0 0 12px; }} h2 {{ font-size:16px; margin:22px 0 8px; border-top:1px solid #e5e7eb; padding-top:14px; }} h3 {{ font-size:15px; margin:16px 0 8px; color:#334155; }}
+ul {{ margin:8px 0 0; padding-left:20px; }} li {{ margin:7px 0; line-height:1.55; }} li.sub {{ color:#4b5563; font-size:13px; list-style-type:circle; }} p {{ color:#4b5563; }}
+.table-wrap {{ max-width:100%; overflow:auto; margin:10px 0 18px; border:1px solid #e5e7eb; border-radius:10px; }} table {{ width:100%; border-collapse:collapse; font-size:13px; white-space:nowrap; }} th {{ background:#f8fafc; color:#334155; font-weight:650; }} th,td {{ padding:9px 11px; border-bottom:1px solid #e5e7eb; }} tbody tr:last-child td {{ border-bottom:0; }} tbody tr:nth-child(even) {{ background:#fafafa; }}
+</style></head><body>{body}</body></html>"""
+
+
+def _update_historical_experiment_state(values: dict) -> None:
+    with HISTORICAL_EXPERIMENT_STATE_LOCK:
+        HISTORICAL_EXPERIMENT_STATE.update(values)
+
+
+def historical_experiment_status_payload() -> dict:
+    with HISTORICAL_EXPERIMENT_STATE_LOCK:
+        state = json.loads(json.dumps(HISTORICAL_EXPERIMENT_STATE, ensure_ascii=False, default=str))
+    state["ok"] = True
+    state["experiments"] = list_historical_experiments(ROOT, limit=30)
+    return state
+
+
+def start_historical_experiment(raw_config: dict | None, task_id: str = "") -> dict:
+    config = validate_historical_experiment_config(ROOT, raw_config)
+    if not HISTORICAL_EXPERIMENT_RUN_LOCK.acquire(blocking=False):
+        return {"ok": False, "status": 409, "error": "已有历史随机截点盲测正在运行，请等待当前实验完成"}
+    started_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+    history_task_id = str(task_id or "").strip() or f"historical-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    record_task_event({
+        "action": "begin", "task_id": history_task_id, "label": "历史随机截点盲测",
+        "category": "training", "source": "web", "detail": "后台实验已启动",
+        "current_step": "准备历史行情与随机截点",
+    })
+    _update_historical_experiment_state({
+        "running": True,
+        "phase": "preparing",
+        "message": "正在读取本地历史行情并准备随机截点",
+        "percent": 0.0,
+        "started_at": started_at,
+        "completed_at": None,
+        "experiment_id": None,
+        "output_dir": None,
+        "error": None,
+        "config": config,
+        "result": None,
+    })
+
+    def worker() -> None:
+        try:
+            def progress(values: dict) -> None:
+                _update_historical_experiment_state(values)
+                message = str((values or {}).get("message") or "").strip()
+                if message:
+                    record_task_event({
+                        "action": "step", "task_id": history_task_id, "label": "历史随机截点盲测",
+                        "category": "training", "current_step": message,
+                    })
+
+            result = run_historical_experiment(ROOT, config, progress=progress)
+            _update_historical_experiment_state({
+                "running": False,
+                "phase": "complete",
+                "message": f"历史随机截点盲测已完成，共保存 {result.get('trade_count', 0)} 条推荐结果",
+                "percent": 100.0,
+                "completed_at": result.get("completed_at") or pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "experiment_id": result.get("experiment_id"),
+                "output_dir": result.get("output_dir"),
+                "error": None,
+                "result": result,
+            })
+            record_task_event({
+                "action": "complete", "task_id": history_task_id, "label": "历史随机截点盲测",
+                "category": "training", "detail": f"完成并保存 {result.get('trade_count', 0)} 条推荐结果",
+            })
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            _update_historical_experiment_state({
+                "running": False,
+                "phase": "error",
+                "message": "历史随机截点盲测运行失败",
+                "completed_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "error": error,
+            })
+            record_task_event({
+                "action": "failed", "task_id": history_task_id, "label": "历史随机截点盲测",
+                "category": "training", "detail": error, "error": error,
+            })
+        finally:
+            HISTORICAL_EXPERIMENT_RUN_LOCK.release()
+
+    thread = threading.Thread(target=worker, name="historical-experiment", daemon=True)
+    thread.start()
+    return {
+        "ok": True,
+        "started": True,
+        "started_at": started_at,
+        "task_id": history_task_id,
+        "config": config,
+        "message": "历史随机截点盲测已在后台启动",
+    }
+
+
+def _update_ml_training_state(values: dict) -> None:
+    with ML_TRAINING_STATE_LOCK:
+        ML_TRAINING_STATE.update(values)
+
+
+def ml_training_status_payload() -> dict:
+    with ML_TRAINING_STATE_LOCK:
+        state = json.loads(json.dumps(ML_TRAINING_STATE, ensure_ascii=False, default=str))
+    engine = ml_engine_status_payload(ROOT, DB_PATH)
+    return {**engine, "task": state}
+
+
+def start_ml_training(raw_config: dict | None = None, automatic: bool = False, task_id: str = "") -> dict:
+    config = load_ml_config(ROOT, raw_config)
+    validate_ml_training_config(config)
+    if not ML_TRAINING_RUN_LOCK.acquire(blocking=False):
+        return {"ok": False, "status": 409, "error": "已有机器学习训练正在运行，请等待当前训练完成"}
+    started_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+    history_task_id = str(task_id or "").strip() or f"ml-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    record_task_event({
+        "action": "begin", "task_id": history_task_id, "label": "机器学习训练",
+        "category": "training", "source": "automatic" if automatic else "web",
+        "detail": "自动重训" if automatic else "后台训练已启动",
+        "current_step": "准备历史行情、结果样本和时序验证",
+    })
+    _update_ml_training_state({
+        "running": True,
+        "phase": "preparing",
+        "message": "正在准备历史行情、结果样本和时间序列验证",
+        "percent": 0.0,
+        "started_at": started_at,
+        "completed_at": None,
+        "training_run_id": None,
+        "output_dir": None,
+        "error": None,
+        "config": config,
+        "result": None,
+        "automatic": bool(automatic),
+    })
+
+    def progress(values: dict) -> None:
+        clean = dict(values or {})
+        result = clean.get("result")
+        if isinstance(result, dict):
+            clean["output_dir"] = result.get("output_dir")
+        _update_ml_training_state(clean)
+        message = str(clean.get("message") or "").strip()
+        if message:
+            record_task_event({
+                "action": "step", "task_id": history_task_id, "label": "机器学习训练",
+                "category": "training", "current_step": message,
+            })
+
+    def worker() -> None:
+        try:
+            result = run_ml_training(ROOT, DB_PATH, config, progress=progress)
+            _update_ml_training_state({
+                "running": False,
+                "phase": "complete",
+                "message": "多模型训练、时序验证和冠军模型注册已完成",
+                "percent": 100.0,
+                "completed_at": result.get("completed_at") or pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "training_run_id": result.get("training_run_id"),
+                "output_dir": result.get("output_dir"),
+                "error": None,
+                "result": result,
+            })
+            record_task_event({
+                "action": "complete", "task_id": history_task_id, "label": "机器学习训练",
+                "category": "training", "detail": "多模型训练、时序验证和冠军模型注册已完成",
+            })
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            _update_ml_training_state({
+                "running": False,
+                "phase": "error",
+                "message": "机器学习训练运行失败",
+                "percent": 100.0,
+                "completed_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "error": error,
+            })
+            record_task_event({
+                "action": "failed", "task_id": history_task_id, "label": "机器学习训练",
+                "category": "training", "detail": error, "error": error,
+            })
+        finally:
+            ML_TRAINING_RUN_LOCK.release()
+
+    thread = threading.Thread(target=worker, name="ml-training", daemon=True)
+    thread.start()
+    return {
+        "ok": True,
+        "started": True,
+        "automatic": bool(automatic),
+        "started_at": started_at,
+        "task_id": history_task_id,
+        "config": config,
+        "message": "机器学习训练已在后台启动",
+    }
+
+
+def _update_cycle_training_state(values: dict) -> None:
+    with CYCLE_TRAINING_STATE_LOCK:
+        CYCLE_TRAINING_STATE.update(values)
+
+
+def cycle_training_status_payload() -> dict:
+    with CYCLE_TRAINING_STATE_LOCK:
+        state = json.loads(json.dumps(CYCLE_TRAINING_STATE, ensure_ascii=False, default=str))
+    engine = cycle_engine_status_payload(ROOT, DB_PATH)
+    return {**engine, "task": state}
+
+
+def start_cycle_training(raw_config: dict | None = None, task_id: str = "") -> dict:
+    config = load_cycle_config(ROOT, raw_config)
+    validate_cycle_training_config(config)
+    if not CYCLE_TRAINING_RUN_LOCK.acquire(blocking=False):
+        return {"ok": False, "status": 409, "error": "已有周期顶底训练正在运行，请等待当前训练完成"}
+    started_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+    history_task_id = str(task_id or "").strip() or f"cycle-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    record_task_event({
+        "action": "begin", "task_id": history_task_id, "label": "周期顶底训练",
+        "category": "training", "source": "web", "detail": "后台训练已启动",
+        "current_step": "准备周期标签和时序验证",
+    })
+    _update_cycle_training_state({
+        "running": True,
+        "phase": "preparing",
+        "message": "正在准备短/中/长周期顶底标签和清除式时序验证",
+        "percent": 0.0,
+        "started_at": started_at,
+        "completed_at": None,
+        "training_run_id": None,
+        "output_dir": None,
+        "error": None,
+        "config": config,
+        "result": None,
+    })
+
+    def progress(values: dict) -> None:
+        clean = dict(values or {})
+        result = clean.get("result")
+        if isinstance(result, dict):
+            clean["output_dir"] = result.get("output_dir")
+        _update_cycle_training_state(clean)
+        message = str(clean.get("message") or "").strip()
+        if message:
+            record_task_event({
+                "action": "step", "task_id": history_task_id, "label": "周期顶底训练",
+                "category": "training", "current_step": message,
+            })
+
+    def worker() -> None:
+        try:
+            result = run_cycle_training(ROOT, DB_PATH, config, progress=progress)
+            _update_cycle_training_state({
+                "running": False,
+                "phase": "complete",
+                "message": "周期顶底小批量训练、模型筛选、排名和本地报告已完成",
+                "percent": 100.0,
+                "completed_at": result.get("completed_at") or pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "training_run_id": result.get("training_run_id"),
+                "output_dir": result.get("output_dir"),
+                "error": None,
+                "result": result,
+            })
+            record_task_event({
+                "action": "complete", "task_id": history_task_id, "label": "周期顶底训练",
+                "category": "training", "detail": "周期顶底训练、模型筛选和本地报告已完成",
+            })
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            _update_cycle_training_state({
+                "running": False,
+                "phase": "error",
+                "message": "周期顶底训练运行失败",
+                "percent": 100.0,
+                "completed_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "error": error,
+            })
+            record_task_event({
+                "action": "failed", "task_id": history_task_id, "label": "周期顶底训练",
+                "category": "training", "detail": error, "error": error,
+            })
+        finally:
+            CYCLE_TRAINING_RUN_LOCK.release()
+
+    thread = threading.Thread(target=worker, name="cycle-training", daemon=True)
+    thread.start()
+    return {
+        "ok": True,
+        "started": True,
+        "started_at": started_at,
+        "task_id": history_task_id,
+        "config": config,
+        "message": "周期顶底训练已在后台启动",
+    }
+
+
+def maybe_start_automatic_ml_training(backtest_update: dict) -> dict:
+    try:
+        config = load_ml_config(ROOT)
+        if not config.get("enabled") or not config.get("auto_retrain_after_backtest"):
+            return {"started": False, "reason": "自动重训未启用"}
+        newly_evaluated = int(backtest_update.get("newly_evaluated") or 0)
+        status = ml_engine_status_payload(ROOT, DB_PATH)
+        manifest = status.get("manifest") or {}
+        completed_at = pd.to_datetime(manifest.get("completed_at"), errors="coerce")
+        age_days = None
+        if not pd.isna(completed_at):
+            age_days = max(0, int((pd.Timestamp.now() - completed_at).total_seconds() // 86400))
+        enough_new = newly_evaluated >= int(config.get("retrain_min_new_results", 30))
+        stale = not manifest or age_days is None or age_days >= int(config.get("retrain_max_age_days", 7))
+        if not enough_new and not stale:
+            return {"started": False, "reason": "新增真实结果和模型年龄尚未达到自动重训条件", "age_days": age_days}
+        result = start_ml_training(config, automatic=True)
+        return {**result, "trigger": "new_results" if enough_new else "model_age", "newly_evaluated": newly_evaluated, "age_days": age_days}
+    except Exception as exc:
+        return {"started": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _data_update_config(root: Path | None = None) -> dict:
+    selected_root = root or ROOT
+    path = selected_root / "configs" / "data.yaml"
+    try:
+        data_cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        data_cfg = {}
+    raw = data_cfg.get("scheduled_full_update", {})
+    if not isinstance(raw, dict):
+        raw = {}
+    times = []
+    for value in raw.get("times", ["15:40"]):
+        text = str(value).strip()
+        match = re.fullmatch(r"(\d{2}):(\d{2})", text)
+        if match and int(match.group(1)) <= 23 and int(match.group(2)) <= 59:
+            times.append(text)
+    timezone_name = str(raw.get("timezone", "Asia/Shanghai")).strip() or "Asia/Shanghai"
+    try:
+        timezone = ZoneInfo(timezone_name)
+    except Exception:
+        timezone_name = "Asia/Shanghai"
+        timezone = ZoneInfo(timezone_name)
+    return {
+        "enabled": bool(raw.get("enabled", False)),
+        "times": sorted(set(times)),
+        "weekdays_only": bool(raw.get("weekdays_only", True)),
+        "run_missed_after_start": bool(raw.get("run_missed_after_start", False)),
+        "timezone": timezone,
+        "timezone_name": timezone_name,
+    }
+
+
+def ensure_task_history_schema(db_path: Path | None = None) -> None:
+    selected_db = db_path or DB_PATH
+    selected_db.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(selected_db, timeout=30) as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS system_task_runs (
+                task_id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'general',
+                source TEXT NOT NULL DEFAULT 'web',
+                status TEXT NOT NULL,
+                requested_at TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                completed_at TEXT,
+                duration_ms INTEGER,
+                detail TEXT,
+                current_step TEXT,
+                failure_step TEXT,
+                error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_system_task_runs_recent
+                ON system_task_runs(started_at DESC, task_id DESC);
+            CREATE INDEX IF NOT EXISTS idx_system_task_runs_status
+                ON system_task_runs(status, started_at DESC);
+        """)
+
+
+def _task_text(value, limit: int = 12000) -> str:
+    text = str(value or "").strip()
+    return text[-limit:] if len(text) > limit else text
+
+
+def record_task_event(payload: dict | None, db_path: Path | None = None) -> dict:
+    """持久化页面和后台任务生命周期，刷新浏览器或重启服务后仍可追溯。"""
+    values = payload if isinstance(payload, dict) else {}
+    action = str(values.get("action") or "begin").strip().lower()
+    if action not in {"begin", "step", "complete", "failed"}:
+        raise ValueError("unknown task event")
+    task_id = _task_text(values.get("task_id"), 160) or f"task-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    label = _task_text(values.get("label"), 200) or "未命名任务"
+    category = _task_text(values.get("category"), 80) or "general"
+    source = _task_text(values.get("source"), 80) or "web"
+    detail = _task_text(values.get("detail"))
+    current_step = _task_text(values.get("current_step") or detail, 1000)
+    now = dt.datetime.now()
+    now_text = now.isoformat(timespec="seconds")
+    selected_db = db_path or DB_PATH
+    ensure_task_history_schema(selected_db)
+    with TASK_HISTORY_LOCK, sqlite3.connect(selected_db, timeout=30) as conn:
+        conn.row_factory = sqlite3.Row
+        existing = conn.execute(
+            "SELECT * FROM system_task_runs WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        if action == "begin":
+            started_at = _task_text(values.get("started_at"), 40) or now_text
+            conn.execute("""
+                INSERT INTO system_task_runs (
+                    task_id, label, category, source, status, requested_at,
+                    started_at, detail, current_step
+                ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    label=excluded.label,
+                    category=excluded.category,
+                    source=excluded.source,
+                    status='running',
+                    detail=CASE WHEN excluded.detail != '' THEN excluded.detail ELSE system_task_runs.detail END,
+                    current_step=CASE WHEN excluded.current_step != '' THEN excluded.current_step ELSE system_task_runs.current_step END
+            """, (task_id, label, category, source, started_at, started_at, detail, current_step))
+        elif action == "step":
+            if existing is None:
+                conn.execute("""
+                    INSERT INTO system_task_runs (
+                        task_id, label, category, source, status, requested_at,
+                        started_at, detail, current_step
+                    ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?)
+                """, (task_id, label, category, source, now_text, now_text, detail, current_step))
+            else:
+                conn.execute("""
+                    UPDATE system_task_runs
+                    SET current_step = ?, detail = CASE WHEN ? != '' THEN ? ELSE detail END
+                    WHERE task_id = ?
+                """, (current_step, detail, detail, task_id))
+        else:
+            status = "complete" if action == "complete" else "failed"
+            if existing is None:
+                started = now
+                started_text = now_text
+            else:
+                started_text = str(existing["started_at"] or now_text)
+                started = pd.to_datetime(started_text, errors="coerce")
+                if pd.isna(started):
+                    started = pd.Timestamp(now)
+                started = started.to_pydatetime()
+            supplied_duration = values.get("duration_ms")
+            try:
+                duration_ms = max(0, int(supplied_duration))
+            except Exception:
+                duration_ms = max(0, int((now - started).total_seconds() * 1000))
+            previous_step = str(existing["current_step"] or "") if existing is not None else ""
+            failure_step = _task_text(values.get("failure_step"), 1000)
+            if status == "failed" and not failure_step:
+                failure_step = previous_step or current_step or "执行任务"
+            error = _task_text(values.get("error") or (detail if status == "failed" else ""), 4000)
+            conn.execute("""
+                INSERT INTO system_task_runs (
+                    task_id, label, category, source, status, requested_at, started_at,
+                    completed_at, duration_ms, detail, current_step, failure_step, error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    label=excluded.label,
+                    category=excluded.category,
+                    source=excluded.source,
+                    status=excluded.status,
+                    completed_at=excluded.completed_at,
+                    duration_ms=excluded.duration_ms,
+                    detail=CASE WHEN excluded.detail != '' THEN excluded.detail ELSE system_task_runs.detail END,
+                    current_step=CASE WHEN excluded.current_step != '' THEN excluded.current_step ELSE system_task_runs.current_step END,
+                    failure_step=excluded.failure_step,
+                    error=excluded.error
+            """, (
+                task_id, label, category, source, status, started_text, started_text,
+                now_text, duration_ms, detail, current_step or previous_step, failure_step, error,
+            ))
+    return {"ok": True, "task_id": task_id, "status": "running" if action in {"begin", "step"} else action}
+
+
+def task_history_payload(
+    limit: int | None = None,
+    db_path: Path | None = None,
+    page: int = 1,
+    page_size: int | None = None,
+) -> dict:
+    selected_db = db_path or DB_PATH
+    ensure_task_history_schema(selected_db)
+    selected_page_size = max(1, min(int(page_size or limit or 100), 500))
+    selected_page = max(1, int(page or 1))
+    offset = (selected_page - 1) * selected_page_size
+    stale_before = (dt.datetime.now() - dt.timedelta(hours=24)).isoformat(timespec="seconds")
+    now_text = dt.datetime.now().isoformat(timespec="seconds")
+    with TASK_HISTORY_LOCK, sqlite3.connect(selected_db, timeout=30) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("""
+            UPDATE system_task_runs
+            SET status='failed', completed_at=?, failure_step='任务超过24小时未结束，可能因服务中断或页面关闭而失联',
+                error='任务状态失联'
+            WHERE status='running' AND started_at < ?
+        """, (now_text, stale_before))
+        total = int(conn.execute("SELECT COUNT(*) FROM system_task_runs").fetchone()[0])
+        rows = [dict(row) for row in conn.execute("""
+            SELECT task_id, label, category, source, status, requested_at, started_at,
+                   completed_at, duration_ms, detail, current_step, failure_step, error
+            FROM system_task_runs
+            ORDER BY started_at DESC, task_id DESC
+            LIMIT ? OFFSET ?
+        """, (selected_page_size, offset)).fetchall()]
+        counts = {
+            str(row["status"]): int(row["count"])
+            for row in conn.execute("SELECT status, COUNT(*) AS count FROM system_task_runs GROUP BY status")
+        }
+    total_pages = max(1, math.ceil(total / selected_page_size))
+    return {
+        "ok": True,
+        "runs": rows,
+        "counts": counts,
+        "limit": selected_page_size,
+        "page": selected_page,
+        "page_size": selected_page_size,
+        "total": total,
+        "total_pages": total_pages,
+    }
+
+
+def delete_task_history(task_ids: list[str], db_path: Path | None = None) -> dict:
+    selected_db = db_path or DB_PATH
+    ensure_task_history_schema(selected_db)
+    safe_ids = []
+    for value in task_ids or []:
+        task_id = _task_text(value, 160)
+        if task_id and task_id not in safe_ids:
+            safe_ids.append(task_id)
+    if not safe_ids:
+        return {"ok": False, "status": 400, "error": "请选择要删除的任务历史"}
+    placeholders = ",".join("?" for _ in safe_ids)
+    with TASK_HISTORY_LOCK, sqlite3.connect(selected_db, timeout=30) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = [dict(row) for row in conn.execute(
+            f"SELECT task_id, status FROM system_task_runs WHERE task_id IN ({placeholders})",
+            safe_ids,
+        ).fetchall()]
+        running = [row["task_id"] for row in rows if row["status"] == "running"]
+        deletable = [row["task_id"] for row in rows if row["status"] != "running"]
+        deleted = 0
+        if deletable:
+            delete_placeholders = ",".join("?" for _ in deletable)
+            cursor = conn.execute(
+                f"DELETE FROM system_task_runs WHERE task_id IN ({delete_placeholders})",
+                deletable,
+            )
+            deleted = int(cursor.rowcount or 0)
+    return {
+        "ok": True,
+        "deleted": deleted,
+        "skipped_running": len(running),
+        "message": f"已删除 {deleted} 条任务历史" + (f"，{len(running)} 条执行中任务已保留" if running else ""),
+    }
+
+
+def ensure_data_update_schema(db_path: Path | None = None) -> None:
+    selected_db = db_path or DB_PATH
+    selected_db.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(selected_db, timeout=30) as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS data_update_runs (
+                run_id TEXT PRIMARY KEY,
+                command TEXT NOT NULL,
+                trigger TEXT NOT NULL,
+                schedule_key TEXT UNIQUE,
+                requested_at TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT,
+                status TEXT NOT NULL,
+                return_code INTEGER,
+                output TEXT,
+                error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_data_update_runs_recent
+                ON data_update_runs(requested_at DESC);
+        """)
+
+
+def _next_scheduled_data_update(config: dict, now: dt.datetime | None = None) -> str | None:
+    if not config.get("enabled") or not config.get("times"):
+        return None
+    timezone = config["timezone"]
+    current = now.astimezone(timezone) if now is not None else dt.datetime.now(timezone)
+    for day_offset in range(0, 9):
+        candidate_date = current.date() + dt.timedelta(days=day_offset)
+        if config.get("weekdays_only") and candidate_date.weekday() >= 5:
+            continue
+        for value in config["times"]:
+            hour, minute = (int(part) for part in value.split(":"))
+            candidate = dt.datetime.combine(candidate_date, dt.time(hour, minute), tzinfo=timezone)
+            if candidate > current:
+                return candidate.isoformat(timespec="minutes")
+    return None
+
+
+def execute_data_update(
+    command: str = "update_all_data",
+    trigger: str = "manual",
+    schedule_key: str = "",
+    task_id: str = "",
+    db_path: Path | None = None,
+    root: Path | None = None,
+    runner=None,
+) -> dict:
+    """串行执行数据更新；每个手工请求都会排队后独立执行一次。"""
+    if command not in {"update_all_data", "update_history_cache"}:
+        raise ValueError(f"unsupported data update command: {command}")
+    selected_db = db_path or DB_PATH
+    selected_root = root or ROOT
+    selected_runner = runner or subprocess.run
+    ensure_data_update_schema(selected_db)
+    requested_at = dt.datetime.now().isoformat(timespec="seconds")
+    run_id = f"data-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    history_task_id = str(task_id or "").strip() or f"data-update:{run_id}"
+    normalized_schedule_key = str(schedule_key or "").strip() or None
+    try:
+        with sqlite3.connect(selected_db, timeout=30) as conn:
+            conn.execute("""
+                INSERT INTO data_update_runs (
+                    run_id, command, trigger, schedule_key, requested_at, status
+                ) VALUES (?, ?, ?, ?, ?, 'queued')
+            """, (run_id, command, trigger, normalized_schedule_key, requested_at))
+    except sqlite3.IntegrityError:
+        return {
+            "ok": True,
+            "skipped": True,
+            "output": f"定时更新 {normalized_schedule_key} 已经登记，本次不重复执行。",
+            "schedule_key": normalized_schedule_key,
+        }
+
+    record_task_event({
+        "action": "begin",
+        "task_id": history_task_id,
+        "label": COMMAND_LABELS.get(command, command),
+        "category": "data",
+        "source": "scheduler" if str(trigger).startswith("scheduled@") else "web",
+        "detail": f"触发方式：{trigger}",
+        "current_step": "等待数据更新执行锁",
+    }, selected_db)
+
+    is_manual = str(trigger).startswith("manual")
+    if is_manual:
+        with DATA_UPDATE_STATE_LOCK:
+            DATA_UPDATE_STATE["waiting_manual"] = int(DATA_UPDATE_STATE.get("waiting_manual") or 0) + 1
+    DATA_UPDATE_LOCK.acquire()
+    if is_manual:
+        with DATA_UPDATE_STATE_LOCK:
+            DATA_UPDATE_STATE["waiting_manual"] = max(0, int(DATA_UPDATE_STATE.get("waiting_manual") or 0) - 1)
+
+    started_at = dt.datetime.now().isoformat(timespec="seconds")
+    with DATA_UPDATE_STATE_LOCK:
+        DATA_UPDATE_STATE.update({
+            "running": True,
+            "command": command,
+            "trigger": trigger,
+            "requested_at": requested_at,
+            "started_at": started_at,
+            "completed_at": None,
+            "last_error": None,
+        })
+    try:
+        record_task_event({
+            "action": "step", "task_id": history_task_id,
+            "label": COMMAND_LABELS.get(command, command), "category": "data",
+            "current_step": "执行数据拉取与本地入库脚本",
+        }, selected_db)
+        with sqlite3.connect(selected_db, timeout=30) as conn:
+            conn.execute(
+                "UPDATE data_update_runs SET status = 'running', started_at = ? WHERE run_id = ?",
+                (started_at, run_id),
+            )
+        proc = selected_runner(
+            list(COMMANDS[command]),
+            cwd=str(selected_root),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=7200,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        output = str(proc.stdout or "")[-20000:]
+        completed_at = dt.datetime.now().isoformat(timespec="seconds")
+        ok = int(proc.returncode) == 0
+        error = None if ok else (output[-2000:] or f"return code {proc.returncode}")
+        validation_update = None
+        validation_error = None
+        auto_reports = None
+        if ok:
+            try:
+                validation_update = update_portfolio_validation(selected_root, selected_db)
+            except Exception as exc:
+                validation_error = f"{type(exc).__name__}: {exc}"
+            if command == "update_all_data" and runner is None and selected_root.resolve() == ROOT.resolve() and selected_db.resolve() == DB_PATH.resolve():
+                record_task_event({
+                    "action": "step",
+                    "task_id": history_task_id,
+                    "label": COMMAND_LABELS.get(command, command),
+                    "category": "data",
+                    "current_step": "数据已更新，自动生成所有可用算法报告",
+                }, selected_db)
+                auto_reports = generate_all_reports(
+                    task_id=f"{history_task_id}:reports",
+                    source="scheduler" if str(trigger).startswith("scheduled@") else "web",
+                    detail_prefix="一键更新全部数据完成后自动执行",
+                )
+        with sqlite3.connect(selected_db, timeout=30) as conn:
+            conn.execute("""
+                UPDATE data_update_runs
+                SET completed_at = ?, status = ?, return_code = ?, output = ?, error = ?
+                WHERE run_id = ?
+            """, (completed_at, "complete" if ok else "failed", int(proc.returncode), output, error, run_id))
+        with DATA_UPDATE_STATE_LOCK:
+            DATA_UPDATE_STATE.update({
+                "running": False,
+                "completed_at": completed_at,
+                "last_success_at": completed_at if ok else DATA_UPDATE_STATE.get("last_success_at"),
+                "last_error": error,
+            })
+        record_task_event({
+            "action": "complete" if ok else "failed",
+            "task_id": history_task_id,
+            "label": COMMAND_LABELS.get(command, command),
+            "category": "data",
+            "source": "scheduler" if str(trigger).startswith("scheduled@") else "web",
+            "detail": output or ("数据更新完成" if ok else "数据更新失败"),
+            "failure_step": "执行数据拉取与本地入库脚本" if not ok else "",
+            "error": error or "",
+        }, selected_db)
+        return {
+            "ok": ok,
+            "output": output or ("数据更新完成" if ok else "数据更新失败"),
+            "run_id": run_id,
+            "command": command,
+            "trigger": trigger,
+            "requested_at": requested_at,
+            "started_at": started_at,
+            "completed_at": completed_at,
+            "portfolio_validation": validation_update,
+            "portfolio_validation_error": validation_error,
+            "auto_reports": auto_reports,
+        }
+    except Exception as exc:
+        completed_at = dt.datetime.now().isoformat(timespec="seconds")
+        error = f"{type(exc).__name__}: {exc}"
+        with sqlite3.connect(selected_db, timeout=30) as conn:
+            conn.execute("""
+                UPDATE data_update_runs
+                SET completed_at = ?, status = 'failed', error = ?
+                WHERE run_id = ?
+            """, (completed_at, error, run_id))
+        with DATA_UPDATE_STATE_LOCK:
+            DATA_UPDATE_STATE.update({
+                "running": False,
+                "completed_at": completed_at,
+                "last_error": error,
+            })
+        record_task_event({
+            "action": "failed", "task_id": history_task_id,
+            "label": COMMAND_LABELS.get(command, command), "category": "data",
+            "detail": error, "failure_step": "执行数据更新", "error": error,
+        }, selected_db)
+        return {
+            "ok": False,
+            "output": error,
+            "run_id": run_id,
+            "command": command,
+            "trigger": trigger,
+            "requested_at": requested_at,
+            "started_at": started_at,
+            "completed_at": completed_at,
+        }
+    finally:
+        DATA_UPDATE_LOCK.release()
+
+
+def data_update_status_payload(db_path: Path | None = None, root: Path | None = None) -> dict:
+    selected_db = db_path or DB_PATH
+    config = _data_update_config(root)
+    ensure_data_update_schema(selected_db)
+    with DATA_UPDATE_STATE_LOCK:
+        state = dict(DATA_UPDATE_STATE)
+    recent = []
+    with sqlite3.connect(selected_db, timeout=30) as conn:
+        conn.row_factory = sqlite3.Row
+        recent = [dict(row) for row in conn.execute("""
+            SELECT run_id, command, trigger, schedule_key, requested_at, started_at,
+                   completed_at, status, return_code, error
+            FROM data_update_runs
+            ORDER BY requested_at DESC, run_id DESC
+            LIMIT 10
+        """).fetchall()]
+    last_success = next((row for row in recent if row.get("status") == "complete"), None)
+    if not state.get("last_success_at") and last_success:
+        state["last_success_at"] = last_success.get("completed_at")
+    return {
+        **state,
+        "enabled": config["enabled"],
+        "times": config["times"],
+        "timezone": config["timezone_name"],
+        "weekdays_only": config["weekdays_only"],
+        "next_scheduled_at": _next_scheduled_data_update(config),
+        "recent_runs": recent,
+    }
+
+
+def _data_update_scheduler_loop(root: Path | None = None, db_path: Path | None = None) -> None:
+    selected_root = root or ROOT
+    selected_db = db_path or DB_PATH
+    first_cycle = True
+    while not DATA_UPDATE_SCHEDULER_STOP.is_set():
+        try:
+            config = _data_update_config(selected_root)
+            now = dt.datetime.now(config["timezone"])
+            eligible_day = not config["weekdays_only"] or now.weekday() < 5
+            due_times: list[str] = []
+            if config["enabled"] and eligible_day:
+                current_time = now.strftime("%H:%M")
+                if current_time in config["times"]:
+                    due_times.append(current_time)
+                elif first_cycle and config["run_missed_after_start"]:
+                    missed = [value for value in config["times"] if value < current_time]
+                    if missed:
+                        due_times.append(missed[-1])
+            for scheduled_time in due_times:
+                schedule_key = f"{now.date().isoformat()}@{scheduled_time}"
+                thread = threading.Thread(
+                    target=execute_data_update,
+                    kwargs={
+                        "command": "update_all_data",
+                        "trigger": f"scheduled@{scheduled_time}",
+                        "schedule_key": schedule_key,
+                        "db_path": selected_db,
+                        "root": selected_root,
+                    },
+                    name=f"scheduled-data-update-{scheduled_time.replace(':', '')}",
+                    daemon=True,
+                )
+                thread.start()
+        except Exception as exc:
+            with DATA_UPDATE_STATE_LOCK:
+                DATA_UPDATE_STATE["last_error"] = f"调度器：{type(exc).__name__}: {exc}"
+        first_cycle = False
+        DATA_UPDATE_SCHEDULER_STOP.wait(15)
+
+
+def start_data_update_scheduler(root: Path | None = None, db_path: Path | None = None) -> threading.Thread:
+    DATA_UPDATE_SCHEDULER_STOP.clear()
+    thread = threading.Thread(
+        target=_data_update_scheduler_loop,
+        kwargs={"root": root or ROOT, "db_path": db_path or DB_PATH},
+        name="daily-data-update-scheduler",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
+def _freshness_time(value) -> pd.Timestamp | None:
+    parsed = pd.to_datetime(value, errors="coerce")
+    if pd.isna(parsed):
+        return None
+    if getattr(parsed, "tzinfo", None) is not None:
+        parsed = parsed.tz_localize(None)
+    return parsed
+
+
+def _expected_quote_date(now: dt.datetime) -> dt.date:
+    date = now.date()
+    if now.weekday() < 5 and now.time() >= dt.time(9, 45):
+        return date
+    date -= dt.timedelta(days=1)
+    while date.weekday() >= 5:
+        date -= dt.timedelta(days=1)
+    return date
+
+
+def _freshness_item(
+    key: str,
+    label: str,
+    category: str,
+    updated_at: pd.Timestamp | None,
+    stale: bool,
+    message: str,
+    action: str,
+    missing: bool = False,
+) -> dict:
+    status = "missing" if missing else ("stale" if stale else "fresh")
+    return {
+        "key": key,
+        "label": label,
+        "category": category,
+        "status": status,
+        "severity": "danger" if status in {"missing", "stale"} else "ok",
+        "updated_at": updated_at.strftime("%Y-%m-%d %H:%M:%S") if updated_at is not None else "",
+        "message": message,
+        "action": action,
+    }
+
+
+def _latest_complete_data_update(db_path: Path | None = None) -> dict | None:
+    selected_db = db_path or DB_PATH
+    if not selected_db.exists():
+        return None
+    try:
+        ensure_data_update_schema(selected_db)
+        with sqlite3.connect(selected_db, timeout=30) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("""
+                SELECT run_id, command, trigger, completed_at
+                FROM data_update_runs
+                WHERE status = 'complete'
+                ORDER BY completed_at DESC, requested_at DESC
+                LIMIT 1
+            """).fetchone()
+            return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def _latest_failed_data_update(db_path: Path | None = None) -> dict | None:
+    selected_db = db_path or DB_PATH
+    if not selected_db.exists():
+        return None
+    try:
+        ensure_data_update_schema(selected_db)
+        with sqlite3.connect(selected_db, timeout=30) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("""
+                SELECT run_id, command, trigger, completed_at, error
+                FROM data_update_runs
+                WHERE status = 'failed'
+                ORDER BY completed_at DESC, requested_at DESC
+                LIMIT 1
+            """).fetchone()
+            return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def _file_mtime(path: Path) -> pd.Timestamp | None:
+    return pd.Timestamp.fromtimestamp(path.stat().st_mtime) if path.exists() else None
+
+
+def _csv_latest_time(path: Path, date_columns: list[str], time_columns: list[str] | None = None) -> pd.Timestamp | None:
+    if not path.exists():
+        return None
+    try:
+        sample = pd.read_csv(path, nrows=500)
+    except Exception:
+        return None
+    for column in time_columns or []:
+        if column in sample.columns:
+            parsed = pd.to_datetime(sample[column], errors="coerce")
+            parsed = parsed.dropna()
+            if not parsed.empty:
+                return _freshness_time(parsed.max())
+    for column in date_columns:
+        if column in sample.columns:
+            parsed = pd.to_datetime(sample[column], errors="coerce")
+            parsed = parsed.dropna()
+            if not parsed.empty:
+                return _freshness_time(parsed.max())
+    return None
+
+
+def _update_aware_stale_message(
+    label: str,
+    updated: pd.Timestamp | None,
+    expected_date: dt.date,
+    last_update: dict | None,
+    default_missing: str,
+) -> tuple[bool, str, bool]:
+    stale = updated is None or updated.date() < expected_date
+    if updated is None:
+        return stale, default_missing, False
+    completed_at = _freshness_time((last_update or {}).get("completed_at"))
+    if stale and completed_at is not None and completed_at.date() >= expected_date:
+        return (
+            stale,
+            f"最近一键更新已完成于 {completed_at.strftime('%Y-%m-%d %H:%M:%S')}，但{label}文件仍停在 {updated.strftime('%Y-%m-%d %H:%M:%S')}；通常表示数据源本次没有返回新数据，系统沿用了旧缓存。",
+            True,
+        )
+    return (
+        stale,
+        f"文件时间 {updated.strftime('%Y-%m-%d %H:%M:%S')}，当前应至少达到 {expected_date.isoformat()}。",
+        False,
+    )
+
+
+def freshness_payload(now: dt.datetime | None = None, root: Path | None = None) -> dict:
+    """统一判断报告、实时行情和生产模型是否已经过期。"""
+    current = now or dt.datetime.now()
+    selected_root = Path(root or ROOT)
+    items: list[dict] = []
+
+    expected_quote_date = _expected_quote_date(current)
+    last_update = _latest_complete_data_update(DB_PATH if selected_root.resolve() == ROOT.resolve() else selected_root / "data" / "quant_data.sqlite")
+    latest_failed_update = _latest_failed_data_update(DB_PATH if selected_root.resolve() == ROOT.resolve() else selected_root / "data" / "quant_data.sqlite")
+
+    for key, label, relative in [
+        ("stock_list", "正式个股池", "lists/stocks.csv"),
+        ("etf_list", "正式ETF池", "lists/etfs.csv"),
+    ]:
+        path = selected_root / relative
+        updated = _file_mtime(path)
+        stale, message, stale_after_update = _update_aware_stale_message(
+            label, updated, expected_quote_date, last_update, f"尚未找到{label}文件。"
+        )
+        item = _freshness_item(
+            key, label, "pool", updated, stale, message,
+            "点击“一键更新全部数据”重新生成正式名单。", missing=updated is None,
+        )
+        item["stale_after_latest_update"] = stale_after_update
+        items.append(item)
+
+    quote_specs = [
+        ("stock_spot", "个股实时行情", "data/cache/spot/stock_zh_a_spot_em.csv", [], []),
+        ("etf_spot", "ETF实时行情", "data/cache/spot/fund_etf_spot_em.csv", ["数据日期"], ["更新时间"]),
+    ]
+    for key, label, relative, date_columns, time_columns in quote_specs:
+        path = selected_root / relative
+        updated = _csv_latest_time(path, date_columns, time_columns) or _file_mtime(path)
+        stale, message, stale_after_update = _update_aware_stale_message(
+            label, updated, expected_quote_date, last_update, "尚未找到本地实时行情文件。"
+        )
+        item = _freshness_item(
+            key, label, "quote", updated, stale, message,
+            "点击“一键更新全部数据”重新拉取行情。", missing=updated is None,
+        )
+        item["stale_after_latest_update"] = stale_after_update
+        items.append(item)
+
+    report_limits = {"daily": 1, "weekly": 8, "monthly": 35}
+    for kind, limit_days in report_limits.items():
+        if selected_root.resolve() == ROOT.resolve():
+            info = report_info(kind, "all", DEFAULT_RECOMMENDATION_ALGORITHM)
+            path = selected_root / str(info.get("path") or "") if info.get("exists") else None
+        else:
+            folder = selected_root / "data" / "reports" / kind
+            candidates = sorted(folder.glob("*.md"), key=lambda item: item.stat().st_mtime, reverse=True) if folder.exists() else []
+            path = candidates[0] if candidates else None
+        updated = pd.Timestamp.fromtimestamp(path.stat().st_mtime) if path and path.exists() else None
+        if updated is None:
+            stale = True
+            age_days = None
+        elif kind == "daily":
+            age_days = max(0, len(pd.bdate_range(updated.date(), current.date())) - 1)
+            stale = age_days > limit_days
+        else:
+            age_days = max(0, (current.date() - updated.date()).days)
+            stale = age_days > limit_days
+        limit_text = "1个交易日" if kind == "daily" else f"{limit_days}天"
+        message = (
+            f"更新时间 {updated.strftime('%Y-%m-%d %H:%M:%S')}，已过去 {age_days} 天；有效期 {limit_text}。"
+            if updated is not None else f"尚未生成全部范围的{REPORT_PERIOD_LABELS[kind]}。"
+        )
+        items.append(_freshness_item(
+            f"report_{kind}", f"{REPORT_PERIOD_LABELS[kind]}（全部范围）", "report",
+            updated, stale, message, f"重新生成{REPORT_PERIOD_LABELS[kind]}。", missing=updated is None,
+        ))
+
+    model_specs = [
+        ("ml_model", "推荐机器学习模型", "data/ml_models/active_manifest.json", int(load_ml_config(selected_root).get("retrain_max_age_days", 7))),
+        ("cycle_model", "周期顶底模型", "data/cycle_models/active_manifest.json", 30),
+    ]
+    for key, label, relative, max_age_days in model_specs:
+        path = selected_root / relative
+        manifest = {}
+        if path.exists():
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                manifest = {}
+        updated = _freshness_time(manifest.get("completed_at") or manifest.get("created_at"))
+        age_days = max(0, (current.date() - updated.date()).days) if updated is not None else None
+        stale = updated is None or age_days >= max_age_days
+        message = (
+            f"训练完成于 {updated.strftime('%Y-%m-%d %H:%M:%S')}，模型年龄 {age_days} 天；上限 {max_age_days} 天。"
+            if updated is not None else "没有可核验的活动模型训练时间。"
+        )
+        items.append(_freshness_item(
+            key, label, "model", updated, stale, message,
+            "进入对应训练中心重新训练并验证。", missing=updated is None,
+        ))
+
+    danger = [item for item in items if item["severity"] == "danger"]
+    return {
+        "checked_at": current.isoformat(timespec="seconds"),
+        "expected_quote_date": expected_quote_date.isoformat(),
+        "latest_complete_data_update": last_update or {},
+        "latest_failed_data_update": latest_failed_update or {},
+        "items": items,
+        "danger_count": len(danger),
+        "all_fresh": not danger,
+    }
+
+
+def status_payload() -> dict:
+    """组装控制台所需的实时状态快照。
+
+    该函数独立出来供 ``/api/status`` 和 ``/api/overview`` 共用，按钮刷新和
+    自动轮询因此拿到完全相同的数据结构。
+    """
+    stocks = load_stock_list()
+    etfs = load_etf_list()
+    try:
+        report_sync = sync_report_files()
+    except Exception as exc:
+        report_sync = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    database = database_status()
+    md_docs = list_markdown_docs()
+    return {
+        "platform": {
+            "name": PLATFORM_NAME,
+            "report_title": DEFAULT_REPORT_TITLE,
+            "database_display_name": DATABASE_DISPLAY_NAME,
+        },
+        "updated_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "stocks": stocks,
+        "etfs": etfs,
+        "cache": {
+            "stock_hist": count_files(ROOT / "data" / "cache" / "stock_hist"),
+            "etf_hist": count_files(ROOT / "data" / "cache" / "etf_hist"),
+        },
+        "database": database,
+        "overview": data_overview(stocks, etfs, database),
+        # 保留旧字段：默认展示“全部”报告。
+        "reports": {kind: report_info(kind, "all") for kind in ["daily", "weekly", "monthly"]},
+        # 新字段：四个范围分别展示，避免范围报告互相覆盖。
+        "report_scopes": report_scope_info(),
+        # 页面每 10 秒轮询状态，因此磁盘报告更新后也会自动增量解析入库。
+        "report_sync": report_sync,
+        "data_update": data_update_status_payload(),
+        "freshness": freshness_payload(),
+        "task_history": task_history_payload(page=1, page_size=20),
+        "markdown_docs": {
+            "count": len(md_docs),
+            "files": md_docs,
+            "categories": markdown_category_catalog(md_docs),
+        },
+        "vnpy": vnpy_status(),
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    def send_json(self, payload: dict, status: int = 200) -> None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def send_text(self, text: str, content_type: str = "text/html; charset=utf-8", status: int = 200) -> None:
+        data = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+        if path in ["/", "/dashboard.html"]:
+            self.send_text((ROOT / "web" / "dashboard.html").read_text(encoding="utf-8"))
+            return
+        if path == "/api/config":
+            self.send_json(config_bundle_payload())
+            return
+        if path == "/api/algorithms":
+            self.send_json(algorithm_catalog_payload())
+            return
+        if path == "/api/ml/status":
+            try:
+                self.send_json(ml_training_status_payload())
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+        if path == "/api/model-governance":
+            try:
+                self.send_json(model_governance_payload(ROOT, DB_PATH))
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+        if path == "/api/ml/training-report":
+            training_run_id = str(query.get("training_run_id", [""])[0]).strip()
+            if not re.fullmatch(r"ml_[0-9T]+_[a-f0-9]{8}", training_run_id):
+                self.send_text("invalid machine learning training id", status=400)
+                return
+            report_path = ROOT / "data" / "ml_models" / training_run_id / "机器学习训练报告.md"
+            if not report_path.exists():
+                self.send_text("机器学习训练报告不存在", status=404)
+                return
+            self.send_text(markdown_to_html(report_path.read_text(encoding="utf-8")))
+            return
+        if path == "/api/cycle/status":
+            try:
+                self.send_json(cycle_training_status_payload())
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+        if path == "/api/cycle/training-report":
+            training_run_id = str(query.get("training_run_id", [""])[0]).strip()
+            if not re.fullmatch(r"cycle_[0-9T]+_[a-f0-9]{8}", training_run_id):
+                self.send_text("invalid cycle training id", status=400)
+                return
+            report_path = ROOT / "data" / "cycle_models" / training_run_id / "周期顶底训练报告.md"
+            if not report_path.exists():
+                self.send_text("周期顶底训练报告不存在", status=404)
+                return
+            self.send_text(markdown_to_html(report_path.read_text(encoding="utf-8")))
+            return
+        if path == "/api/historical-experiments/status":
+            self.send_json(historical_experiment_status_payload())
+            return
+        if path == "/api/historical-experiments/result":
+            result = load_historical_experiment(ROOT, query.get("experiment_id", [""])[0])
+            if result is None:
+                self.send_json({"ok": False, "error": "历史实验结果不存在"}, status=404)
+            else:
+                self.send_json(result)
+            return
+        if path == "/api/historical-experiments/report":
+            result = load_historical_experiment(ROOT, query.get("experiment_id", [""])[0])
+            if result is None:
+                self.send_text("历史实验报告不存在", status=404)
+                return
+            report_rel = str((result.get("files") or {}).get("中文报告") or "")
+            report_path = (ROOT / report_rel).resolve()
+            try:
+                report_path.relative_to(ROOT.resolve())
+            except ValueError:
+                self.send_text("invalid historical experiment report path", status=400)
+                return
+            if not report_path.exists():
+                self.send_text("历史实验报告文件不存在", status=404)
+                return
+            self.send_text(markdown_to_html(report_path.read_text(encoding="utf-8")))
+            return
+        if path == "/api/pool/search":
+            try:
+                result = search_pool_candidates(
+                    query.get("q", [""])[0],
+                    query.get("asset_type", [""])[0],
+                    ROOT,
+                    DB_PATH,
+                    int(query.get("limit", ["20"])[0]),
+                )
+                self.send_json(result)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+        if path == "/api/algorithm-runs":
+            try:
+                page = int(query.get("page", ["1"])[0])
+                page_size = int(query.get("page_size", ["10"])[0])
+            except Exception:
+                page = 1
+                page_size = 10
+            result = recommendation_history_payload(page, page_size)
+            self.send_json(result, status=200 if result.get("ok") else 500)
+            return
+        if path == "/api/algorithm-run-report":
+            result = recommendation_run_report_payload(query.get("run_id", [""])[0])
+            if not result.get("ok"):
+                message = html.escape(str(result.get("error") or "报告读取失败"))
+                self.send_text(
+                    f"<!doctype html><html lang='zh-CN'><meta charset='utf-8'><body><p>{message}</p></body></html>",
+                    status=int(result.get("status") or 404),
+                )
+                return
+            self.send_text(str(result.get("html") or ""))
+            return
+        if path == "/api/report-data":
+            run_id = str(query.get("run_id", [""])[0]).strip()
+            if run_id:
+                try:
+                    self.send_json(report_data_payload("", "", "", run_id=run_id))
+                except sqlite3.Error as exc:
+                    self.send_json({"ok": False, "error": f"SQLite: {exc}"}, status=500)
+                return
+            period = str(query.get("period", ["daily"])[0]).strip().lower()
+            if period not in REPORT_PERIOD_LABELS:
+                self.send_json({"ok": False, "error": "unknown report period"}, status=400)
+                return
+            scope = requested_scope(query.get("scope", ["all"])[0])
+            if scope is None:
+                self.send_json({"ok": False, "error": "unknown scope"}, status=400)
+                return
+            algorithm = requested_algorithm(query.get("algorithm", [DEFAULT_RECOMMENDATION_ALGORITHM])[0])
+            if algorithm is None:
+                self.send_json({"ok": False, "error": "unknown algorithm"}, status=400)
+                return
+            try:
+                self.send_json(report_data_payload(period, scope, algorithm))
+            except sqlite3.Error as exc:
+                self.send_json({"ok": False, "error": f"SQLite: {exc}"}, status=500)
+            return
+        if path == "/api/executable-portfolio":
+            scope = requested_scope(query.get("scope", ["all"])[0])
+            if scope is None:
+                self.send_json({"ok": False, "error": "unknown scope"}, status=400)
+                return
+            algorithm = requested_algorithm(query.get("algorithm", [DEFAULT_RECOMMENDATION_ALGORITHM])[0])
+            if algorithm is None:
+                self.send_json({"ok": False, "error": "unknown algorithm"}, status=400)
+                return
+            try:
+                sync_report_files()
+                self.send_json(build_executable_portfolio(ROOT, DB_PATH, scope, algorithm))
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+        if path == "/api/portfolio-holdings":
+            try:
+                self.send_json({"ok": True, "holdings": list_portfolio_holdings(DB_PATH)})
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+        if path == "/api/portfolio-validation":
+            algorithm = str(query.get("algorithm", [""])[0]).strip()
+            scope = str(query.get("scope", [""])[0]).strip().lower()
+            try:
+                page = int(query.get("page", ["1"])[0])
+                page_size = int(query.get("page_size", ["20"])[0])
+                self.send_json(portfolio_validation_payload(
+                    ROOT, DB_PATH, algorithm=algorithm, scope=scope,
+                    page=page, page_size=page_size,
+                ))
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+        if path == "/api/backtest":
+            try:
+                item_limit = int(query.get("item_limit", ["100"])[0])
+                history_limit = int(query.get("history_limit", ["20"])[0])
+                result = backtest_dashboard_payload(ROOT, DB_PATH, item_limit, history_limit)
+                self.send_json(result)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+        if path == "/api/backtest-analysis":
+            try:
+                result = backtest_analysis_payload(
+                    ROOT,
+                    DB_PATH,
+                    period=query.get("period", [""])[0],
+                    algorithm=query.get("algorithm", [""])[0],
+                    asset_type=query.get("asset_type", [""])[0],
+                    scope=query.get("scope", [""])[0],
+                    outcome_status=query.get("outcome_status", [""])[0],
+                    symbol=query.get("symbol", [""])[0],
+                    page=int(query.get("page", ["1"])[0]),
+                    page_size=int(query.get("page_size", ["20"])[0]),
+                    sort=query.get("sort", ["report_date_desc"])[0],
+                    history_limit=int(query.get("history_limit", ["30"])[0]),
+                )
+                result = include_unrun_algorithms_in_backtest(result)
+                self.send_json(result)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+        if path == "/api/task-history":
+            try:
+                page = int(query.get("page", ["1"])[0])
+                page_size = int(query.get("page_size", query.get("limit", ["20"]))[0])
+                self.send_json(task_history_payload(page=page, page_size=page_size))
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+        if path in ["/api/status", "/api/overview"]:
+            self.send_json(status_payload())
+            return
+        if path == "/api/md/list":
+            files = list_markdown_docs()
+            self.send_json({"ok": True, "files": files, "categories": markdown_category_catalog(files)})
+            return
+        if path == "/api/md/read":
+            rel_path = query.get("path", [""])[0]
+            md_path = resolve_markdown_path(rel_path)
+            if md_path is None:
+                self.send_json({"ok": False, "error": "invalid markdown path"}, status=400)
+                return
+            stat = md_path.stat()
+            self.send_json({
+                "ok": True,
+                "path": md_path.relative_to(ROOT).as_posix(),
+                "content": md_path.read_text(encoding="utf-8"),
+                "updated_at": pd.Timestamp.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                "size": stat.st_size,
+            })
+            return
+        if path == "/api/md/render":
+            rel_path = query.get("path", [""])[0]
+            md_path = resolve_markdown_path(rel_path)
+            if md_path is None:
+                self.send_text("invalid markdown path", status=400)
+                return
+            self.send_text(markdown_to_html(md_path.read_text(encoding="utf-8")))
+            return
+        if path.startswith("/report/"):
+            kind = path.rsplit("/", 1)[-1]
+            if kind not in ["daily", "weekly", "monthly"]:
+                self.send_text("unknown report", status=404)
+                return
+            scope = requested_scope(query.get("scope", ["all"])[0])
+            if scope is None:
+                self.send_text("unknown scope", status=400)
+                return
+            algorithm = requested_algorithm(query.get("algorithm", [DEFAULT_RECOMMENDATION_ALGORITHM])[0])
+            if algorithm is None:
+                self.send_text("unknown algorithm", status=400)
+                return
+            report = latest_report(kind, scope, algorithm)
+            if report is None:
+                self.send_text(f"暂无{REPORT_SCOPE_LABELS.get(scope, scope)}范围的{algorithm}算法报告", status=404)
+                return
+            self.send_text(markdown_to_html(report.read_text(encoding="utf-8")))
+            return
+        self.send_text("not found", status=404)
+
+    def do_POST(self) -> None:
+        path = urlparse(self.path).path
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length).decode("utf-8") if length else "{}"
+        try:
+            payload = json.loads(body)
+        except Exception:
+            payload = {}
+
+        if path == "/api/task-history/event":
+            try:
+                self.send_json(record_task_event(payload))
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/task-history/delete":
+            try:
+                task_ids = payload.get("task_ids") if isinstance(payload, dict) else []
+                result = delete_task_history(task_ids if isinstance(task_ids, list) else [])
+                self.send_json(result, status=200 if result.get("ok") else int(result.get("status") or 500))
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/cycle/train":
+            try:
+                result = start_cycle_training(
+                    payload.get("config") if isinstance(payload, dict) else None,
+                    str(payload.get("task_id") or "") if isinstance(payload, dict) else "",
+                )
+                status = int(result.pop("status", 202 if result.get("ok") else 400))
+                self.send_json(result, status=status)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/cycle/scan":
+            try:
+                result = scan_cycle_predictions(
+                    ROOT,
+                    DB_PATH,
+                    scope=str(payload.get("scope") or "all"),
+                    asset_type=str(payload.get("asset_type") or "all"),
+                    limit=int(payload.get("limit") or 120),
+                )
+                self.send_json(result)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/ml/train":
+            try:
+                result = start_ml_training(
+                    payload.get("config") if isinstance(payload, dict) else None,
+                    task_id=str(payload.get("task_id") or "") if isinstance(payload, dict) else "",
+                )
+                status = int(result.pop("status", 202 if result.get("ok") else 400))
+                self.send_json(result, status=status)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/model-governance/evaluate":
+            try:
+                result = evaluate_challenger_promotion(ROOT, DB_PATH)
+                self.send_json(result)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/historical-experiments/run":
+            try:
+                result = start_historical_experiment(
+                    payload.get("config") if isinstance(payload, dict) else None,
+                    str(payload.get("task_id") or "") if isinstance(payload, dict) else "",
+                )
+                status = int(result.pop("status", 202 if result.get("ok") else 400))
+                self.send_json(result, status=status)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/pool/add":
+            try:
+                result = add_pool_instrument(
+                    payload.get("query") or payload.get("code") or payload.get("name") or "",
+                    payload.get("asset_type", ""),
+                    ROOT,
+                    DB_PATH,
+                )
+                status = int(result.pop("status", 200 if result.get("ok") else 400))
+                self.send_json(result, status=status)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/backtest/update":
+            if not BACKTEST_LOCK.acquire(blocking=False):
+                self.send_json({"ok": False, "error": "回测结果正在更新，请稍后再试"}, status=409)
+                return
+            try:
+                update = update_backtest_results(ROOT, DB_PATH)
+                update["portfolio_validation"] = update_portfolio_validation(ROOT, DB_PATH)
+                update["automatic_ml_training"] = maybe_start_automatic_ml_training(update)
+                result = backtest_dashboard_payload(ROOT, DB_PATH, 100, 20)
+                result["update"] = update
+                result["model_governance"] = model_governance_payload(ROOT, DB_PATH)
+                self.send_json(result)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            finally:
+                BACKTEST_LOCK.release()
+            return
+
+        if path == "/api/portfolio-validation/update":
+            if not BACKTEST_LOCK.acquire(blocking=False):
+                self.send_json({"ok": False, "error": "真实收益正在更新，请稍后再试"}, status=409)
+                return
+            try:
+                update = update_portfolio_validation(ROOT, DB_PATH)
+                result = portfolio_validation_payload(
+                    ROOT, DB_PATH,
+                    algorithm=str(payload.get("algorithm") or ""),
+                    scope=str(payload.get("scope") or ""),
+                    page=int(payload.get("page") or 1),
+                    page_size=int(payload.get("page_size") or 20),
+                )
+                result["update"] = update
+                self.send_json(result)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            finally:
+                BACKTEST_LOCK.release()
+            return
+
+        if path == "/api/algorithm-runs/delete":
+            result = delete_recommendation_run(payload.get("run_id", ""))
+            self.send_json(result, status=200 if result.get("ok") else int(result.get("status") or 500))
+            return
+
+        if path == "/api/portfolio-holdings/save":
+            try:
+                holding = upsert_portfolio_holding(DB_PATH, payload if isinstance(payload, dict) else {})
+                self.send_json({"ok": True, "holding": holding, "message": "真实持仓已保存"})
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/portfolio-holdings/delete":
+            try:
+                deleted = delete_portfolio_holding(DB_PATH, str(payload.get("symbol") or ""))
+                self.send_json({"ok": True, "deleted": deleted, "message": "持仓已删除" if deleted else "持仓不存在"})
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path in ["/api/config/validate", "/api/config/debug", "/api/config/save"]:
+            try:
+                if path == "/api/config/save":
+                    result = save_config_bundle(payload.get("configs"))
+                else:
+                    result = config_debug_payload(payload.get("configs"), payload.get("scope", "all"))
+                    if path == "/api/config/validate":
+                        result["message"] = "YAML 语法和参数关系校验通过"
+                self.send_json(result)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/md/save":
+            rel_path = payload.get("path", "")
+            content = payload.get("content", "")
+            md_path = resolve_markdown_path(rel_path)
+            if md_path is None:
+                self.send_json({"ok": False, "error": "invalid markdown path"}, status=400)
+                return
+            md_path.write_text(str(content), encoding="utf-8")
+            stat = md_path.stat()
+            result = {
+                "ok": True,
+                "path": md_path.relative_to(ROOT).as_posix(),
+                "updated_at": pd.Timestamp.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                "size": stat.st_size,
+            }
+            if result["path"].startswith("data/reports/"):
+                try:
+                    result["report_sync"] = sync_report_files()
+                except Exception as exc:
+                    result["report_sync"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            self.send_json(result)
+            return
+
+        if path != "/api/run":
+            self.send_json({"ok": False, "output": "not found"}, status=404)
+            return
+
+        command = payload.get("command")
+        if command == "run_all_reports":
+            task_id = str(payload.get("task_id") or "").strip() or f"server-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+            result = generate_all_reports(task_id=task_id, source="web")
+            result["task_id"] = task_id
+            self.send_json(result, status=200 if result.get("ok") else int(result.get("status") or 500))
+            return
+        if command not in COMMANDS:
+            self.send_json({"ok": False, "output": "unknown command"}, status=400)
+            return
+        task_id = str(payload.get("task_id") or "").strip() or f"server-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+        task_label = COMMAND_LABELS.get(command, str(command))
+        if command in {"update_all_data", "update_history_cache"}:
+            trigger = "manual" if command == "update_all_data" else "manual_history"
+            result = execute_data_update(command=command, trigger=trigger, task_id=task_id)
+            result["task_id"] = task_id
+            self.send_json(result)
+            return
+        record_task_event({
+            "action": "begin", "task_id": task_id, "label": task_label,
+            "category": "report" if command in REPORT_COMMANDS else "system",
+            "source": "web", "detail": str(payload.get("task_detail") or "后台已接收任务"),
+            "current_step": "校验任务参数",
+        })
+        cmd = list(COMMANDS[command])
+        response_meta = {}
+        if command in REPORT_COMMANDS:
+            scope = requested_scope(payload.get("scope", "all"))
+            if scope is None:
+                record_task_event({
+                    "action": "failed", "task_id": task_id, "label": task_label,
+                    "category": "report", "failure_step": "校验报告范围", "error": "unknown scope",
+                })
+                self.send_json({"ok": False, "output": "unknown scope"}, status=400)
+                return
+            algorithm = requested_algorithm(payload.get("algorithm"))
+            if algorithm is None:
+                record_task_event({
+                    "action": "failed", "task_id": task_id, "label": task_label,
+                    "category": "report", "failure_step": "校验推荐算法", "error": "unknown algorithm",
+                })
+                self.send_json({"ok": False, "output": "unknown algorithm"}, status=400)
+                return
+            period = {
+                "run_daily": "daily",
+                "run_weekly": "weekly",
+                "run_monthly": "monthly",
+            }[command]
+            gate = algorithm_period_gate(algorithm, period)
+            if not gate or not gate.get("enabled"):
+                reason = str((gate or {}).get("reason") or "当前算法与所选报告周期不匹配")
+                record_task_event({
+                    "action": "failed", "task_id": task_id, "label": task_label,
+                    "category": "report", "failure_step": "算法与报告周期质量门禁", "error": reason,
+                })
+                self.send_json({
+                    "ok": False,
+                    "output": f"已阻止生成{REPORT_PERIOD_LABELS[period]}：{reason}",
+                    "scope": scope,
+                    "algorithm": algorithm,
+                    "period": period,
+                    "availability": gate or {},
+                }, status=409)
+                return
+            cmd.extend(["--scope", scope, "--algorithm", algorithm])
+            response_meta = {"scope": scope, "algorithm": algorithm}
+        record_task_event({
+            "action": "step", "task_id": task_id, "label": task_label,
+            "category": "report" if command in REPORT_COMMANDS else "system",
+            "current_step": "执行报告生成脚本" if command in REPORT_COMMANDS else "执行系统测试脚本",
+        })
+        proc = subprocess.run(
+            cmd,
+            cwd=str(ROOT),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=1800,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        if proc.returncode == 0 and command == "run_daily":
+            try:
+                sync_report_files()
+                decision = build_executable_portfolio(ROOT, DB_PATH, scope, algorithm)
+                response_meta["portfolio_decision"] = {
+                    "decision_id": decision.get("decision_id"),
+                    "conclusion": decision.get("conclusion"),
+                    "selected_count": len(decision.get("selected_items") or []),
+                }
+            except Exception as exc:
+                response_meta["portfolio_decision_error"] = f"{type(exc).__name__}: {exc}"
+        output = proc.stdout[-12000:]
+        ok = proc.returncode == 0
+        record_task_event({
+            "action": "complete" if ok else "failed", "task_id": task_id, "label": task_label,
+            "category": "report" if command in REPORT_COMMANDS else "system",
+            "detail": output or (f"{task_label}完成" if ok else f"{task_label}失败"),
+            "failure_step": ("执行报告生成脚本" if command in REPORT_COMMANDS else "执行系统测试脚本") if not ok else "",
+            "error": output[-4000:] if not ok else "",
+        })
+        self.send_json({"ok": ok, "output": output, "task_id": task_id, **response_meta})
+
+    def log_message(self, format, *args):
+        return
+
+
+if __name__ == "__main__":
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+    QuantApp()._ensure_recommendation_tables()
+    with sqlite3.connect(DB_PATH) as conn:
+        ensure_portfolio_schema(conn)
+    ensure_data_update_schema()
+    ensure_task_history_schema()
+    start_data_update_scheduler()
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(f"platform={PLATFORM_NAME}")
+    print(f"dashboard=http://127.0.0.1:{port}")
+    server.serve_forever()

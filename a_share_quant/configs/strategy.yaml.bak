@@ -1,0 +1,403 @@
+# 策略与推荐算法参数
+# 比例使用小数表示：0.08 = 8%；权重 1.0 = 不调整，>1 加强，<1 降低。
+
+trend:                            # 旧版趋势跟随对照参数；正式日报已改用 daily_trigger，保留用于历史基线复现。
+  stop_loss_pct: 0.08             # 趋势策略止损距离，占预计买入价比例；0.08 = 下跌 8% 止损。
+
+mean_reversion:                   # 旧版均值回归对照参数；正式日报已改用 daily_low_buy，保留用于历史基线复现。
+  rsi_low: 35                     # RSI 超卖阈值；RSI 高于该值时不触发低吸，数值越低条件越严格。
+  stop_loss_pct: 0.06             # 低吸策略止损距离，占预计买入价比例；0.06 = 下跌 6% 止损。
+
+# ---------- 日报/周报/月报统一周期规则 ----------
+# 这些参数直接约束当前生产报告的基础候选。机器学习只能在这些风险边界内重排、收紧止损和缩减仓位。
+period_rules:                     # period_rules_v2 基础信号引擎参数。
+  daily:                          # 日报：对应未来约 5 个交易日的短周期模型。
+    volume_score_weight: 1.0      # 每日量能对日报基础规则评分的权重；1.0=完整计入量价共振/放量下跌影响。
+    trigger_max_entry_gap_pct: 0.05 # 突破触发价最多高于当前收盘价 5%；超过则不进入日报，避免等待过远价位。
+    trigger_max_stop_risk_pct: 0.10 # daily_trigger 从计划买入价计算的最大止损风险；0.10 = 10%。
+    low_buy_max_invalid_gap_pct: 0.10 # daily_low_buy 失效位最多低于当前价 10%，避免失效条件过远。
+    low_buy_max_stop_risk_pct: 0.08 # daily_low_buy 最大止损风险；0.08 = 8%。
+    etf_max_stop_risk_pct: 0.06  # daily_etf_trigger 最大止损风险；0.06 = 6%。
+  weekly:                         # 周报：对应未来约 20 个交易日模型。
+    volume_score_weight: 0.7      # 每日量能对周报评分的权重；降低单日异常成交对周线判断的干扰。
+    stock_max_stop_risk_pct: 0.12 # 周报个股最大止损风险；0.12 = 12%。
+    etf_max_stop_risk_pct: 0.10  # 周报 ETF 最大止损风险；0.10 = 10%。
+  monthly:                        # 月报：对应未来约 60 个交易日模型。
+    volume_score_weight: 0.5      # 每日量能对月报评分的权重；月度配置更重视中期趋势，量能作为辅助确认。
+    stock_max_stop_risk_pct: 0.15 # 月报个股最大止损风险；0.15 = 15%。
+    etf_max_stop_risk_pct: 0.12  # 月报 ETF 最大止损风险；0.12 = 12%。
+
+# ---------- 机器学习训练与持续升级 ----------
+machine_learning:                 # 本地多模型训练、验证、模型注册与自动重训配置。
+  enabled: true                   # true=报告算法可融合机器学习；模型缺失时自动回退规则基线。
+  models:                         # 每次训练的候选模型；通过时序验证自动选择冠军并生成加权集成。
+    - random_forest               # 随机森林：学习非线性和变量交互。
+    - extra_trees                 # 极端随机树：降低树模型方差并增加模型多样性。
+  retired_models: [elastic_net, online_sgd, lightgbm, catboost, robust_hist_gradient_boosting, voting_ensemble, gradient_boosting, xgboost] # 样本外筛选后仅保留随机森林与极端随机树。
+  periods:                        # 分别预测不同持有周期，不能混用标签。
+    - weekly                      # 未来 20 个交易日净收益。
+  validation_folds: 2             # 清除式时间序列验证折数；训练集永远早于验证集。
+  validation_fraction: 0.15       # 每折验证区间占可用交易日期的大致比例。
+  random_validation_cutoffs: false # true=从历史随机选择截点做盲测；日常训练默认使用最近时段验证。
+  max_training_rows: 90000        # 单周期最终训练最多抽样行数，避免本地训练失控。
+  max_validation_rows: 30000      # 单折最多验证行数。
+  min_training_rows: 5000         # 少于此数量不训练，避免小样本强行拟合。
+  min_outcome_samples: 500        # 历史盲测和真实收益达到此数量后训练结果校准模型。
+  random_seed: 20260729            # 固定随机种子，保证抽样和模型训练可复现。
+  auto_retrain_after_backtest: true # 回测新增足够真实结果后允许后台自动重训。
+  retrain_min_new_results: 30      # 至少新增多少条已完成结果才触发自动重训。
+  retrain_max_age_days: 7          # 即使结果新增较少，模型超过此天数也允许重训。
+  promotion_min_rank_ic: 0.02      # 收益排序能力门槛；Rank IC 达标后，该模型才可输出预期收益。
+  promotion_min_auc: 0.515         # 涨跌分类能力门槛；AUC 达标后，该模型才可输出上涨概率。
+  promotion_min_directional_accuracy: 0.51 # 涨跌分类同时要求的最低方向准确率。
+  promotion_min_long_short_spread_pct: 0.50 # 收益排序 Top/Bottom 组至少拉开 0.5 个百分点。
+  promotion_max_mae_ratio: 1.10    # 模型 MAE 最多允许为均值基线的 1.10 倍，防止绝对收益严重失真。
+  promotion_min_composite_score: 0.0 # 综合分必须为正，避免单项刚过线但经济表现为负的模型成为冠军。
+  promotion_min_top_quantile_return_pct: 0.0 # 模型选出的前10%样本平均净收益不得为负。
+  promotion_min_quality_improvement: 0.01 # 挑战者质量分至少高出现役 0.01 才自动替换。
+
+# ---------- 长短周期顶底实验室 ----------
+cycle_turning:                    # 独立的周期顶底标签、训练、模型晋级和当前行情扫描参数。
+  enabled: true                   # true=允许前台训练、扫描，并可在报告算法中选择“周期顶底轮回”。
+  models:                         # 前台默认勾选的候选模型；训练后按短/中/长周期分别排名。
+    - logistic_regression         # 逻辑回归：可解释、速度快，作为防过拟合基线。
+    - random_forest               # 随机森林：学习指标间非线性组合。
+    - extra_trees                 # 极端随机树：增加模型多样性，适合顶底形态筛选。
+    - gradient_boosting           # 直方图梯度提升：拟合复杂的周期反转结构。
+    - balanced_gradient_boosting  # 类别平衡直方图梯度提升：针对顶部/底部正样本较少的问题自动提高少数类权重。
+  cycles: [short, medium, long]   # short=短线，medium=周报约20日中周期，long=长线；三者分开训练和验收。
+  asset_types: [stock, etf]       # 个股与 ETF 都参与训练；ETF 的涨跌阈值会按较低波动调整。
+  stock_sample_size: 800           # 一次本地训练默认随机抽取 80 只个股；前台可改为 1-1000。
+  etf_sample_size: 100             # 一次本地训练默认随机抽取 20 只 ETF；前台可改为 1-100。
+  max_training_rows: 240000        # 单周期最终训练最多使用的样本行，控制本地训练时间和内存。
+  max_validation_rows: 80000       # 每折验证最多使用的样本行。
+  min_training_rows: 1200         # 少于此训练样本不强行拟合。
+  min_validation_rows: 250        # 少于此样本不判定模型可以用于生产信号。
+  validation_folds: 2             # 清除式时序验证折数；训练日期严格早于验证日期。
+  validation_fraction: 0.18       # 每折验证交易日期占比。
+  random_validation_cutoffs: false # true=随机历史截点盲测；日常训练默认验证最近时段。
+  random_seed: 20260729           # 固定随机种子，保证抽样和排名可以复现。
+  short_horizon: 10               # 短周期顶底观察未来 10 个交易日。
+  short_lookback: 20              # 判断短周期局部高低点时回看 20 个交易日。
+  short_move_threshold_pct: 4.0   # 个股未来至少上涨/下跌 4% 才标记短周期底/顶。
+  short_local_tolerance_pct: 5.0  # 当前价距离过去短周期高/低点在 5% 内才视为局部顶底候选。
+  medium_horizon: 20              # 中线周周期观察未来 20 个交易日，与周报持有窗口匹配。
+  medium_lookback: 60             # 中线周周期在最近 60 个交易日区间判断局部顶底。
+  medium_move_threshold_pct: 7.0  # 个股未来至少上涨/下跌 7% 才标记中线周周期底/顶。
+  medium_local_tolerance_pct: 7.0 # 当前价距60日高/低点在7%内才作为周周期顶底候选。
+  long_horizon: 60                # 长周期顶底观察未来 60 个交易日。
+  long_lookback: 120              # 判断大周期相对高低时回看 120 个交易日。
+  long_move_threshold_pct: 12.0   # 个股未来至少上涨/下跌 12% 才标记长周期底/顶。
+  long_local_tolerance_pct: 10.0  # 当前价距离过去长周期高/低点在 10% 内才视为大周期候选。
+  etf_threshold_scale: 0.72       # ETF 标签涨跌阈值乘数；0.72 适配 ETF 较低波动。
+  promotion_min_auc: 0.515        # 顶部/底部方向分别要求的样本外 AUC 门槛。
+  promotion_min_balanced_accuracy: 0.52 # 类别不平衡时使用的最低平衡准确率；高于随机水平至少2个百分点。
+  promotion_min_quality_improvement: 0.01 # 新挑战者至少比现役质量高 0.01 才自动替换。
+  ml_blend_weight: 0.70           # 已通过验证的 ML 概率占 70%，周期规则基线占 30%。
+  signal_bottom_probability: 0.80 # 报告输出周期底部机会的最低概率。
+  signal_top_probability: 0.80    # 报告输出周期顶部风险的最低概率。
+  signal_probability_margin: 0.04 # 顶/底概率至少拉开 4 个百分点才输出，避免方向模糊。
+  scan_limit: 120                 # 前台“扫描当前顶底”默认读取的高流动性标的数量。
+
+# 推荐算法使用同一批基础候选，再按不同风格重新评分和过滤。
+# 所有算法均输出全部符合自身条件的标的，不设置固定推荐数量。
+recommendation_algorithms:        # 多算法推荐总配置。
+  default: balanced               # 默认算法 ID；必须与 definitions 下某个算法键一致。
+  disabled: [momentum, reversal, defensive, ml_ensemble, ml_gradient_boosting, ml_xgboost, ml_online_sgd, ml_lightgbm, ml_catboost, ml_robust_hist_gradient_boosting, ml_voting_ensemble] # 样本外筛查后ML推荐只保留随机森林与极端随机树。
+  definitions:                    # 算法定义集合；可以复制一组并改成新的英文算法 ID。
+    balanced:                     # 算法 ID：综合平衡，作为基准组。
+      label: 综合平衡             # 前台下拉框和报告中显示的中文算法名。
+      version: "3.3"              # 3.3 在日报、周报、月报都加入基础信号质量门槛，避免弱候选被加分抬进生产报告。
+      description: 周期化规则基线叠加有效模型；按日报、周报、月报分别使用样本外验证后的分数、风险和盈亏比门槛。 # 算法用途说明。
+      min_algorithm_score: -999   # 最低算法分；低于此分的候选被过滤，-999 表示基本不过滤。
+      min_base_score: -999        # 最低基础分；先看原始规则信号质量，-999 表示基本不过滤。
+      max_stop_risk_pct: 1.0      # 最大止损风险比例；(买入价-止损价)/买入价，1.0 = 100%。
+      min_reward_risk: 0.0        # 最低预期盈亏比；预测盈利/止损风险，0 表示不限制。
+      risk_penalty: 0.0           # 风险惩罚系数；止损风险越大，扣分越多。
+      reward_risk_bonus: 0.0      # 盈亏比奖励系数；预期盈亏比越高，加分越多。
+      observation_weight: 1.0     # “观察”类信号权重；低于 1 会降低非正式买点分数。
+      ml_enabled: true             # 启用机器学习融合；模型不可用时保留规则结果。
+      ml_model_key: ensemble       # 使用通过时间序列验证后的多模型加权集成。
+      ml_blend_weight: 0.35        # 预测卖出价和止损的机器学习融合比例。
+      ml_score_weight: 0.75        # 机器学习预期收益、胜率和不确定性对排名的影响。
+      ml_min_probability: 0.0      # 综合基线不按胜率硬过滤，只用于重排和缩放仓位。
+      ml_min_expected_return_pct: -999 # 综合基线不按预期收益硬过滤。
+      ml_adjust_sell_target: true  # 机器学习调整预测卖出点，但受周期涨幅上限约束。
+      ml_adjust_stop_loss: true    # 机器学习只能收紧规则止损，不能放宽。
+      ml_scale_position: true      # 根据置信度缩减单标的仓位，不突破原策略上限。
+      asset_weights:              # 资产类别权重。
+        stock: 1.0                # 普通个股权重；1.0 = 保持原分。
+        etf: 1.0                  # ETF 权重；1.0 = 保持原分。
+      strategy_weights: {}        # 各基础策略权重；空对象表示全部保持 1.0。
+      excluded_strategies: []     # 完全排除的基础策略 ID；空列表表示不排除。
+      period_overrides:           # 按周期独立调参，避免一套阈值硬套 5/20/60 日持有期。
+        daily:                     # 日报（未来约5个交易日）独立门槛。
+          min_algorithm_score: 70 # 历史训练段与后段兼顾后采用，过滤弱日报信号。
+          min_base_score: 90      # 日报基础分底线；剔除弱触发信号，避免市场状态/模型加分硬抬。
+          max_stop_risk_pct: 0.15 # 日报止损风险不超过15%。
+          min_reward_risk: 1.0    # 日报至少1:1预期盈亏比。
+          included_strategies: [daily_trigger, daily_etf_trigger] # 低吸旧样本净收益和胜率偏低，暂不进入生产日报。
+        weekly:                    # 周报（未来约20个交易日）独立门槛。
+          min_algorithm_score: 80 # 周报高分组在后段仍保持正净收益。
+          min_base_score: 94      # 周报基础分底线；历史盲测显示94分以上的高质量候选收益和盈利因子更稳。
+          max_stop_risk_pct: 0.25 # 周报允许更宽波动，但不接受无限风险。
+          min_reward_risk: 0.8    # 周报最低0.8倍盈亏比。
+          included_strategies: [weekly_trend_continuation, weekly_etf_rotation] # 保留周趋势与ETF轮动两类正收益信号。
+        monthly:                   # 月报（未来约60个交易日）独立门槛。
+          min_algorithm_score: 80 # 月报聚焦高质量核心配置。
+          min_base_score: 90      # 月报基础分底线；保留中长期结构更强的核心配置候选。
+          max_stop_risk_pct: 0.45 # 长周期风险上限45%，仍受基础规则止损约束。
+          min_reward_risk: 0.6    # 训练/后段折中门槛。
+          included_strategies: [monthly_core_allocation] # ETF月度旧样本平均净收益为负，先剔除。
+
+    momentum:                     # 算法 ID：趋势动量。
+      label: 趋势动量             # 前台和报告显示的中文算法名。
+      version: "2.1"              # 2.1 起生产日报切换到 daily_trigger / daily_etf_trigger 周期规则。
+      description: 偏好日报触发、周线趋势延续和月度配置，并用对应周期的多模型预测过滤低持续性信号。 # 算法用途说明。
+      min_algorithm_score: 45     # 最低算法分；越高，入选条件越严格。
+      max_stop_risk_pct: 0.18     # 最大允许止损风险；0.18 = 18%。
+      min_reward_risk: 0.6        # 最低预期盈亏比；至少要求潜在收益为风险的 0.6 倍。
+      risk_penalty: 0.4           # 止损风险扣分系数。
+      reward_risk_bonus: 1.5      # 盈亏比加分系数。
+      observation_weight: 0.75    # 观察信号只保留原始算法分的 75% 权重。
+      ml_enabled: true             # 为趋势动量算法启用机器学习融合。
+      ml_model_key: ensemble       # 使用所有已通过验证能力的模型加权集成。
+      ml_blend_weight: 0.45        # ML 对目标价和止损调整的基础权重，最终还会乘以模型置信度。
+      ml_score_weight: 1.10        # ML 收益/概率信号对最终算法评分的放大系数。
+      ml_min_probability: 0.50     # 当方向能力可用时，最低上涨概率为 50%。
+      ml_min_expected_return_pct: -0.50 # 当收益能力可用时，最低预期净收益为 -0.5%。
+      ml_adjust_sell_target: true  # 允许已验证 ML 能力保守调整预测卖出点。
+      ml_adjust_stop_loss: true    # 允许 ML 收紧止损；系统禁止放宽规则止损。
+      ml_scale_position: true      # 按模型质量和置信度缩减仓位，不突破规则上限。
+      asset_weights:              # 资产类别权重。
+        stock: 1.0                # 普通个股权重。
+        etf: 1.05                 # ETF 权重；1.05 = 在原分基础上提高 5%。
+      strategy_weights:           # 各基础策略的评分乘数。
+        daily_trigger: 1.18       # 日报个股触发信号。
+        daily_etf_trigger: 1.12   # 日报 ETF 触发信号。
+        weekly_trend_continuation: 1.20 # 周报趋势延续信号。
+        weekly_etf_rotation: 1.15 # 周报 ETF 轮动信号。
+        monthly_core_allocation: 1.08 # 月报个股核心配置信号。
+        monthly_etf_allocation: 1.05 # 月报 ETF 配置信号。
+        etf_rotation_spot_fallback: 0.75 # ETF 历史不足时的实时行情降级观察信号。
+      excluded_strategies:        # 趋势算法完全排除的策略 ID。
+        - daily_low_buy            # 排除日报低吸信号。
+
+    reversal:                     # 算法 ID：低吸反转。
+      label: 低吸反转             # 前台和报告显示的中文算法名。
+      version: "2.1"              # 2.1 起使用新版日报低吸规则，并加入反弹概率和历史结果校准。
+      description: 偏好 daily_low_buy 短线低吸，并用机器学习判断反弹概率与下行风险；中长周期候选用于趋势过滤。 # 算法用途说明。
+      min_algorithm_score: 42     # 最低算法分；越高，入选条件越严格。
+      max_stop_risk_pct: 0.20     # 最大允许止损风险；0.20 = 20%。
+      min_reward_risk: 0.5        # 最低预期盈亏比；至少要求潜在收益为风险的 0.5 倍。
+      risk_penalty: 0.6           # 止损风险扣分系数。
+      reward_risk_bonus: 1.0      # 盈亏比加分系数。
+      observation_weight: 0.95    # 观察信号保留原始算法分的 95% 权重。
+      ml_enabled: true             # 为低吸反转算法启用机器学习融合。
+      ml_model_key: ensemble       # 使用已通过验证的模型能力加权集成。
+      ml_blend_weight: 0.42        # ML 对目标价和止损调整的基础权重。
+      ml_score_weight: 1.05        # ML 信号对反转算法最终评分的影响系数。
+      ml_min_probability: 0.48     # 当方向能力可用时，最低反弹概率为 48%。
+      ml_min_expected_return_pct: -1.00 # 当收益能力可用时，容许最低预期净收益为 -1%。
+      ml_adjust_sell_target: true  # 允许 ML 调整反弹目标位。
+      ml_adjust_stop_loss: true    # 允许 ML 收紧低吸策略止损。
+      ml_scale_position: true      # 根据置信度降低仓位，不会主动放大仓位。
+      asset_weights:              # 资产类别权重。
+        stock: 1.0                # 普通个股权重。
+        etf: 1.02                 # ETF 权重；1.02 = 在原分基础上提高 2%。
+      strategy_weights:           # 各基础策略的评分乘数。
+        daily_low_buy: 1.28       # 新版日报低吸信号。
+        daily_trigger: 0.80       # 日报个股趋势触发信号。
+        daily_etf_trigger: 0.82   # 日报 ETF 短线触发信号。
+        weekly_trend_continuation: 0.88 # 周报趋势延续信号。
+        weekly_etf_rotation: 0.88 # 周报 ETF 轮动信号。
+        monthly_core_allocation: 0.92 # 月报个股核心配置信号。
+        monthly_etf_allocation: 0.95 # 月报 ETF 配置信号。
+      excluded_strategies: []     # 完全排除的基础策略 ID；空列表表示不排除。
+
+    defensive:                    # 算法 ID：稳健低波。
+      label: 稳健低波             # 前台和报告显示的中文算法名。
+      version: "2.1"              # 2.1 起使用统一周期规则，并保留模型不确定性、下行分位数和置信仓位。
+      description: 强化止损、盈亏比和模型不确定性约束，偏好高置信度 ETF 与低风险候选。 # 算法用途说明。
+      min_algorithm_score: 40     # 最低算法分；越高，入选条件越严格。
+      max_stop_risk_pct: 0.12     # 最大允许止损风险；0.12 = 12%。
+      min_reward_risk: 1.0        # 最低预期盈亏比；至少要求潜在收益不低于潜在风险。
+      risk_penalty: 1.6           # 止损风险扣分系数；数值较高会明显压低高风险候选。
+      reward_risk_bonus: 2.0      # 盈亏比加分系数；优先奖励高盈亏比候选。
+      observation_weight: 0.82    # 观察信号只保留原始算法分的 82% 权重。
+      ml_enabled: true             # 为稳健低波算法启用机器学习融合。
+      ml_model_key: ensemble       # 使用已通过验证的模型能力加权集成。
+      ml_blend_weight: 0.50        # ML 对目标价和止损调整的基础权重。
+      ml_score_weight: 1.25        # 稳健算法对 ML 风险和置信信息给予更高权重。
+      ml_min_probability: 0.52     # 当方向能力可用时，至少要求 52% 上涨概率。
+      ml_min_expected_return_pct: 0.0 # 当收益能力可用时，不接受负预期净收益。
+      ml_adjust_sell_target: true  # 允许 ML 保守调整预测卖出点。
+      ml_adjust_stop_loss: true    # 允许 ML 收紧止损，禁止放宽风险边界。
+      ml_scale_position: true      # 按置信度和不确定性缩减仓位。
+      asset_weights:              # 资产类别权重。
+        stock: 0.95               # 普通个股权重；0.95 = 原分降低 5%。
+        etf: 1.12                 # ETF 权重；1.12 = 原分提高 12%。
+      strategy_weights:           # 各基础策略的评分乘数。
+        daily_etf_trigger: 1.10   # 日报 ETF 触发信号。
+        weekly_etf_rotation: 1.12 # 周报 ETF 轮动信号。
+        monthly_etf_allocation: 1.15 # 月报 ETF 配置信号。
+        monthly_core_allocation: 1.02 # 月报个股核心配置信号。
+        daily_trigger: 0.96       # 日报趋势触发信号。
+        daily_low_buy: 0.92       # 日报低吸信号；稳健算法略降权。
+        weekly_trend_continuation: 0.98 # 周报趋势延续信号。
+        etf_rotation_spot_fallback: 0.88 # 缺少 ETF 历史行情时的降级观察信号。
+      excluded_strategies: []     # 完全排除的基础策略 ID；空列表表示不排除。
+
+    cycle_turning:                # 算法 ID：周期顶底轮回。
+      label: 周期顶底轮回         # 前台下拉框和报告显示名称。
+      version: "1.1"             # 新增与周报约20个交易日窗口匹配的中线周周期模型。
+      description: 分别预测短线10日、中线周周期20日和长线60日的顶部/底部概率；周报只使用通过时序验证的20日模型。 # 算法用途说明。
+      min_algorithm_score: 50     # 周期概率换算后的最低评分；前置概率阈值仍由 cycle_turning 配置控制。
+      max_stop_risk_pct: 0.20     # 底部机会允许的最大止损风险；顶部风险预警不使用此买入约束。
+      min_reward_risk: 0.0        # 周期风险预警不强制盈亏比，底部机会仍输出目标价和止损。
+      risk_penalty: 0.3           # 对底部机会的止损风险做温和扣分。
+      reward_risk_bonus: 0.8      # 对底部机会的预期盈亏比做温和加分。
+      observation_weight: 1.0     # 周期信号均保留完整评分。
+      ml_enabled: false           # 不重复调用普通收益模型；本算法使用独立周期顶底模型。
+      cycle_required: true        # 只处理周期顶底信号，不混入普通趋势/低吸候选。
+      asset_weights: {stock: 1.0, etf: 1.03} # ETF 风险分散性略加 3% 权重。
+      strategy_weights:           # 不同周期和方向的排序权重。
+        cycle_short_bottom: 1.05  # 短周期底部机会。
+        cycle_medium_bottom: 1.10 # 中线周周期底部机会，专供周报约20日窗口。
+        cycle_long_bottom: 1.12   # 长周期底部机会，适合更长持有窗口。
+        cycle_short_top: 1.00     # 短周期顶部风险预警。
+        cycle_medium_top: 1.05    # 中线周周期顶部风险预警。
+        cycle_long_top: 1.08      # 长周期顶部风险预警，提高大周期风险优先级。
+      included_strategies:        # 只允许周期引擎产生的四类信号。
+        - cycle_short_bottom       # 短线小周期底部机会。
+        - cycle_medium_bottom      # 中线周周期底部机会。
+        - cycle_long_bottom        # 长线大周期底部机会。
+        - cycle_short_top          # 短线小周期顶部风险。
+        - cycle_medium_top         # 中线周周期顶部风险。
+        - cycle_long_top           # 长线大周期顶部风险。
+      excluded_strategies: []     # 无额外排除项。
+
+    ml_ensemble:                  # 纯机器学习多模型集成推荐。
+      label: ML多模型集成       # 前台显示名称。
+      version: "2.1"             # 2.1 起在统一周期规则候选上运行；参数或模型逻辑重大变化时递增。
+      description: 在统一周期规则候选上融合随机森林、极端随机树、XGBoost和直方图提升，由随机历史截点样本外表现决定权重。 # 算法用途说明。
+      min_algorithm_score: 25     # 最低最终评分；纯 ML 模式使用更严格的筛选。
+      max_stop_risk_pct: 0.18     # 最大止损风险为买入价的 18%。
+      min_reward_risk: 0.6        # 最低预期盈亏比为 0.6。
+      risk_penalty: 0.5           # 止损风险扣分系数。
+      reward_risk_bonus: 1.2      # 盈亏比加分系数。
+      observation_weight: 0.70    # 观察类信号只保留 70% 策略权重。
+      ml_enabled: true            # 启用机器学习预测。
+      ml_required: true           # 没有可用 ML 输出时不产生此算法的推荐。
+      ml_model_key: ensemble      # 同时融合多个已通过验证的模型能力。
+      ml_blend_weight: 0.80       # ML 对目标价和止损的基础融合权重。
+      ml_score_weight: 2.20       # ML 信号对排名评分的影响系数。
+      ml_min_probability: 0.50    # 方向能力可用时要求至少 50% 上涨概率。
+      ml_min_expected_return_pct: -0.25 # 收益能力可用时要求预期净收益不低于 -0.25%。
+      ml_min_quality: 0.25          # 纯 ML 推荐至少要求 25% 激活质量；规则融合算法不受此硬门槛限制。
+      ml_adjust_sell_target: true # 允许 ML 调整预测卖出点。
+      ml_adjust_stop_loss: true   # 允许 ML 收紧止损。
+      ml_scale_position: true     # 按模型置信度缩减仓位。
+      asset_weights: {stock: 1.0, etf: 1.05} # 个股保持原分，ETF 加权 5%。
+      strategy_weights: {}        # 基础策略权重；空对象表示全部为 1.0。
+      excluded_strategies: []     # 排除的基础策略；空列表表示不排除。
+
+    ml_gradient_boosting:         # 单独调用梯度提升模型，便于和集成模型做回测对照。
+      label: ML梯度提升         # 前台显示名称。
+      version: "2.1"             # 2.1 起在统一周期规则候选上运行。
+      description: 使用直方图梯度提升拟合非线性行情结构，并结合历史推荐结果校准。 # 算法用途说明。
+      min_algorithm_score: 25     # 最低最终评分。
+      max_stop_risk_pct: 0.18     # 最大止损风险为 18%。
+      min_reward_risk: 0.6        # 最低预期盈亏比。
+      risk_penalty: 0.5           # 风险扣分系数。
+      reward_risk_bonus: 1.0      # 盈亏比加分系数。
+      observation_weight: 0.70    # 观察类信号权重。
+      ml_enabled: true            # 启用机器学习预测。
+      ml_required: true           # 模型不可用时不输出该纯 ML 算法推荐。
+      ml_model_key: gradient_boosting # 固定调用直方图梯度提升模型。
+      ml_blend_weight: 0.75       # ML 对点位的基础融合权重。
+      ml_score_weight: 2.0        # ML 对最终评分的影响系数。
+      ml_min_probability: 0.50    # 方向能力可用时的最低上涨概率。
+      ml_min_expected_return_pct: -0.25 # 收益能力可用时的最低预期净收益。
+      ml_min_quality: 0.30        # 至少达到 30% 激活质量。
+      ml_adjust_sell_target: true # 允许调整预测卖出点。
+      ml_adjust_stop_loss: true   # 允许收紧止损。
+      ml_scale_position: true     # 按置信度缩减仓位。
+      asset_weights: {stock: 1.0, etf: 1.05} # ETF 加权 5%。
+      strategy_weights: {}        # 基础策略权重；空对象表示保持原权重。
+      excluded_strategies: []     # 排除策略；空列表表示不排除。
+
+    ml_random_forest:             # 纯随机森林推荐算法。
+      label: ML随机森林            # 前台显示名称。
+      version: "2.1"              # 2.1 起在统一周期规则候选上运行。
+      description: 使用随机森林学习技术特征间的非线性交互，作为独立挑战模型参与排名。 # 算法用途说明。
+      min_algorithm_score: 25      # 最低最终评分。
+      max_stop_risk_pct: 0.18      # 最大止损风险为 18%。
+      min_reward_risk: 0.6         # 最低预期盈亏比。
+      risk_penalty: 0.5            # 风险扣分系数。
+      reward_risk_bonus: 1.0       # 盈亏比加分系数。
+      observation_weight: 0.70     # 观察类信号权重。
+      ml_enabled: true             # 启用机器学习预测。
+      ml_required: true            # 模型不可用时不输出该纯 ML 算法推荐。
+      ml_model_key: random_forest  # 固定调用随机森林模型。
+      ml_blend_weight: 0.75        # ML 对点位的基础融合权重。
+      ml_score_weight: 2.0         # ML 对最终评分的影响系数。
+      ml_min_probability: 0.50     # 方向能力可用时的最低上涨概率。
+      ml_min_expected_return_pct: -0.25 # 收益能力可用时的最低预期净收益。
+      ml_min_quality: 0.30         # 至少达到 30% 激活质量。
+      ml_adjust_sell_target: true  # 允许调整预测卖出点。
+      ml_adjust_stop_loss: true    # 允许收紧止损。
+      ml_scale_position: true      # 按置信度缩减仓位。
+      asset_weights: {stock: 1.0, etf: 1.05} # ETF 加权 5%。
+      strategy_weights: {}         # 基础策略权重；空对象表示保持原权重。
+      excluded_strategies: []      # 排除策略；空列表表示不排除。
+
+    ml_extra_trees:               # 纯极端随机树推荐算法。
+      label: ML极端随机树          # 前台显示名称。
+      version: "2.1"              # 2.1 起在统一周期规则候选上运行。
+      description: 使用极端随机树增加模型多样性，降低单一树模型对特定行情的依赖。 # 算法用途说明。
+      min_algorithm_score: 25      # 最低最终评分。
+      max_stop_risk_pct: 0.18      # 最大止损风险为 18%。
+      min_reward_risk: 0.6         # 最低预期盈亏比。
+      risk_penalty: 0.5            # 风险扣分系数。
+      reward_risk_bonus: 1.0       # 盈亏比加分系数。
+      observation_weight: 0.70     # 观察类信号权重。
+      ml_enabled: true             # 启用机器学习预测。
+      ml_required: true            # 模型不可用时不输出该纯 ML 算法推荐。
+      ml_model_key: extra_trees    # 固定调用极端随机树模型。
+      ml_blend_weight: 0.75        # ML 对点位的基础融合权重。
+      ml_score_weight: 2.0         # ML 对最终评分的影响系数。
+      ml_min_probability: 0.50     # 方向能力可用时的最低上涨概率。
+      ml_min_expected_return_pct: -0.25 # 收益能力可用时的最低预期净收益。
+      ml_min_quality: 0.30         # 至少达到 30% 激活质量。
+      ml_adjust_sell_target: true  # 允许调整预测卖出点。
+      ml_adjust_stop_loss: true    # 允许收紧止损。
+      ml_scale_position: true      # 按置信度缩减仓位。
+      asset_weights: {stock: 1.0, etf: 1.05} # ETF 加权 5%。
+      strategy_weights: {}         # 基础策略权重；空对象表示保持原权重。
+      excluded_strategies: []      # 排除策略；空列表表示不排除。
+
+    ml_online_sgd:                # 可快速重训的在线 SGD 推荐算法。
+      label: ML在线增量            # 前台显示名称。
+      version: "2.1"              # 2.1 起在统一周期规则候选上运行。
+      description: 使用可快速重训的在线SGD模型，重点跟踪新增行情和新增真实收益后的变化。 # 算法用途说明。
+      min_algorithm_score: 20      # 最低最终评分。
+      max_stop_risk_pct: 0.18      # 最大止损风险为 18%。
+      min_reward_risk: 0.5         # 最低预期盈亏比。
+      risk_penalty: 0.4            # 风险扣分系数。
+      reward_risk_bonus: 0.8       # 盈亏比加分系数。
+      observation_weight: 0.75     # 观察类信号权重。
+      ml_enabled: true             # 启用机器学习预测。
+      ml_required: true            # 模型不可用时不输出该纯 ML 算法推荐。
+      ml_model_key: online_sgd     # 固定调用在线 SGD 模型。
+      ml_blend_weight: 0.70        # ML 对点位的基础融合权重。
+      ml_score_weight: 1.8         # ML 对最终评分的影响系数。
+      ml_min_probability: 0.49     # 方向能力可用时的最低上涨概率。
+      ml_min_expected_return_pct: -0.50 # 收益能力可用时的最低预期净收益。
+      ml_min_quality: 0.25         # 至少达到 25% 激活质量。
+      ml_adjust_sell_target: true  # 允许调整预测卖出点。
+      ml_adjust_stop_loss: true    # 允许收紧止损。
+      ml_scale_position: true      # 按置信度缩减仓位。
+      asset_weights: {stock: 1.0, etf: 1.03} # ETF 加权 3%。
+      strategy_weights: {}         # 基础策略权重；空对象表示保持原权重。
+      excluded_strategies: []      # 排除策略；空列表表示不排除。
