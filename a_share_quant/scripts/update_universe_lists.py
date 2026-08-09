@@ -3,6 +3,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import numpy as np
 import pandas as pd
 
 
@@ -14,6 +15,11 @@ MIN_ETF_SCALE_PREFERRED = 10_000_000_000
 MIN_ETF_SCALE_FALLBACK = 5_000_000_000
 MIN_STOCK_AMOUNT = 100_000_000
 MIN_ETF_AMOUNT = 50_000_000
+
+
+def normalize_code(value) -> str:
+    text = "".join(ch for ch in str(value) if ch.isdigit())
+    return text[:6].zfill(6)
 
 
 def enabled_value(value) -> bool:
@@ -55,6 +61,20 @@ def to_float(value) -> float:
         return float(value)
     except Exception:
         return float("nan")
+
+
+def _try_call(ak, func_names: list[str]) -> tuple[pd.DataFrame, str, str]:
+    last_error = ""
+    for func in func_names:
+        if not hasattr(ak, func):
+            continue
+        try:
+            data = getattr(ak, func)()
+            if isinstance(data, pd.DataFrame) and not data.empty:
+                return data, func, ""
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+    return pd.DataFrame(), "", last_error
 
 
 def classify_stock(name: str) -> tuple[str, str]:
@@ -135,28 +155,83 @@ def classify_etf(name: str) -> tuple[str, str, str]:
 
 
 def update_stocks(ak, root: Path = ROOT) -> pd.DataFrame:
-    raw = ak.stock_zh_a_spot_em()
+    raw, source_func, source_error = _try_call(ak, [
+        "stock_zh_a_spot_em",
+        "stock_zh_a_spot",
+    ])
+    if raw.empty:
+        names, _, name_error = _try_call(ak, [
+            "stock_info_a_code_name",
+            "stock_info_sh_name_code",
+            "stock_info_sz_name_code",
+        ])
+        if names.empty:
+            raise RuntimeError(f"个股名单接口全部失败：{source_error or name_error or 'unknown error'}")
+        df = names.copy()
+        columns = df.columns.tolist()
+        code_col = next((c for c in columns if "代码" in c or "code" in c.lower()), None)
+        name_col = next((c for c in columns if "名称" in c or "name" in c.lower()), None)
+        if code_col is None or name_col is None:
+            raise RuntimeError("个股名单接口缺少代码或名称列")
+        df = pd.DataFrame({
+            "code": df[code_col].astype(str).map(normalize_code),
+            "name": df[name_col].astype(str),
+            "market_cap": np.nan,
+            "float_market_cap": np.nan,
+            "amount": np.nan,
+            "price": np.nan,
+            "pct_change": np.nan,
+        })
+        df = df.drop_duplicates("code")
+        df["is_st"] = df["name"].str.contains("ST", case=False, na=False) | df["name"].str.contains("退", na=False)
+        df = df[~df["is_st"]]
+        df = df.head(STOCK_TARGET).copy()
+        if len(df) < STOCK_TARGET:
+            df = df.reindex(range(len(df)))
+        df["industry"] = df["name"].map(classify_stock).map(lambda x: x[0])
+        df["category"] = df["name"].map(classify_stock).map(lambda x: x[1])
+        df["note"] = f"备用接口名单生成：{name_col or '代码名称列表'}；东方财富失败后自动回退"
+        out = df[["code", "name", "market_cap", "float_market_cap", "amount", "price", "pct_change", "industry", "category", "note"]].copy()
+        out.insert(2, "enabled", True)
+        out["manual_added"] = False
+        target = root / "lists" / "stocks.csv"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        out = preserve_manual_rows(out, target)
+        out.to_csv(target, index=False, encoding="utf-8-sig")
+        return out
+
     spot_path = root / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv"
     spot_path.parent.mkdir(parents=True, exist_ok=True)
     raw.to_csv(spot_path, index=False, encoding="utf-8-sig")
     df = raw.copy()
-    df["code"] = df["代码"].astype(str).str.zfill(6)
-    df["name"] = df["名称"].astype(str)
-    df["market_cap"] = df["总市值"].map(to_float)
-    df["float_market_cap"] = df["流通市值"].map(to_float)
-    df["amount"] = df["成交额"].map(to_float)
-    df["price"] = df["最新价"].map(to_float)
-    df["pct_change"] = df["涨跌幅"].map(to_float)
+    code_col = "代码" if "代码" in df.columns else next((c for c in df.columns if "代码" in c or "code" in c.lower()), None)
+    name_col = "名称" if "名称" in df.columns else next((c for c in df.columns if "名称" in c or "name" in c.lower()), None)
+    if code_col is None or name_col is None:
+        raise RuntimeError(f"个股名单接口返回数据缺少代码或名称列：{source_func or source_error}")
+    df["code"] = df[code_col].astype(str).map(normalize_code)
+    df["name"] = df[name_col].astype(str)
+    df["market_cap"] = df["总市值"].map(to_float) if "总市值" in df.columns else np.nan
+    df["float_market_cap"] = df["流通市值"].map(to_float) if "流通市值" in df.columns else np.nan
+    df["amount"] = df["成交额"].map(to_float) if "成交额" in df.columns else np.nan
+    df["price"] = df["最新价"].map(to_float) if "最新价" in df.columns else np.nan
+    df["pct_change"] = df["涨跌幅"].map(to_float) if "涨跌幅" in df.columns else np.nan
     df = df[~df["name"].str.contains("ST|退", case=False, regex=True, na=False)]
-    df = df[df["market_cap"] >= MIN_STOCK_MARKET_CAP]
-    liquid = df[df["amount"] >= MIN_STOCK_AMOUNT]
-    if len(liquid) >= STOCK_TARGET:
-        df = liquid
-    df = df.sort_values(["market_cap", "amount"], ascending=[False, False]).head(STOCK_TARGET).copy()
+    has_market_cap = df["market_cap"].notna().any()
+    if has_market_cap:
+        df = df[df["market_cap"] >= MIN_STOCK_MARKET_CAP]
+        liquid = df[df["amount"] >= MIN_STOCK_AMOUNT]
+        if len(liquid) >= STOCK_TARGET:
+            df = liquid
+        df = df.sort_values(["market_cap", "amount"], ascending=[False, False]).head(STOCK_TARGET).copy()
+    else:
+        liquid = df[df["amount"].fillna(0) >= MIN_STOCK_AMOUNT]
+        if len(liquid) >= STOCK_TARGET:
+            df = liquid
+        df = df.sort_values(["amount", "price"], ascending=[False, False]).head(STOCK_TARGET).copy()
     classified = df["name"].map(classify_stock)
     df["industry"] = classified.map(lambda x: x[0])
     df["category"] = classified.map(lambda x: x[1])
-    df["note"] = "东方财富实时列表筛选：市值100亿以上，排除ST/退市，按市值和成交额优先"
+    df["note"] = f"实时列表筛选：优先使用东方财富；{source_func or '备用代码名单'}；排除ST/退市，按市值和成交额优先"
     out = df[["code", "name", "market_cap", "float_market_cap", "amount", "price", "pct_change", "industry", "category", "note"]].copy()
     out.insert(2, "enabled", True)
     out["manual_added"] = False

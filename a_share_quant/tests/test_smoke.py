@@ -11,7 +11,7 @@ import pandas as pd
 
 from scripts import dashboard_server
 from scripts.migrate_platform_brand import migrate_platform_brand
-from scripts.update_universe_lists import preserve_manual_rows
+from scripts.update_universe_lists import preserve_manual_rows, update_stocks
 from src.backtest_engine import (
     DEFAULT_BACKTEST_CONFIG,
     backtest_analysis_payload,
@@ -562,7 +562,7 @@ def test_task_history_paginates_and_deletes_finished_rows(tmp_path):
         }, db_path)
     dashboard_server.record_task_event({
         "action": "begin", "task_id": "running-task", "label": "执行中任务",
-        "started_at": "2026-08-05T11:00:00",
+        "started_at": dt.datetime.now().isoformat(timespec="seconds"),
     }, db_path)
 
     first_page = dashboard_server.task_history_payload(page=1, page_size=20, db_path=db_path)
@@ -620,6 +620,36 @@ def test_freshness_flags_stale_quotes_reports_and_models(tmp_path):
     assert items["cycle_model"]["status"] == "fresh"
 
 
+def test_freshness_includes_data_update_list_refresh_errors(tmp_path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    (tmp_path / "lists").mkdir(parents=True)
+    for rel in [
+        "lists/stocks.csv",
+        "lists/etfs.csv",
+        "data/cache/spot/stock_zh_a_spot_em.csv",
+        "data/cache/spot/fund_etf_spot_em.csv",
+    ]:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x", encoding="utf-8")
+        os.utime(path, (dt.datetime(2026, 8, 1, 12).timestamp(), dt.datetime(2026, 8, 1, 12).timestamp()))
+    (tmp_path / "data" / "data_update_summary.json").write_text(
+        json.dumps({
+            "list_refresh": {
+                "stock": {"ok": False, "error": "ProxyError: 代理失败"},
+                "etf": {"ok": True, "error": ""},
+            }
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    payload = dashboard_server.freshness_payload(root=tmp_path)
+    items = {row["key"]: row for row in payload["items"]}
+    assert "ProxyError" in items["stock_list"]["message"]
+    assert "ProxyError" in items["stock_spot"]["message"]
+
+
 def test_dashboard_contains_today_brief_freshness_and_permanent_task_history():
     html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
     for element_id in [
@@ -642,6 +672,30 @@ def test_platform_branding_is_consistent_in_frontend_and_report_config():
     assert "星枢量化数据库" in html
     assert "data.platform?.name || '星枢量化'" in html
     assert "report_title: 星枢量化信号报告" in report_config
+
+
+def test_update_stocks_falls_back_when_eastmoney_spot_fails(tmp_path):
+    class DummyAk:
+        def stock_zh_a_spot_em(self):
+            raise RuntimeError("ProxyError: eastmoney blocked")
+
+        def stock_zh_a_spot(self):
+            return pd.DataFrame({
+                "代码": ["sh600001", "sz000001", "sz300001"],
+                "名称": ["测试A", "测试B", "测试C"],
+                "最新价": [10.5, 11.2, 12.3],
+                "涨跌幅": [1.2, -0.4, 3.5],
+                "成交额": [120000000, 150000000, 180000000],
+            })
+
+        def stock_info_a_code_name(self):
+            return pd.DataFrame({"代码": ["600001", "000001", "300001"], "名称": ["测试A", "测试B", "测试C"]})
+
+    out = update_stocks(DummyAk(), root=tmp_path)
+
+    assert len(out) == 3
+    assert (tmp_path / "lists" / "stocks.csv").exists()
+    assert set(out["name"]) == {"测试A", "测试B", "测试C"}
 
 
 def test_current_pool_uses_full_csv_lists_without_legacy_inline_seeds():
@@ -2264,6 +2318,90 @@ def test_delete_algorithm_run_removes_database_rows_but_keeps_report(tmp_path):
     assert kept_run_count == 1
     assert kept_item_count == 1
     assert report_path.exists()
+
+
+def test_delete_algorithm_run_removes_unshared_report_file(tmp_path):
+    root = tmp_path / "project"
+    db_path = root / "data" / "quant_data.sqlite"
+    report_path = root / "data" / "reports" / "daily" / "delete-with-run.md"
+    report_path.parent.mkdir(parents=True)
+    report_path.write_text("# 跟随实验一起删除", encoding="utf-8")
+    app = QuantApp()
+    app.root = root
+    app.db_path = db_path
+    app._ensure_recommendation_tables()
+    with sqlite3.connect(db_path) as conn:
+        _insert_dashboard_recommendation_run(conn, "delete-run", "2026-07-29T10:00:00", "data/reports/daily/delete-with-run.md")
+
+    result = dashboard_server.delete_recommendation_run("delete-run", db_path, root=root)
+
+    with sqlite3.connect(db_path) as conn:
+        run_count = conn.execute("SELECT COUNT(*) FROM recommendation_runs").fetchone()[0]
+        item_count = conn.execute("SELECT COUNT(*) FROM recommendation_items").fetchone()[0]
+    assert result["ok"] is True
+    assert result["deleted_runs"] == 1
+    assert result["deleted_report_files"] == 1
+    assert run_count == 0
+    assert item_count == 0
+    assert not report_path.exists()
+
+
+def test_delete_markdown_report_removes_linked_algorithm_record(tmp_path):
+    root = tmp_path / "project"
+    db_path = root / "data" / "quant_data.sqlite"
+    report_path = root / "data" / "reports" / "weekly" / "linked.md"
+    report_path.parent.mkdir(parents=True)
+    report_path.write_text("# 删除文档并清记录", encoding="utf-8")
+    app = QuantApp()
+    app.root = root
+    app.db_path = db_path
+    app._ensure_recommendation_tables()
+    with sqlite3.connect(db_path) as conn:
+        _insert_dashboard_recommendation_run(conn, "linked-run", "2026-07-29T10:00:00", "data/reports/weekly/linked.md")
+
+    result = dashboard_server.delete_markdown_doc("data/reports/weekly/linked.md", root=root, db_path=db_path)
+
+    with sqlite3.connect(db_path) as conn:
+        run_count = conn.execute("SELECT COUNT(*) FROM recommendation_runs").fetchone()[0]
+        item_count = conn.execute("SELECT COUNT(*) FROM recommendation_items").fetchone()[0]
+    assert result["ok"] is True
+    assert result["linked_runs_deleted"] == 1
+    assert run_count == 0
+    assert item_count == 0
+    assert not report_path.exists()
+
+
+def test_delete_historical_experiment_removes_local_result_directory(tmp_path):
+    root = tmp_path / "project"
+    output = root / "data" / "historical_experiments" / "hist_20260805T120000_abcd1234"
+    output.mkdir(parents=True)
+    (output / "summary.json").write_text(json.dumps({"experiment_id": output.name}, ensure_ascii=False), encoding="utf-8")
+
+    result = dashboard_server.delete_historical_experiments([output.name], root=root)
+
+    assert result["ok"] is True
+    assert result["deleted_experiments"] == 1
+    assert not output.exists()
+
+
+def test_dashboard_exposes_delete_buttons_for_reports_and_records():
+    html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
+    for marker in [
+        "algorithmRunsDeleteAllBtn",
+        "/api/algorithm-runs/delete",
+        "historicalDeleteAllBtn",
+        "/api/historical-experiments/delete",
+        "mlDeleteAllBtn",
+        "/api/ml-training/delete",
+        "cycleDeleteAllBtn",
+        "/api/cycle-training/delete",
+        "mdDeleteBtn",
+        "mdDeleteCategoryBtn",
+        "/api/md/delete",
+        "/api/md/delete-all",
+        "data-md-delete",
+    ]:
+        assert marker in html
 
 
 def test_executable_portfolio_arbitrates_period_conflicts_and_records_real_holdings(tmp_path):

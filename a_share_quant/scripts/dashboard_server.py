@@ -2395,46 +2395,372 @@ def recommendation_run_report_payload(
     }
 
 
-def delete_recommendation_run(run_id: str, db_path: Path | None = None) -> dict:
-    """在一个事务中删除实验及其推荐明细，保留磁盘上的报告文件。"""
+def _db_placeholders(values: list[str]) -> str:
+    return ",".join("?" for _ in values)
+
+
+def _delete_file_inside_root(relative_path: str, root: Path, suffix: str | None = None) -> bool:
+    path = resolve_markdown_path(relative_path, root=root) if (suffix or "").lower() == ".md" else None
+    if path is None and suffix is None:
+        candidate = (root / relative_path).resolve()
+        try:
+            candidate.relative_to(root.resolve())
+        except Exception:
+            return False
+        path = candidate
+    if path is None or not path.exists() or not path.is_file():
+        return False
+    path.unlink()
+    return True
+
+
+def delete_recommendation_runs(
+    run_ids: list[str] | None = None,
+    *,
+    delete_all: bool = False,
+    delete_report_files: bool = True,
+    db_path: Path | None = None,
+    root: Path | None = None,
+) -> dict:
+    """删除推荐实验、明细、预测日志，并按需删除对应 Markdown 报告文件。"""
     selected_db = db_path or DB_PATH
-    safe_run_id = str(run_id or "").strip()
-    if not safe_run_id:
+    selected_root = _report_project_root(db_path, root)
+    safe_run_ids = [str(item or "").strip() for item in (run_ids or []) if str(item or "").strip()]
+    if not delete_all and not safe_run_ids:
         return {"ok": False, "error": "缺少实验记录编号", "status": 400}
     if not selected_db.exists():
         return {"ok": False, "error": "实验记录数据库不存在", "status": 404}
     try:
         with sqlite3.connect(selected_db) as conn:
             conn.row_factory = sqlite3.Row
-            row = conn.execute(
-                "SELECT run_id, report_path FROM recommendation_runs WHERE run_id = ?",
-                (safe_run_id,),
-            ).fetchone()
-            if row is None:
-                return {"ok": False, "error": "实验记录不存在或已删除", "status": 404}
-            item_count = int(conn.execute(
-                "SELECT COUNT(*) FROM recommendation_items WHERE run_id = ?",
-                (safe_run_id,),
-            ).fetchone()[0])
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "recommendation_runs" not in tables:
+                return {"ok": False, "error": "实验记录不存在或已删除", "status": 404}
+            if delete_all:
+                rows = [dict(row) for row in conn.execute(
+                    "SELECT run_id, report_path FROM recommendation_runs"
+                ).fetchall()]
+            else:
+                placeholders = _db_placeholders(safe_run_ids)
+                rows = [dict(row) for row in conn.execute(
+                    f"SELECT run_id, report_path FROM recommendation_runs WHERE run_id IN ({placeholders})",
+                    safe_run_ids,
+                ).fetchall()]
+            if not rows:
+                return {"ok": False, "error": "实验记录不存在或已删除", "status": 404}
+            ids = [str(row["run_id"]) for row in rows]
+            placeholders = _db_placeholders(ids)
+            item_count = int(conn.execute(
+                f"SELECT COUNT(*) FROM recommendation_items WHERE run_id IN ({placeholders})",
+                ids,
+            ).fetchone()[0]) if "recommendation_items" in tables else 0
             if "report_sync_state" in tables:
-                conn.execute(
-                    "UPDATE report_sync_state SET suppressed = 1 WHERE run_id = ?",
-                    (safe_run_id,),
-                )
+                conn.execute(f"UPDATE report_sync_state SET suppressed = 1 WHERE run_id IN ({placeholders})", ids)
             if "ml_prediction_log" in tables:
-                conn.execute("DELETE FROM ml_prediction_log WHERE recommendation_run_id = ?", (safe_run_id,))
-            conn.execute("DELETE FROM recommendation_items WHERE run_id = ?", (safe_run_id,))
-            conn.execute("DELETE FROM recommendation_runs WHERE run_id = ?", (safe_run_id,))
+                conn.execute(f"DELETE FROM ml_prediction_log WHERE recommendation_run_id IN ({placeholders})", ids)
+            if "ml_shadow_predictions" in tables:
+                conn.execute(f"DELETE FROM ml_shadow_predictions WHERE recommendation_run_id IN ({placeholders})", ids)
+            if "recommendation_items" in tables:
+                conn.execute(f"DELETE FROM recommendation_items WHERE run_id IN ({placeholders})", ids)
+            conn.execute(f"DELETE FROM recommendation_runs WHERE run_id IN ({placeholders})", ids)
+
+            deleted_files = 0
+            skipped_files = 0
+            report_paths = sorted({str(row.get("report_path") or "") for row in rows if row.get("report_path")})
+            if delete_report_files:
+                for rel_path in report_paths:
+                    still_referenced = conn.execute(
+                        "SELECT 1 FROM recommendation_runs WHERE report_path = ? LIMIT 1",
+                        (rel_path,),
+                    ).fetchone()
+                    if still_referenced:
+                        skipped_files += 1
+                        continue
+                    if _delete_file_inside_root(rel_path, selected_root, suffix=".md"):
+                        deleted_files += 1
+                        if "report_sync_state" in tables:
+                            conn.execute("DELETE FROM report_sync_state WHERE report_path = ?", (rel_path,))
+                    else:
+                        skipped_files += 1
         return {
             "ok": True,
-            "run_id": safe_run_id,
+            "run_id": ids[0] if len(ids) == 1 else "",
+            "run_ids": ids,
+            "deleted_runs": len(ids),
             "deleted_items": item_count,
-            "report_path": str(row["report_path"] or ""),
-            "report_file_deleted": False,
+            "report_path": str(rows[0].get("report_path") or "") if len(rows) == 1 else "",
+            "report_file_deleted": deleted_files > 0 if len(rows) == 1 else False,
+            "deleted_report_files": deleted_files,
+            "skipped_report_files": skipped_files,
         }
     except sqlite3.Error as exc:
         return {"ok": False, "error": f"SQLite: {exc}", "status": 500}
+
+
+def delete_recommendation_run(
+    run_id: str,
+    db_path: Path | None = None,
+    root: Path | None = None,
+    delete_report_file: bool = True,
+) -> dict:
+    return delete_recommendation_runs(
+        [run_id],
+        delete_report_files=delete_report_file,
+        db_path=db_path,
+        root=root,
+    )
+
+
+def delete_markdown_doc(raw_path: str, root: Path | None = None, db_path: Path | None = None) -> dict:
+    selected_root = Path(root or ROOT).resolve()
+    selected_db = db_path or DB_PATH
+    md_path = resolve_markdown_path(str(raw_path or ""), root=selected_root)
+    if md_path is None:
+        return {"ok": False, "error": "invalid markdown path", "status": 400}
+    rel_path = md_path.relative_to(selected_root).as_posix()
+    linked_runs_deleted = 0
+    linked_items_deleted = 0
+    parts = rel_path.split("/")
+    if len(parts) >= 3 and parts[0] == "data" and parts[1] == "historical_experiments":
+        deleted_record = delete_historical_experiments([parts[2]], root=selected_root)
+        return {
+            "ok": bool(deleted_record.get("ok")),
+            "path": rel_path,
+            "deleted": bool(deleted_record.get("deleted_experiments")),
+            "linked_runs_deleted": 0,
+            "linked_items_deleted": 0,
+            "deleted_record": deleted_record,
+        }
+    if len(parts) >= 3 and parts[0] == "data" and parts[1] in {"ml_models", "cycle_models"}:
+        kind = "ml" if parts[1] == "ml_models" else "cycle"
+        deleted_record = delete_training_runs(kind, [parts[2]], db_path=selected_db, root=selected_root)
+        return {
+            "ok": bool(deleted_record.get("ok")),
+            "path": rel_path,
+            "deleted": bool(deleted_record.get("deleted_dirs")),
+            "linked_runs_deleted": 0,
+            "linked_items_deleted": 0,
+            "deleted_record": deleted_record,
+        }
+    if rel_path.startswith("data/reports/") and selected_db.exists():
+        try:
+            with sqlite3.connect(selected_db) as conn:
+                conn.row_factory = sqlite3.Row
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "recommendation_runs" in tables:
+                    linked_ids = [
+                        str(row[0]) for row in conn.execute(
+                            "SELECT run_id FROM recommendation_runs WHERE report_path = ?",
+                            (rel_path,),
+                        ).fetchall()
+                    ]
+            if linked_ids:
+                linked = delete_recommendation_runs(
+                    linked_ids,
+                    delete_report_files=False,
+                    db_path=selected_db,
+                    root=selected_root,
+                )
+                linked_runs_deleted = int(linked.get("deleted_runs") or 0)
+                linked_items_deleted = int(linked.get("deleted_items") or 0)
+            with sqlite3.connect(selected_db) as conn:
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "report_sync_state" in tables:
+                    conn.execute("DELETE FROM report_sync_state WHERE report_path = ?", (rel_path,))
+        except sqlite3.Error as exc:
+            return {"ok": False, "error": f"SQLite: {exc}", "status": 500}
+    deleted = _delete_file_inside_root(rel_path, selected_root, suffix=".md")
+    return {
+        "ok": True,
+        "path": rel_path,
+        "deleted": deleted,
+        "linked_runs_deleted": linked_runs_deleted,
+        "linked_items_deleted": linked_items_deleted,
+    }
+
+
+def delete_markdown_docs_by_category(category: str = "all", root: Path | None = None, db_path: Path | None = None) -> dict:
+    selected_root = Path(root or ROOT).resolve()
+    safe_category = str(category or "all").strip().lower()
+    allowed = {key for key, _ in MARKDOWN_CATEGORIES}
+    if safe_category not in allowed:
+        return {"ok": False, "error": "unknown markdown category", "status": 400}
+    docs = list_markdown_docs(selected_root)
+    targets = [doc for doc in docs if safe_category == "all" or doc.get("category") == safe_category]
+    deleted = linked_runs = linked_items = 0
+    errors = []
+    for doc in targets:
+        result = delete_markdown_doc(str(doc.get("path") or ""), root=selected_root, db_path=db_path)
+        if result.get("ok"):
+            deleted += 1 if result.get("deleted") else 0
+            linked_runs += int(result.get("linked_runs_deleted") or 0)
+            linked_items += int(result.get("linked_items_deleted") or 0)
+        else:
+            errors.append({"path": doc.get("path"), "error": result.get("error")})
+    return {
+        "ok": not errors,
+        "category": safe_category,
+        "deleted_files": deleted,
+        "linked_runs_deleted": linked_runs,
+        "linked_items_deleted": linked_items,
+        "errors": errors,
+        "status": 500 if errors else 200,
+    }
+
+
+def _safe_training_run_id(kind: str, training_run_id: str) -> str:
+    value = str(training_run_id or "").strip()
+    prefix = "ml" if kind == "ml" else "cycle"
+    if value and re.fullmatch(rf"{prefix}_[0-9T]+_[a-f0-9]{{8}}", value):
+        return value
+    return ""
+
+
+def _delete_manifest_if_references(path: Path, deleted_ids: set[str], kind: str) -> bool:
+    if not path.exists():
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    changed = False
+    if str(payload.get("training_run_id") or "") in deleted_ids:
+        path.unlink()
+        return True
+    deployment = payload.get("deployment") if isinstance(payload.get("deployment"), dict) else {}
+    if str(deployment.get("challenger_training_run_id") or "") in deleted_ids:
+        path.unlink()
+        return True
+    if kind == "cycle":
+        cycles = dict(payload.get("cycles") or {})
+        kept = {
+            key: value for key, value in cycles.items()
+            if str((value or {}).get("source_training_run_id") or "") not in deleted_ids
+        }
+        if len(kept) != len(cycles):
+            changed = True
+            payload["cycles"] = kept
+            if not kept:
+                path.unlink()
+                return True
+    if changed:
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return changed
+
+
+def delete_training_runs(
+    kind: str,
+    run_ids: list[str] | None = None,
+    *,
+    delete_all: bool = False,
+    db_path: Path | None = None,
+    root: Path | None = None,
+) -> dict:
+    if kind not in {"ml", "cycle"}:
+        return {"ok": False, "error": "unknown training kind", "status": 400}
+    table = "ml_training_runs" if kind == "ml" else "cycle_training_runs"
+    registry = "ml_model_registry" if kind == "ml" else "cycle_model_registry"
+    selected_root = Path(root or ROOT).resolve()
+    selected_db = Path(db_path or DB_PATH).resolve()
+    base = selected_root / "data" / ("ml_models" if kind == "ml" else "cycle_models")
+    selected_ids = [_safe_training_run_id(kind, value) for value in (run_ids or [])]
+    selected_ids = [value for value in selected_ids if value]
+    if not delete_all and not selected_ids:
+        return {"ok": False, "error": "缺少训练记录编号", "status": 400}
+    if not selected_db.exists():
+        if delete_all:
+            rows = [{"training_run_id": path.name, "output_dir": path.relative_to(selected_root).as_posix()} for path in base.glob(f"{kind}_*") if path.is_dir()] if base.exists() else []
+        else:
+            rows = [
+                {"training_run_id": value, "output_dir": (base / value).relative_to(selected_root).as_posix()}
+                for value in selected_ids
+                if (base / value).is_dir()
+            ]
+        deleted_dirs = 0
+        for row in rows:
+            folder = (selected_root / str(row["output_dir"])).resolve()
+            try:
+                folder.relative_to(selected_root)
+            except ValueError:
+                continue
+            shutil.rmtree(folder)
+            deleted_dirs += 1
+        manifests_changed = 0
+        for name in ["active_manifest.json", "challenger_manifest.json"]:
+            if _delete_manifest_if_references(base / name, {str(row["training_run_id"]) for row in rows}, kind):
+                manifests_changed += 1
+        return {"ok": True, "deleted_runs": len(rows), "deleted_dirs": deleted_dirs, "manifest_updates": manifests_changed, "run_ids": [str(row["training_run_id"]) for row in rows]}
+    try:
+        with sqlite3.connect(selected_db) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            rows: list[dict] = []
+            if table in tables:
+                if delete_all:
+                    rows = [dict(row) for row in conn.execute(f"SELECT training_run_id, output_dir FROM {table}").fetchall()]
+                else:
+                    placeholders = _db_placeholders(selected_ids)
+                    rows = [dict(row) for row in conn.execute(
+                        f"SELECT training_run_id, output_dir FROM {table} WHERE training_run_id IN ({placeholders})",
+                        selected_ids,
+                    ).fetchall()]
+            elif delete_all and base.exists():
+                rows = [{"training_run_id": path.name, "output_dir": path.relative_to(selected_root).as_posix()} for path in base.glob(f"{kind}_*") if path.is_dir()]
+            if not rows:
+                return {"ok": False, "error": "训练记录不存在或已删除", "status": 404}
+            ids = [str(row["training_run_id"]) for row in rows]
+            placeholders = _db_placeholders(ids)
+            if registry in tables:
+                conn.execute(f"DELETE FROM {registry} WHERE training_run_id IN ({placeholders})", ids)
+            if table in tables:
+                conn.execute(f"DELETE FROM {table} WHERE training_run_id IN ({placeholders})", ids)
+        deleted_dirs = 0
+        for row in rows:
+            output_dir = str(row.get("output_dir") or "")
+            folder = (selected_root / output_dir).resolve() if output_dir else base / str(row["training_run_id"])
+            try:
+                folder.relative_to(selected_root.resolve())
+            except ValueError:
+                continue
+            if folder.exists() and folder.is_dir():
+                shutil.rmtree(folder)
+                deleted_dirs += 1
+        manifests_changed = 0
+        for name in ["active_manifest.json", "challenger_manifest.json"]:
+            if _delete_manifest_if_references(base / name, set(ids), kind):
+                manifests_changed += 1
+        return {"ok": True, "deleted_runs": len(ids), "deleted_dirs": deleted_dirs, "manifest_updates": manifests_changed, "run_ids": ids}
+    except sqlite3.Error as exc:
+        return {"ok": False, "error": f"SQLite: {exc}", "status": 500}
+
+
+def delete_historical_experiments(experiment_ids: list[str] | None = None, *, delete_all: bool = False, root: Path | None = None) -> dict:
+    selected_root = Path(root or ROOT).resolve()
+    base = selected_root / "data" / "historical_experiments"
+    safe_ids = []
+    for item in experiment_ids or []:
+        value = str(item or "").strip()
+        if value and not any(part in value for part in ["/", "\\", ".."]):
+            safe_ids.append(value)
+    if not delete_all and not safe_ids:
+        return {"ok": False, "error": "缺少历史盲测编号", "status": 400}
+    if delete_all:
+        targets = [path for path in base.iterdir() if path.is_dir()] if base.exists() else []
+    else:
+        targets = [(base / value).resolve() for value in safe_ids]
+    deleted = 0
+    missing = 0
+    for path in targets:
+        try:
+            path.relative_to(base.resolve())
+        except Exception:
+            continue
+        if path.exists() and path.is_dir():
+            shutil.rmtree(path)
+            deleted += 1
+        else:
+            missing += 1
+    return {"ok": True, "deleted_experiments": deleted, "missing": missing}
 
 
 def report_data_payload(
@@ -3888,6 +4214,14 @@ def freshness_payload(now: dt.datetime | None = None, root: Path | None = None) 
     current = now or dt.datetime.now()
     selected_root = Path(root or ROOT)
     items: list[dict] = []
+    update_summary = {}
+    summary_path = selected_root / "data" / "data_update_summary.json"
+    if summary_path.exists():
+        try:
+            update_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        except Exception:
+            update_summary = {}
+    list_refresh = update_summary.get("list_refresh") if isinstance(update_summary.get("list_refresh"), dict) else {}
 
     expected_quote_date = _expected_quote_date(current)
     last_update = _latest_complete_data_update(DB_PATH if selected_root.resolve() == ROOT.resolve() else selected_root / "data" / "quant_data.sqlite")
@@ -3902,10 +4236,13 @@ def freshness_payload(now: dt.datetime | None = None, root: Path | None = None) 
         stale, message, stale_after_update = _update_aware_stale_message(
             label, updated, expected_quote_date, last_update, f"尚未找到{label}文件。"
         )
+        refresh_state = list_refresh.get("stock") if key == "stock_list" else list_refresh.get("etf")
         item = _freshness_item(
             key, label, "pool", updated, stale, message,
             "点击“一键更新全部数据”重新生成正式名单。", missing=updated is None,
         )
+        if stale and isinstance(refresh_state, dict) and not refresh_state.get("ok") and refresh_state.get("error"):
+            item["message"] = f"{item['message']} 本次更新列表失败：{refresh_state['error']}"
         item["stale_after_latest_update"] = stale_after_update
         items.append(item)
 
@@ -3919,6 +4256,9 @@ def freshness_payload(now: dt.datetime | None = None, root: Path | None = None) 
         stale, message, stale_after_update = _update_aware_stale_message(
             label, updated, expected_quote_date, last_update, "尚未找到本地实时行情文件。"
         )
+        list_error = list_refresh.get("stock") if key == "stock_spot" else list_refresh.get("etf")
+        if stale and isinstance(list_error, dict) and not list_error.get("ok") and list_error.get("error"):
+            message = f"{message} 本次更新列表阶段失败：{list_error['error']}"
         item = _freshness_item(
             key, label, "quote", updated, stale, message,
             "点击“一键更新全部数据”重新拉取行情。", missing=updated is None,
@@ -4418,6 +4758,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
             return
 
+        if path == "/api/historical-experiments/delete":
+            try:
+                ids = payload.get("experiment_ids") if isinstance(payload, dict) else []
+                if not ids and isinstance(payload, dict) and payload.get("experiment_id"):
+                    ids = [payload.get("experiment_id")]
+                result = delete_historical_experiments(
+                    ids if isinstance(ids, list) else [],
+                    delete_all=bool(payload.get("delete_all")) if isinstance(payload, dict) else False,
+                )
+                self.send_json(result, status=200 if result.get("ok") else int(result.get("status") or 500))
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
         if path == "/api/pool/add":
             try:
                 result = add_pool_instrument(
@@ -4474,7 +4828,38 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/algorithm-runs/delete":
-            result = delete_recommendation_run(payload.get("run_id", ""))
+            run_ids = payload.get("run_ids") if isinstance(payload, dict) else []
+            if not run_ids and isinstance(payload, dict) and payload.get("run_id"):
+                run_ids = [payload.get("run_id")]
+            result = delete_recommendation_runs(
+                run_ids if isinstance(run_ids, list) else [],
+                delete_all=bool(payload.get("delete_all")) if isinstance(payload, dict) else False,
+                delete_report_files=True,
+            )
+            self.send_json(result, status=200 if result.get("ok") else int(result.get("status") or 500))
+            return
+
+        if path == "/api/ml-training/delete":
+            run_ids = payload.get("training_run_ids") if isinstance(payload, dict) else []
+            if not run_ids and isinstance(payload, dict) and payload.get("training_run_id"):
+                run_ids = [payload.get("training_run_id")]
+            result = delete_training_runs(
+                "ml",
+                run_ids if isinstance(run_ids, list) else [],
+                delete_all=bool(payload.get("delete_all")) if isinstance(payload, dict) else False,
+            )
+            self.send_json(result, status=200 if result.get("ok") else int(result.get("status") or 500))
+            return
+
+        if path == "/api/cycle-training/delete":
+            run_ids = payload.get("training_run_ids") if isinstance(payload, dict) else []
+            if not run_ids and isinstance(payload, dict) and payload.get("training_run_id"):
+                run_ids = [payload.get("training_run_id")]
+            result = delete_training_runs(
+                "cycle",
+                run_ids if isinstance(run_ids, list) else [],
+                delete_all=bool(payload.get("delete_all")) if isinstance(payload, dict) else False,
+            )
             self.send_json(result, status=200 if result.get("ok") else int(result.get("status") or 500))
             return
 
@@ -4532,6 +4917,16 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     result["report_sync"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             self.send_json(result)
+            return
+
+        if path == "/api/md/delete":
+            result = delete_markdown_doc(payload.get("path", "") if isinstance(payload, dict) else "")
+            self.send_json(result, status=200 if result.get("ok") else int(result.get("status") or 500))
+            return
+
+        if path == "/api/md/delete-all":
+            result = delete_markdown_docs_by_category(payload.get("category", "all") if isinstance(payload, dict) else "all")
+            self.send_json(result, status=200 if result.get("ok") else int(result.get("status") or 500))
             return
 
         if path != "/api/run":

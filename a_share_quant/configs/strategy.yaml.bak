@@ -133,7 +133,7 @@ recommendation_algorithms:        # 多算法推荐总配置。
       period_overrides:           # 按周期独立调参，避免一套阈值硬套 5/20/60 日持有期。
         daily:                     # 日报（未来约5个交易日）独立门槛。
           min_algorithm_score: 70 # 历史训练段与后段兼顾后采用，过滤弱日报信号。
-          min_base_score: 90      # 日报基础分底线；剔除弱触发信号，避免市场状态/模型加分硬抬。
+          min_base_score: 80      # 日报基础分底线；剔除弱触发信号，避免市场状态/模型加分硬抬。
           max_stop_risk_pct: 0.15 # 日报止损风险不超过15%。
           min_reward_risk: 1.0    # 日报至少1:1预期盈亏比。
           included_strategies: [daily_trigger, daily_etf_trigger] # 低吸旧样本净收益和胜率偏低，暂不进入生产日报。

@@ -624,14 +624,23 @@
       .doc-item {
         width: 100%;
         min-height: 46px;
-        border: 0;
         border-bottom: 1px solid var(--line);
+        background: transparent;
+        display: grid;
+        grid-template-columns: 1fr auto;
+        align-items: center;
+        gap: 6px;
+      }
+      .doc-item.active { background: #eaf3fb; color: var(--accent); }
+      .doc-item-main {
+        min-height: 46px;
+        border: 0;
         border-radius: 0;
         padding: 8px 10px;
         text-align: left;
         background: transparent;
       }
-      .doc-item.active { background: #eaf3fb; color: var(--accent); }
+      .doc-delete { margin-right: 8px; min-height: 28px; padding: 0 8px; font-size: 12px; }
       .doc-category-tabs {
         display: flex;
         flex-wrap: wrap;
@@ -763,6 +772,7 @@
               </select>
             </label>
             <button id="algorithmRunsRefreshBtn">刷新记录</button>
+            <button class="danger" id="algorithmRunsDeleteAllBtn">全部删除</button>
           </div>
         </div>
         <div class="panel-body">
@@ -901,6 +911,7 @@
                   <button class="success" id="mlTrainBtn">一键训练并升级模型</button>
                   <button id="mlFullSampleBtn">填入全量训练参数</button>
                   <button id="mlRefreshBtn">刷新模型状态</button>
+                  <button class="danger" id="mlDeleteAllBtn">全部删除</button>
                 </div>
               </div>
               <div class="historical-progress">
@@ -988,6 +999,7 @@
                 <div class="backtest-filter-actions">
                   <button class="success" id="historicalRunBtn">开始历史盲测</button>
                   <button id="historicalRefreshBtn">刷新实验结果</button>
+                  <button class="danger" id="historicalDeleteAllBtn">全部删除</button>
                 </div>
               </div>
               <div class="historical-progress">
@@ -1126,6 +1138,7 @@
             <div class="backtest-filter-actions">
               <button id="cycleFullSampleBtn">填入全量训练参数</button>
               <button class="success" id="cycleTrainBtn">开始本地训练并排名</button>
+              <button class="danger" id="cycleDeleteAllBtn">全部删除</button>
             </div>
           </div>
           <div class="historical-progress">
@@ -1607,6 +1620,7 @@
           <div class="panel-title" id="docsTitle">Markdown 文档</div>
           <div class="actions">
             <button id="docsReloadBtn">刷新列表</button>
+            <button class="danger" id="mdDeleteCategoryBtn">删除当前分类</button>
             <button id="closeDocsBtn">关闭</button>
           </div>
         </div>
@@ -1623,6 +1637,7 @@
                 <div class="actions">
                   <button id="mdReloadBtn">重载</button>
                   <button class="success" id="mdSaveBtn">保存</button>
+                  <button class="danger" id="mdDeleteBtn">删除</button>
                 </div>
               </div>
               <div class="md-workspace">
@@ -1737,11 +1752,11 @@
         </div>
         <div class="modal-body">
           <p class="confirm-note" id="algorithmDeleteMessage">请选择要删除的实验记录。</p>
-          <p class="status">确认后会从 SQLite 数据库删除本次实验及其全部推荐明细；对应 Markdown 报告文件会保留。</p>
+          <p class="status">确认后会从 SQLite 数据库删除实验及其全部推荐明细，并删除不再被其他记录引用的 Markdown 报告文件。</p>
         </div>
         <div class="modal-foot">
           <button id="cancelAlgorithmDeleteBtn">取消</button>
-          <button class="danger" id="confirmAlgorithmDeleteBtn">确认删除数据库记录</button>
+          <button class="danger" id="confirmAlgorithmDeleteBtn">确认删除</button>
         </div>
       </div>
     </div>
@@ -3523,7 +3538,7 @@
           renderAlgorithmRunsTable();
           renderAlgorithmRunsPager();
           document.getElementById('algorithmRunsStatus').textContent = algorithmRunsState.total
-            ? `当前第 ${algorithmRunsState.page} 页，共 ${algorithmRunsState.total} 次实验；可查看报告或删除数据库记录。`
+            ? `当前第 ${algorithmRunsState.page} 页，共 ${algorithmRunsState.total} 次实验；可查看报告、删除记录和对应报告文件。`
             : '还没有算法实验记录，生成任意报告后会自动出现。';
           return data;
         } catch (err) {
@@ -3572,7 +3587,16 @@
         if (!row) return;
         algorithmRunsState.pendingDelete = row;
         const label = `${row.created_at || '-'} 的 ${row.algorithm_label || row.algorithm_key || '算法'} ${reportLabels[row.period] || row.period || '报告'}`;
-        document.getElementById('algorithmDeleteMessage').textContent = `确定删除“${label}”的数据库实验记录和 ${formatCount(row.recommendation_count)} 条推荐明细吗？`;
+        document.getElementById('algorithmDeleteMessage').textContent = `确定删除“${label}”的实验记录、${formatCount(row.recommendation_count)} 条推荐明细和对应 Markdown 报告文件吗？`;
+        document.getElementById('algorithmDeleteTitle').textContent = '确认删除实验记录';
+        document.getElementById('algorithmDeleteModal').classList.add('open');
+      }
+
+      function openAlgorithmDeleteAll() {
+        if (!algorithmRunsState.total) return;
+        algorithmRunsState.pendingDelete = { deleteAll: true };
+        document.getElementById('algorithmDeleteTitle').textContent = '确认全部删除实验记录';
+        document.getElementById('algorithmDeleteMessage').textContent = `确定删除全部 ${formatCount(algorithmRunsState.total)} 次算法实验记录、推荐明细和不再引用的 Markdown 报告文件吗？`;
         document.getElementById('algorithmDeleteModal').classList.add('open');
       }
 
@@ -3581,18 +3605,19 @@
         if (!row) return;
         const confirmButton = document.getElementById('confirmAlgorithmDeleteBtn');
         confirmButton.disabled = true;
-        document.getElementById('algorithmDeleteMessage').textContent = '正在删除数据库记录，请稍候…';
-        beginOperation('删除算法实验记录', row.run_id || '');
+        document.getElementById('algorithmDeleteMessage').textContent = '正在删除记录和报告文件，请稍候…';
+        beginOperation(row.deleteAll ? '全部删除算法实验记录' : '删除算法实验记录', row.run_id || '全部记录');
         try {
           const result = await api('/api/algorithm-runs/delete', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ run_id: row.run_id }),
+            body: JSON.stringify(row.deleteAll ? { delete_all: true } : { run_id: row.run_id }),
           });
           closeAlgorithmDelete();
-          completeOperation('删除算法实验记录', `已删除实验 ${result.run_id} 及 ${formatCount(result.deleted_items)} 条推荐明细；Markdown 报告文件已保留。`);
+          completeOperation(row.deleteAll ? '全部删除算法实验记录' : '删除算法实验记录', `已删除 ${formatCount(result.deleted_runs || 0)} 次实验、${formatCount(result.deleted_items)} 条推荐明细、${formatCount(result.deleted_report_files || 0)} 份报告文件。`);
           if (algorithmRunsState.rows.length === 1 && algorithmRunsState.page > 1) algorithmRunsState.page -= 1;
-          await Promise.all([loadAlgorithmRuns(), loadBacktest()]);
+          if (row.deleteAll) algorithmRunsState.page = 1;
+          await Promise.all([loadAlgorithmRuns(), loadBacktest(), loadMarkdownList().catch(() => {})]);
         } catch (err) {
           document.getElementById('algorithmDeleteMessage').textContent = `删除失败：${String(err)}`;
           confirmButton.disabled = false;
@@ -4135,6 +4160,7 @@
           const report = row.status === 'complete'
             ? `<a class="button-link" href="/api/ml/training-report?training_run_id=${encodeURIComponent(row.training_run_id)}" target="_blank" rel="noopener">训练报告</a>`
             : '-';
+          const actions = `<div class="algorithm-actions">${report}<button class="danger" data-ml-delete="${escapeHtml(row.training_run_id || '')}">删除</button></div>`;
           return `<tr>
             <td class="nowrap">${escapeHtml(row.created_at || '-')}</td>
             <td class="code nowrap">${escapeHtml(row.training_run_id || '-')}</td>
@@ -4142,7 +4168,7 @@
             <td class="nowrap">${formatCount(row.training_rows || summary.history_rows || 0)}<br>结果 ${formatCount(row.outcome_rows || summary.outcome_rows || 0)}</td>
             <td>${champions}</td>
             <td class="code">${escapeHtml(row.output_dir || '-')}</td>
-            <td>${report}</td>
+            <td>${actions}</td>
           </tr>`;
         }).join('') : '<tr><td colspan="7" class="muted">还没有机器学习训练记录。</td></tr>';
         document.getElementById('mlRunsTable').innerHTML = `
@@ -4277,6 +4303,26 @@
         }
       }
 
+      async function deleteMLTrainingRun(trainingRunId, deleteAll = false) {
+        const label = deleteAll ? '全部机器学习训练记录' : `机器学习训练记录 ${trainingRunId}`;
+        const total = mlTrainingState.payload?.training_runs?.length || 0;
+        if (!deleteAll && !trainingRunId) return;
+        if (deleteAll && !total) return;
+        if (!confirm(deleteAll ? `确定删除全部 ${formatCount(total)} 条机器学习训练记录、模型文件和训练报告吗？` : `确定删除 ${trainingRunId} 的训练记录、模型文件和训练报告吗？`)) return;
+        beginOperation('删除机器学习训练记录', label);
+        try {
+          const result = await api('/api/ml-training/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(deleteAll ? { delete_all: true } : { training_run_id: trainingRunId }),
+          });
+          completeOperation('删除机器学习训练记录', `已删除 ${formatCount(result.deleted_runs || 0)} 条训练记录、${formatCount(result.deleted_dirs || 0)} 个本地目录。`);
+          await Promise.all([loadMLTrainingStatus({ refreshAlgorithms: true }), loadMarkdownList().catch(() => {})]);
+        } catch (err) {
+          failOperation('删除机器学习训练记录', err);
+        }
+      }
+
       function cycleTrainingConfigPayload() {
         const models = [...document.getElementById('cycleModels').selectedOptions].map((option) => option.value);
         const cycles = [...document.getElementById('cycleCycles').selectedOptions].map((option) => option.value);
@@ -4331,6 +4377,7 @@
           const report = row.status === 'complete'
             ? `<a class="button-link" href="/api/cycle/training-report?training_run_id=${encodeURIComponent(row.training_run_id)}" target="_blank" rel="noopener">查看本地报告</a>`
             : '-';
+          const actions = `<div class="algorithm-actions">${report}<button class="danger" data-cycle-delete="${escapeHtml(row.training_run_id || '')}">删除</button></div>`;
           return `<tr>
             <td class="nowrap">${escapeHtml(row.created_at || '-')}</td>
             <td class="code nowrap">${escapeHtml(row.training_run_id || '-')}</td>
@@ -4338,7 +4385,7 @@
             <td class="nowrap">${formatCount(row.symbol_count || summary.symbol_count || 0)} 个<br>${formatCount(row.training_rows || summary.training_rows || 0)} 行</td>
             <td>${escapeHtml((config.models || []).join('、') || '-')}</td>
             <td class="code">${escapeHtml(row.output_dir || '-')}</td>
-            <td>${report}</td>
+            <td>${actions}</td>
           </tr>`;
         }).join('') : '<tr><td colspan="7" class="muted">还没有周期顶底训练记录。</td></tr>';
         document.getElementById('cycleRunsTable').innerHTML = `
@@ -4593,6 +4640,25 @@
         }
       }
 
+      async function deleteCycleTrainingRun(trainingRunId, deleteAll = false) {
+        const total = cycleTrainingState.payload?.training_runs?.length || 0;
+        if (!deleteAll && !trainingRunId) return;
+        if (deleteAll && !total) return;
+        if (!confirm(deleteAll ? `确定删除全部 ${formatCount(total)} 条周期顶底训练记录、模型文件和训练报告吗？` : `确定删除 ${trainingRunId} 的训练记录、模型文件和训练报告吗？`)) return;
+        beginOperation('删除周期顶底训练记录', deleteAll ? '全部记录' : trainingRunId);
+        try {
+          const result = await api('/api/cycle-training/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(deleteAll ? { delete_all: true } : { training_run_id: trainingRunId }),
+          });
+          completeOperation('删除周期顶底训练记录', `已删除 ${formatCount(result.deleted_runs || 0)} 条训练记录、${formatCount(result.deleted_dirs || 0)} 个本地目录。`);
+          await Promise.all([loadCycleTrainingStatus(), loadMarkdownList().catch(() => {})]);
+        } catch (err) {
+          failOperation('删除周期顶底训练记录', err);
+        }
+      }
+
       function historicalExperimentConfigPayload() {
         const period = document.getElementById('historicalPeriod').value;
         const assetType = document.getElementById('historicalAssetType').value;
@@ -4629,6 +4695,7 @@
                 <div class="historical-result-actions">
                   <button data-historical-action="load" data-experiment-id="${escapeHtml(row.experiment_id)}" ${selected ? 'disabled' : ''}>${selected ? '当前结果' : '加载对比'}</button>
                   <a class="button-link" href="/api/historical-experiments/report?experiment_id=${encodeURIComponent(row.experiment_id)}" target="_blank" rel="noopener">查看报告</a>
+                  <button class="danger" data-historical-action="delete" data-experiment-id="${escapeHtml(row.experiment_id)}">删除</button>
                 </div>
               </td>
             </tr>
@@ -4770,6 +4837,27 @@
           document.getElementById('historicalRunBtn').disabled = false;
           asyncOperationWatch.historical.armed = false;
           failOperation('历史随机截点盲测', err);
+        }
+      }
+
+      async function deleteHistoricalExperiment(experimentId, deleteAll = false) {
+        const rows = historicalExperimentState.payload?.experiments || [];
+        if (!deleteAll && !experimentId) return;
+        if (deleteAll && !rows.length) return;
+        if (!confirm(deleteAll ? `确定删除全部 ${formatCount(rows.length)} 条历史盲测记录和本地报告目录吗？` : `确定删除历史盲测 ${experimentId} 及其本地报告目录吗？`)) return;
+        beginOperation('删除历史盲测记录', deleteAll ? '全部记录' : experimentId);
+        try {
+          const result = await api('/api/historical-experiments/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(deleteAll ? { delete_all: true } : { experiment_id: experimentId }),
+          });
+          historicalExperimentState.result = null;
+          historicalExperimentState.selectedId = '';
+          completeOperation('删除历史盲测记录', `已删除 ${formatCount(result.deleted_experiments || 0)} 条历史盲测记录。`);
+          await Promise.all([loadHistoricalExperimentStatus({ loadLatest: true }), loadMarkdownList().catch(() => {})]);
+        } catch (err) {
+          failOperation('删除历史盲测记录', err);
         }
       }
 
@@ -5113,6 +5201,7 @@
         renderMarkdownCategories();
         renderMarkdownList();
         if (mdState.selectedPath) await loadMarkdownFile(mdState.selectedPath);
+        else clearMarkdownEditor();
       }
 
       function visibleMarkdownFiles() {
@@ -5153,14 +5242,24 @@
         }
         const categoryLabel = mdState.categories.find((item) => item.key === mdState.category)?.label || '当前分类';
         list.innerHTML = `<div class="doc-list-summary">${escapeHtml(categoryLabel)} · ${formatCount(files.length)} 份</div>` + files.map((file) => `
-          <button class="doc-item ${file.path === mdState.selectedPath ? 'active' : ''}" data-path="${escapeHtml(file.path)}">
-            <span class="doc-badges">${(file.tags || [file.category_label]).map((tag) => `<span class="doc-badge">${escapeHtml(tag)}</span>`).join('')}</span>
-            <span class="doc-path">${escapeHtml(file.path)}</span>
-            <span class="doc-meta">${escapeHtml(file.updated_at)} · ${formatCount(file.size)} 字节</span>
-          </button>
+          <div class="doc-item ${file.path === mdState.selectedPath ? 'active' : ''}">
+            <button class="doc-item-main" data-path="${escapeHtml(file.path)}">
+              <span class="doc-badges">${(file.tags || [file.category_label]).map((tag) => `<span class="doc-badge">${escapeHtml(tag)}</span>`).join('')}</span>
+              <span class="doc-path">${escapeHtml(file.path)}</span>
+              <span class="doc-meta">${escapeHtml(file.updated_at)} · ${formatCount(file.size)} 字节</span>
+            </button>
+            <button class="danger doc-delete" data-md-delete="${escapeHtml(file.path)}" title="删除 Markdown 文档">删除</button>
+          </div>
         `).join('');
         list.querySelectorAll('button[data-path]').forEach((btn) => {
           btn.addEventListener('click', () => loadMarkdownFile(btn.dataset.path));
+        });
+        list.querySelectorAll('button[data-md-delete]').forEach((btn) => {
+          btn.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            deleteMarkdownFile(btn.dataset.mdDelete).catch(() => {});
+          });
         });
       }
 
@@ -5204,6 +5303,53 @@
           failOperation('保存 Markdown 文档', err);
         } finally {
           button.disabled = false;
+        }
+      }
+
+      function clearMarkdownEditor() {
+        mdState.selectedPath = '';
+        document.getElementById('mdPath').textContent = '未选择文档';
+        document.getElementById('mdInfo').textContent = '-';
+        document.getElementById('mdEditor').value = '';
+        document.getElementById('mdPreview').src = 'about:blank';
+      }
+
+      async function deleteMarkdownFile(path = mdState.selectedPath) {
+        if (!path) return;
+        if (!confirm(`确定删除 Markdown 文档“${path}”吗？关联的报告记录也会一起删除。`)) return;
+        beginOperation('删除 Markdown 文档', path);
+        try {
+          const result = await api('/api/md/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path }),
+          });
+          completeOperation('删除 Markdown 文档', `已删除 ${result.path || path}；关联实验 ${formatCount(result.linked_runs_deleted || 0)} 条。`);
+          if (mdState.selectedPath === path) clearMarkdownEditor();
+          await Promise.all([loadMarkdownList(), loadAlgorithmRuns().catch(() => {}), loadBacktest().catch(() => {})]);
+        } catch (err) {
+          failOperation('删除 Markdown 文档', err);
+        }
+      }
+
+      async function deleteMarkdownCategory() {
+        const category = mdState.category || 'all';
+        const categoryLabel = mdState.categories.find((item) => item.key === category)?.label || '全部 Markdown 文档';
+        const count = visibleMarkdownFiles().length;
+        if (!count) return;
+        if (!confirm(`确定删除“${categoryLabel}”下的 ${formatCount(count)} 份 Markdown 文档吗？关联报告记录也会一起删除。`)) return;
+        beginOperation('删除 Markdown 分类', categoryLabel);
+        try {
+          const result = await api('/api/md/delete-all', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ category }),
+          });
+          clearMarkdownEditor();
+          completeOperation('删除 Markdown 分类', `已删除 ${formatCount(result.deleted_files || 0)} 份 Markdown；关联实验 ${formatCount(result.linked_runs_deleted || 0)} 条。`);
+          await Promise.all([loadMarkdownList(), loadAlgorithmRuns().catch(() => {}), loadBacktest().catch(() => {})]);
+        } catch (err) {
+          failOperation('删除 Markdown 分类', err);
         }
       }
 
@@ -5307,6 +5453,7 @@
       });
       document.getElementById('runSelectedAlgorithmBtn').addEventListener('click', () => runCommand(commandByReport[selectedReportPeriod] || 'run_daily'));
       document.getElementById('algorithmRunsRefreshBtn').addEventListener('click', () => runRefreshAction('刷新算法实验记录', loadAlgorithmRuns).catch(() => {}));
+      document.getElementById('algorithmRunsDeleteAllBtn').addEventListener('click', openAlgorithmDeleteAll);
       document.getElementById('algorithmRunsPageSize').addEventListener('change', (event) => {
         algorithmRunsState.pageSize = Number(event.target.value || 10);
         algorithmRunsState.page = 1;
@@ -5329,11 +5476,23 @@
       document.getElementById('mlTrainBtn').addEventListener('click', startMLTraining);
       document.getElementById('mlFullSampleBtn').addEventListener('click', applyMLFullSamplePreset);
       document.getElementById('mlRefreshBtn').addEventListener('click', () => runRefreshAction('刷新机器学习模型状态', () => loadMLTrainingStatus({ refreshAlgorithms: true })).catch(() => {}));
+      document.getElementById('mlDeleteAllBtn').addEventListener('click', () => deleteMLTrainingRun('', true));
+      document.getElementById('mlRunsTable').addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-ml-delete]');
+        if (!button || button.disabled) return;
+        deleteMLTrainingRun(button.dataset.mlDelete);
+      });
       document.getElementById('modelGovernanceRefreshBtn').addEventListener('click', () => runRefreshAction('刷新模型治理状态', loadModelGovernance).catch(() => {}));
       document.getElementById('modelGovernanceEvaluateBtn').addEventListener('click', evaluateModelGovernance);
       document.getElementById('cycleTrainBtn').addEventListener('click', startCycleTraining);
       document.getElementById('cycleFullSampleBtn').addEventListener('click', applyCycleFullSamplePreset);
       document.getElementById('cycleRefreshBtn').addEventListener('click', () => runRefreshAction('刷新周期顶底模型状态', loadCycleTrainingStatus).catch(() => {}));
+      document.getElementById('cycleDeleteAllBtn').addEventListener('click', () => deleteCycleTrainingRun('', true));
+      document.getElementById('cycleRunsTable').addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-cycle-delete]');
+        if (!button || button.disabled) return;
+        deleteCycleTrainingRun(button.dataset.cycleDelete);
+      });
       document.getElementById('cycleScanBtn').addEventListener('click', scanCurrentCycles);
       document.getElementById('cycleScanSignalFilter').addEventListener('change', renderCycleScanRows);
       ['cycleRunFilter', 'cycleRankCycleFilter', 'cycleRankModelFilter', 'cycleRankUsableFilter'].forEach((id) => {
@@ -5341,9 +5500,15 @@
       });
       document.getElementById('historicalRunBtn').addEventListener('click', startHistoricalExperiment);
       document.getElementById('historicalRefreshBtn').addEventListener('click', () => runRefreshAction('刷新历史盲测结果', () => loadHistoricalExperimentStatus({ loadLatest: true })).catch(() => {}));
+      document.getElementById('historicalDeleteAllBtn').addEventListener('click', () => deleteHistoricalExperiment('', true));
       document.getElementById('historicalRunsTable').addEventListener('click', (event) => {
-        const button = event.target.closest('button[data-historical-action="load"]');
+        const button = event.target.closest('button[data-historical-action]');
         if (!button || button.disabled) return;
+        if (button.dataset.historicalAction === 'delete') {
+          deleteHistoricalExperiment(button.dataset.experimentId);
+          return;
+        }
+        if (button.dataset.historicalAction !== 'load') return;
         loadHistoricalExperimentResult(button.dataset.experimentId).catch((err) => {
           document.getElementById('historicalStatus').textContent = `历史实验结果加载失败：${String(err)}`;
         });
@@ -5435,6 +5600,8 @@
       document.getElementById('docsReloadBtn').addEventListener('click', () => runRefreshAction('刷新 Markdown 文档列表', loadMarkdownList).catch(() => {}));
       document.getElementById('mdReloadBtn').addEventListener('click', () => runRefreshAction('重载当前 Markdown 文档', () => loadMarkdownFile(mdState.selectedPath)).catch(() => {}));
       document.getElementById('mdSaveBtn').addEventListener('click', saveMarkdownFile);
+      document.getElementById('mdDeleteBtn').addEventListener('click', () => deleteMarkdownFile());
+      document.getElementById('mdDeleteCategoryBtn').addEventListener('click', deleteMarkdownCategory);
       document.getElementById('closeDocsBtn').addEventListener('click', () => document.getElementById('docsModal').classList.remove('open'));
       document.getElementById('docsModal').addEventListener('click', (event) => {
         if (event.target.id === 'docsModal') document.getElementById('docsModal').classList.remove('open');
