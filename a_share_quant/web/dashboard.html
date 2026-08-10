@@ -1307,6 +1307,8 @@
             <label class="field"><span>当前仓位（%）</span><input type="number" id="holdingWeight" min="0" max="100" step="0.1" required /></label>
             <label class="field"><span>平均成本</span><input type="number" id="holdingAverageCost" min="0" step="0.001" /></label>
             <label class="field"><span>数量</span><input type="number" id="holdingQuantity" min="0" step="1" /></label>
+            <label class="field"><span>买入日期</span><input type="date" id="holdingEntryDate" /></label>
+            <label class="field"><span>持仓最高价</span><input type="number" id="holdingHighWaterPrice" min="0" step="0.001" /></label>
             <label class="field"><span>行业 / 类别</span><input type="text" id="holdingIndustry" placeholder="可选" /></label>
             <label class="field wide"><span>备注</span><input type="text" id="holdingNote" placeholder="可选" /></label>
             <button class="success" type="submit">保存持仓</button>
@@ -2265,12 +2267,22 @@
       }
 
       function algorithmPeriodGate(item, period) {
+        const explicitlyEnabled = (item?.key === 'balanced' && period === 'weekly')
+          || (item?.key === 'multi_timeframe_rotation' && period === 'daily');
+        if (explicitlyEnabled) {
+          return { enabled: true, status: 'explicitly_enabled', reason: '该算法与报告周期已明确开放生成' };
+        }
         const gate = item?.period_availability?.[period];
         return gate || { enabled: true, reason: '当前版本未提供周期质量门禁，按兼容模式处理。' };
       }
 
       function algorithmAvailabilityLabel(item) {
         const periods = item?.available_periods || [];
+        const provisional = Object.values(item?.period_availability || {}).some((gate) => String(gate?.status || '').startsWith('provisional_'));
+        const targetNotMet = item?.production_readiness?.status === 'target_not_met';
+        if (periods.length === 3 && provisional) return '日报/周报/月报可生成·待盲测';
+        if (targetNotMet && periods.length === 1) return `仅${reportLabels[periods[0]] || periods[0]}可生成·未达实盘门槛`;
+        if (targetNotMet && periods.length) return `${periods.map((period) => reportLabels[period] || period).join('、')}可生成·未达实盘门槛`;
         if (periods.length === 3) return '日报/周报/月报可用';
         if (periods.length === 1) return `仅${reportLabels[periods[0]] || periods[0]}可用`;
         if (periods.length) return `${periods.map((period) => reportLabels[period] || period).join('、')}可用`;
@@ -2586,10 +2598,11 @@
           ? `已根据当前三周期信号裁决 ${formatCount(holdings.length)} 只真实持仓。`
           : '尚未录入真实持仓，因此不输出加仓、持有、减仓或卖出动作。';
         document.getElementById('holdingActionsTable').innerHTML = holdings.length ? `
-          <thead><tr><th>标的</th><th>当前 / 目标仓位</th><th>动作</th><th>最新价 / 止损</th><th>理由</th><th>操作</th></tr></thead>
+          <thead><tr><th>标的</th><th>当前 / 目标仓位</th><th>买入日 / 高水位</th><th>动作</th><th>最新价 / 止损</th><th>理由</th><th>操作</th></tr></thead>
           <tbody>${holdings.map((row) => `<tr>
             <td class="code nowrap">${escapeHtml(row.symbol)} ${escapeHtml(row.name || '')}</td>
             <td class="nowrap">${escapeHtml(formatPct(Number(row.current_weight_pct || 0) * 100))} / ${escapeHtml(formatPct(Number(row.target_weight_pct || 0) * 100))}</td>
+            <td class="nowrap">${escapeHtml(row.entry_date || '-')} / ${escapeHtml(formatNumber(row.high_water_price, 3))}</td>
             <td class="${row.action === '加仓' ? 'positive-text' : ['减仓','卖出'].includes(row.action) ? 'negative-text' : ''}">${escapeHtml(row.action)}</td>
             <td class="nowrap">${escapeHtml(formatNumber(row.latest_price, 3))} / ${escapeHtml(formatNumber(row.stop_loss, 3))}</td>
             <td>${escapeHtml(row.action_reason || '')}</td>
@@ -2600,7 +2613,6 @@
       }
 
       async function loadExecutablePortfolio() {
-        if (portfolioState.loading) return portfolioState.payload;
         const serial = ++portfolioState.requestSerial;
         portfolioState.loading = true;
         document.getElementById('portfolioStatus').textContent = '正在合并日报、周报和月报并执行组合风控。';
@@ -2613,7 +2625,7 @@
           await loadPortfolioValidation({ page: 1 });
           return data;
         } finally {
-          portfolioState.loading = false;
+          if (serial === portfolioState.requestSerial) portfolioState.loading = false;
         }
       }
 
@@ -2770,6 +2782,8 @@
           current_weight_pct: Number(document.getElementById('holdingWeight').value) / 100,
           average_cost: document.getElementById('holdingAverageCost').value || null,
           quantity: document.getElementById('holdingQuantity').value || null,
+          entry_date: document.getElementById('holdingEntryDate').value || null,
+          high_water_price: document.getElementById('holdingHighWaterPrice').value || null,
           industry: document.getElementById('holdingIndustry').value,
           note: document.getElementById('holdingNote').value,
         };
@@ -3076,7 +3090,8 @@
           prepareReportFilters(state.rows, viewerKey);
           if (state.run) {
             const run = state.run;
-            document.getElementById(viewer.statusId).textContent = `数据批次：${run.report_date || '-'} · 生成时间 ${run.created_at || '-'} · ${run.period_label || ''} · ${run.scope_label || ''} · ${run.algorithm_label || run.algorithm_key} v${run.algorithm_version || '-'}${reportSyncStatus(data)}`;
+            const emptyHint = state.rows.length ? '' : ' · 本批次生成成功，但策略筛选结果为 0 条';
+            document.getElementById(viewer.statusId).textContent = `数据批次：${run.report_date || '-'} · 生成时间 ${run.created_at || '-'} · ${run.period_label || ''} · ${run.scope_label || ''} · ${run.algorithm_label || run.algorithm_key} v${run.algorithm_version || '-'}${emptyHint}${reportSyncStatus(data)}`;
           } else {
             document.getElementById(viewer.statusId).textContent = `${viewerKey === 'algorithm' ? '当前实验' : '当前周期、市场范围和算法组合'}还没有结构化报告数据。${reportSyncStatus(data)}`;
           }

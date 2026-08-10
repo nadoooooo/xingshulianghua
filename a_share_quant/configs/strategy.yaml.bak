@@ -99,6 +99,61 @@ cycle_turning:                    # 独立的周期顶底标签、训练、模�
   signal_probability_margin: 0.04 # 顶/底概率至少拉开 4 个百分点才输出，避免方向模糊。
   scan_limit: 120                 # 前台“扫描当前顶底”默认读取的高流动性标的数量。
 
+# ---------- 多周期质量趋势轮动 ----------
+multi_timeframe_rotation:         # 新增独立策略，不复用或修改上面的生产规则候选。
+  stock:                          # 个股质量动量与日线执行参数。
+    minimum_price: 5.0            # 排除5元以下个股。
+    minimum_average_amount: 100000000 # 最近20日日均成交额至少1亿元。
+    monthly_pool_size: 50         # 月报核心股票池数量。
+    weekly_target_size: 15        # 周报目标持仓数量。
+    weekly_keep_rank: 30          # 已持仓仍在前30名时保留，降低换手。
+    weekly_exit_rank: 40          # 跌出前40名进入退出条件。
+    maximum_position: 0.08        # 单只个股目标上限8%。
+    maximum_industry_weight: 0.25 # 单行业目标上限25%。
+    stop_loss_pct: 0.07           # 个股保护止损7%。
+    stop_loss_pct_by_period: {daily: 0.05, weekly: 0.07, monthly: 0.07} # 日报使用5%短周期保护线，周/月统一保留7%趋势容错。
+    profit_target_pct: {daily: 0.03, weekly: 0.05, monthly: 0.03} # 分周期固定分段兑现目标，避免过远目标把浮盈拖成止损。
+    minimum_composite_score: {daily: 69.5, weekly: 69.5, monthly: 70.0} # 两组独立截点均为正的高分组门槛。
+    entry_filters:                 # 只参与新建仓；真实持仓仍由排名、均线和跟踪止损管理。
+      daily: {min_ret60: 0.05, max_ret60: 0.45, min_ret120: 0.10, max_ret120: 0.60, max_ret5: 0.01, min_r2_60: 0.50} # 日报要求成熟趋势、短期不过热且60日趋势拟合稳定。
+      weekly: {min_ret60: 0.05, max_ret60: 0.45, min_ret120: 0.10, max_ret120: 0.60} # 周报排除弱趋势和加速末端，保留中段趋势。
+      monthly: {min_ret60: 0.05, max_ret60: 0.45, min_ret120: 0.10, max_ret120: 0.60} # 月报使用同一趋势区间，降低高位动量反转风险。
+    minimum_hold_days: 8          # 持仓满8个交易日后启用ATR跟踪止损。
+    trailing_atr_multiple: 3.0    # 持仓最高价减3ATR作为跟踪退出线。
+    daily_pullback_return_min: -0.05 # 日报回调形态最近5日收益下限。
+    daily_pullback_return_max: 0.03  # 日报回调形态最近5日收益上限。
+    daily_max_ma20_atr: 2.0       # 距MA20超过2ATR不追价。
+    breakout_volume_ratio_min: 1.2 # 温和突破最低20日量比。
+    breakout_volume_ratio_max: 2.5 # 温和突破最高20日量比，避免异常放量追高。
+    factor_weights:               # 个股综合分固定权重，不做自动寻优。
+      quality: 0.30               # ROE、现金流、毛利率和增长质量。
+      momentum: 0.35              # 跳过最近5日的20/60/120日动量与趋势质量。
+      low_risk: 0.20              # 20/60日波动与120日回撤。
+      value: 0.15                 # 正市盈率和市净率的横截面估值。
+  etf:                            # ETF长期趋势、周度轮动与溢价参数。
+    offensive_pool: [510300, 510500, 159915, 510880, 513100, 513500, 159920] # 宽基、红利和海外进攻池。
+    defensive_pool: [518880, 511010, 511880] # 黄金、国债和货币防守池。
+    cash_code: 511880             # 无合格进攻/防守趋势时回到货币ETF。
+    maximum_assets: 2             # 同时最多两只ETF。
+    maximum_position: 0.60        # 单只ETF目标上限60%。
+    maximum_correlation: 0.85     # 两只目标ETF的60日相关系数上限。
+    premium_buy_limit_pct: 1.5    # QDII溢价不超过1.5%才允许新买。
+    premium_exit_limit_pct: 3.0   # QDII溢价超过3%进入退出条件。
+    weekly_keep_rank: 4           # 旧持仓仍在前4名时保留。
+    weekly_exit_rank: 5           # 排名跌出前5进入退出条件。
+    minimum_hold_days: 10         # 目标最短持有10个交易日；需真实持仓日期配合执行。
+    replacement_score_gap: 0.15   # 新标的至少高0.15个横截面标准差才换仓。
+    trailing_stop_pct: 0.08       # ETF持仓后最高价回撤8%退出。
+    portfolio_reduce_drawdown_pct: 0.06 # ETF组合回撤6%减半。
+    portfolio_cash_drawdown_pct: 0.10   # ETF组合回撤10%转货币ETF。
+    cooldown_days: 10             # 触发组合止损后冷静10个交易日。
+    profit_target_pct: {daily: 0.02, weekly: 0.02} # ETF日/周目标均为2%，月报仍使用趋势目标。
+    cash_signal_periods: [monthly] # 日/周普通防守状态不把货币ETF当作交易样本；组合强制转现金时仍会输出。
+    entry_filters:                 # ETF按周期使用“长趋势+短期不追涨”入场。
+      daily: {min_ret120: 0.0, max_ret5: 0.01, max_ma20_atr: 1.5, max_volatility60: 0.012, min_composite_score: 55.0} # 日报还要求60日波动不超过1.2%、综合分至少55分。
+      weekly: {min_ret120: 0.10, max_ret5: 0.01, max_ma20_atr: 1.0} # 周报要求更强长趋势，并等待靠近MA20的轮动位置。
+      monthly: {min_ret20: 0.0, max_ma20_atr: 2.0, max_volatility60: 0.012} # 月报要求20日正收益和较低60日波动。
+
 # 推荐算法使用同一批基础候选，再按不同风格重新评分和过滤。
 # 所有算法均输出全部符合自身条件的标的，不设置固定推荐数量。
 recommendation_algorithms:        # 多算法推荐总配置。
@@ -275,6 +330,44 @@ recommendation_algorithms:        # 多算法推荐总配置。
         - cycle_short_top          # 短线小周期顶部风险。
         - cycle_medium_top         # 中线周周期顶部风险。
         - cycle_long_top           # 长线大周期顶部风险。
+      excluded_strategies: []     # 无额外排除项。
+
+    multi_timeframe_rotation:     # 新增的个股+ETF月周日联动算法。
+      label: 多周期质量趋势轮动 # 前台推荐算法显示名称。
+      version: "1.3"             # 第四版增加ETF日报低波动与最低分过滤，并把日度目标校准到2%。
+      description: 月度建立未过热的质量趋势核心池，周度完成轮动排名，日度只执行稳定趋势与低波动ETF的买点。 # 算法说明。
+      signal_engine: multi_timeframe_rotation_v4 # 独立信号引擎版本。
+      provisional_report_enabled: true # 尚无同版本盲测时仍允许生成研究/模拟报告，前台必须显示待验证。
+      production_gate:           # 报告可生成与实盘准入分离，不用宽松的正收益门槛代替用户目标。
+        required_periods: [daily, weekly, monthly] # 日、周、月三周期都需通过才视为实盘就绪。
+        min_evaluated_count: 300  # 每个周期至少300笔已完成交易。
+        min_win_rate: 65.0        # 长期目标胜率不低于65%。
+        min_profit_factor: 1.5    # 盈利因子不低于1.5。
+        min_avg_return_pct: 0.0   # 平均净收益不得为负。
+      min_algorithm_score: 0      # 综合分最低门槛；横截面规则已先完成资格过滤。
+      min_base_score: 0           # 基础分最低门槛。
+      max_stop_risk_pct: 0.20     # 最终推荐止损距离不得超过20%。
+      min_reward_risk: 0.0        # 第一版不在算法层重复过滤盈亏比。
+      risk_penalty: 0.0           # 风险已进入低风险因子和保护止损，不重复扣分。
+      reward_risk_bonus: 0.0      # 不按预测目标价额外抬高横截面排名。
+      observation_weight: 1.0     # 新策略只输出对应周期的正式候选。
+      ml_enabled: false           # 第一版固定规则参数，不用ML自动寻优。
+      direct_market_sizing: true  # 使用本策略自己的3条件仓位开关，不叠加旧算法市场缩放。
+      asset_weights: {stock: 1.0, etf: 1.0} # 个股和ETF保留各自原始分。
+      strategy_weights:           # 月周日六类独立信号均不二次放大。
+        mtf_stock_daily_setup: 1.0 # 个股日报执行信号。
+        mtf_stock_weekly_rank: 1.0 # 个股周度目标信号。
+        mtf_stock_monthly_core: 1.0 # 个股月度核心池信号。
+        mtf_etf_daily_execution: 1.0 # ETF日报执行信号。
+        mtf_etf_weekly_rotation: 1.0 # ETF周度轮动信号。
+        mtf_etf_monthly_allocation: 1.0 # ETF月度方向信号。
+      included_strategies:        # 只接受新引擎生成的六类信号。
+        - mtf_stock_daily_setup    # 个股日报执行。
+        - mtf_stock_weekly_rank    # 个股周度排名。
+        - mtf_stock_monthly_core   # 个股月度核心池。
+        - mtf_etf_daily_execution  # ETF日报执行。
+        - mtf_etf_weekly_rotation  # ETF周度轮动。
+        - mtf_etf_monthly_allocation # ETF月度方向。
       excluded_strategies: []     # 无额外排除项。
 
     ml_ensemble:                  # 纯机器学习多模型集成推荐。

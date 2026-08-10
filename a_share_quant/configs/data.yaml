@@ -26,7 +26,8 @@ history_start_date: "2019-01-01" # 股票和 ETF 历史日线统一请求起点�
 history_update_overlap_days: 15 # 增量更新历史日线时向前重拉的自然日数；用于覆盖最近数据修订并与旧缓存去重合并。
 history_request_retries: 3      # 单个历史行情数据源请求失败后的最多尝试次数；用于应对真实数据源的临时限流或连接中断。
 history_retry_delay_seconds: 1.5 # 历史行情重试等待基数，单位：秒；每次失败后逐步延长等待，禁止用假数据替代失败请求。
-data_update_workers: 8          # 批量更新个股/ETF历史行情的并发线程数；过高可能触发数据源限流，建议 4~12。
+data_update_workers: 12         # 批量更新个股/ETF历史行情的并发线程数；12 在提速和限流风险之间取上限平衡。
+report_prepare_workers: 12      # 一键生成所有报告时，并发预读本地历史数据并计算公共技术指标。
 
 # ---------- 每日自动更新 ----------
 scheduled_full_update:          # 控制台内置的“一键更新全部数据”定时任务；修改保存后无需改代码。

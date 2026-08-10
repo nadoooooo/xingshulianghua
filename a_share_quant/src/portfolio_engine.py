@@ -87,6 +87,8 @@ def ensure_portfolio_schema(conn: sqlite3.Connection) -> None:
             quantity REAL,
             industry TEXT,
             note TEXT,
+            entry_date TEXT,
+            high_water_price REAL,
             updated_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS executable_portfolio_runs (
@@ -123,6 +125,23 @@ def ensure_portfolio_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_executable_portfolio_date
             ON executable_portfolio_runs(as_of_date, scope, algorithm_key);
     """)
+    holding_columns = {row[1] for row in conn.execute("PRAGMA table_info(portfolio_holdings)")}
+    for column, sql_type in {
+        "entry_date": "TEXT",
+        "high_water_price": "REAL",
+    }.items():
+        if column not in holding_columns:
+            conn.execute(f"ALTER TABLE portfolio_holdings ADD COLUMN {column} {sql_type}")
+    history_tables = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('stock_hist', 'etf_hist')"
+        )
+    }
+    for table in history_tables:
+        conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_{table}_symbol_trade_date "
+            f"ON {table}(symbol, trade_date)"
+        )
 
 
 def list_portfolio_holdings(db_path: Path) -> list[dict]:
@@ -147,7 +166,35 @@ def upsert_portfolio_holding(db_path: Path, payload: dict) -> dict:
         raise ValueError("当前仓位必须在 0% 到 100% 之间")
     average_cost = _float(payload.get("average_cost"))
     quantity = _float(payload.get("quantity"))
+    supplied_entry_date = str(payload.get("entry_date") or "").strip()
+    entry_date = _date(supplied_entry_date) if supplied_entry_date else None
+    if supplied_entry_date and entry_date is None:
+        raise ValueError("买入日期格式应为 YYYY-MM-DD")
+    supplied_high_water = _float(payload.get("high_water_price"))
+    if supplied_high_water is not None and supplied_high_water <= 0:
+        raise ValueError("持仓最高价必须大于 0")
     now = dt.datetime.now().isoformat(timespec="seconds")
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        ensure_portfolio_schema(conn)
+        existing_row = conn.execute(
+            "SELECT * FROM portfolio_holdings WHERE symbol = ?", (symbol,)
+        ).fetchone()
+        existing = dict(existing_row) if existing_row else {}
+
+    resolved_entry_date = (
+        entry_date.isoformat()
+        if entry_date is not None
+        else str(existing.get("entry_date") or existing.get("updated_at") or now)[:10]
+    )
+    high_water_candidates = [
+        value for value in [
+            _float(existing.get("high_water_price")),
+            supplied_high_water,
+            average_cost,
+        ] if value is not None and value > 0
+    ]
     record = {
         "symbol": symbol,
         "name": str(payload.get("name") or "").strip()[:80],
@@ -157,22 +204,25 @@ def upsert_portfolio_holding(db_path: Path, payload: dict) -> dict:
         "quantity": quantity if quantity and quantity > 0 else None,
         "industry": str(payload.get("industry") or "").strip()[:80],
         "note": str(payload.get("note") or "").strip()[:500],
+        "entry_date": resolved_entry_date,
+        "high_water_price": max(high_water_candidates) if high_water_candidates else None,
         "updated_at": now,
     }
-    db_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as conn:
         ensure_portfolio_schema(conn)
         conn.execute("""
             INSERT INTO portfolio_holdings (
                 symbol, name, asset_type, current_weight_pct, average_cost,
-                quantity, industry, note, updated_at
+                quantity, industry, note, entry_date, high_water_price, updated_at
             ) VALUES (:symbol, :name, :asset_type, :current_weight_pct, :average_cost,
-                      :quantity, :industry, :note, :updated_at)
+                      :quantity, :industry, :note, :entry_date, :high_water_price, :updated_at)
             ON CONFLICT(symbol) DO UPDATE SET
                 name=excluded.name, asset_type=excluded.asset_type,
                 current_weight_pct=excluded.current_weight_pct,
                 average_cost=excluded.average_cost, quantity=excluded.quantity,
                 industry=excluded.industry, note=excluded.note,
+                entry_date=excluded.entry_date,
+                high_water_price=excluded.high_water_price,
                 updated_at=excluded.updated_at
         """, record)
     return record
@@ -285,7 +335,13 @@ def _is_negative_signal(item: dict) -> bool:
     signal = str(item.get("signal_type") or "").lower()
     cycle_signal = str(item.get("cycle_signal") or "").lower()
     strategy = str(item.get("strategy_name") or "").lower()
-    return cycle_signal == "top" or "top_risk" in signal or strategy.endswith("_top")
+    trade_action = str(item.get("trade_action") or "").lower()
+    return (
+        trade_action in {"reduce", "sell"}
+        or cycle_signal == "top"
+        or "top_risk" in signal
+        or strategy.endswith("_top")
+    )
 
 
 def _protective_price(item: dict) -> float | None:

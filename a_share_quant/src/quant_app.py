@@ -7,6 +7,7 @@ import re
 import sqlite3
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
@@ -18,6 +19,24 @@ import yaml
 from src.backtest_engine import ensure_backtest_schema
 from src.cycle_engine import CYCLE_LABELS, CyclePredictor, ensure_cycle_schema
 from src.ml_engine import FEATURE_VERSION, MODEL_LABELS, MLPredictor, ensure_ml_schema
+from src.multi_timeframe_strategy import (
+    ALGORITHM_KEY as MULTI_TIMEFRAME_ALGORITHM_KEY,
+    ENGINE_VERSION as MULTI_TIMEFRAME_ENGINE_VERSION,
+    ETF_STRATEGIES as MULTI_TIMEFRAME_ETF_STRATEGIES,
+    STOCK_STRATEGIES as MULTI_TIMEFRAME_STOCK_STRATEGIES,
+    correlation as multi_timeframe_correlation,
+    etf_premium_map,
+    inverse_volatility_weights,
+    load_fundamentals,
+    merged_config as multi_timeframe_config,
+    normalize_code as normalize_multi_timeframe_code,
+    rank_etf_records,
+    rank_stock_records,
+    select_etfs,
+    stock_entry_mask,
+    valuation_map,
+)
+from src.portfolio_engine import ensure_portfolio_schema
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -300,6 +319,39 @@ DEFAULT_RECOMMENDATION_ALGORITHMS = {
         ],
         "excluded_strategies": [],
     },
+    MULTI_TIMEFRAME_ALGORITHM_KEY: {
+        "label": "多周期质量趋势轮动",
+        "version": "1.3",
+        "description": "月度建立未过热的质量趋势核心池，周度完成轮动排名，日度只执行稳定趋势与低波动ETF的买点。",
+        "signal_engine": MULTI_TIMEFRAME_ENGINE_VERSION,
+        "provisional_report_enabled": True,
+        "production_gate": {
+            "required_periods": ["daily", "weekly", "monthly"],
+            "min_evaluated_count": 300,
+            "min_win_rate": 65.0,
+            "min_profit_factor": 1.5,
+            "min_avg_return_pct": 0.0,
+        },
+        "min_algorithm_score": 0.0,
+        "min_base_score": 0.0,
+        "max_stop_risk_pct": 0.20,
+        "min_reward_risk": 0.0,
+        "risk_penalty": 0.0,
+        "reward_risk_bonus": 0.0,
+        "observation_weight": 1.0,
+        "ml_enabled": False,
+        "direct_market_sizing": True,
+        "asset_weights": {"stock": 1.0, "etf": 1.0},
+        "strategy_weights": {
+            **{value: 1.0 for value in MULTI_TIMEFRAME_STOCK_STRATEGIES.values()},
+            **{value: 1.0 for value in MULTI_TIMEFRAME_ETF_STRATEGIES.values()},
+        },
+        "included_strategies": [
+            *MULTI_TIMEFRAME_STOCK_STRATEGIES.values(),
+            *MULTI_TIMEFRAME_ETF_STRATEGIES.values(),
+        ],
+        "excluded_strategies": [],
+    },
 }
 
 
@@ -462,6 +514,11 @@ class SignalRow:
     max_position_pct: float
     reason: str
     risk_note: str
+    trade_action: str = "buy"
+    holding_entry_date: str = ""
+    holding_trade_days: int = 0
+    current_weight_pct: float = 0.0
+    high_water_price: float = 0.0
     predicted_sell_price: float = 0.0
     base_score: float = 0.0
     data_trade_date: str = ""
@@ -531,6 +588,7 @@ class QuantApp:
         self.ml_predictor = MLPredictor(self.root, self.db_path)
         self.ml_challenger_predictor = MLPredictor(self.root, self.db_path)
         self.ml_challenger_predictor.manifest_path = self.root / "data" / "ml_models" / "challenger_manifest.json"
+        self.ml_challenger_predictor._latest_feature_cache = self.ml_predictor._latest_feature_cache
         self.cycle_predictor = CyclePredictor(self.root, self.db_path)
         self.ml_predictions_enabled = True
         # 数据更新脚本会显式开启该开关。开启后即使当天缓存仍然新鲜，也必须
@@ -538,6 +596,11 @@ class QuantApp:
         self.force_data_refresh = False
         self.last_run_id = ""
         self.today = dt.date.today()
+        self._history_frame_cache: dict[tuple[str, str, str], pd.DataFrame] = {}
+        self._instrument_metrics_cache: dict[int, tuple[pd.DataFrame, Optional[dict]]] = {}
+        self._period_signal_cache: dict[tuple[str, str, str], tuple[list[SignalRow], list[SignalRow]]] = {}
+        self._report_market_cache: dict[tuple[str, str, str], dict] = {}
+        self._aux_data_memory_cache: Optional[dict] = None
         for sub in ["quotes", "spot", "stock_hist", "etf_hist", "history_meta/stock", "history_meta/etf", "etf", "lhb", "margin", "announcements", "northbound"]:
             _ensure_dir(self.cache_dir / sub)
         for sub in ["daily", "weekly", "monthly"]:
@@ -928,6 +991,7 @@ class QuantApp:
         ml_require_return_signal = bool(profile.get("ml_require_return_signal", False))
         ml_require_probability_signal = bool(profile.get("ml_require_probability_signal", False))
         cycle_required = bool(profile.get("cycle_required", False))
+        direct_market_sizing = bool(profile.get("direct_market_sizing", False))
         ml_cfg = self.strategy_cfg.get("machine_learning", {}) if isinstance(self.strategy_cfg.get("machine_learning"), dict) else {}
         cross_sectional_min = float(ml_cfg.get("cross_sectional_min_percentile", 0.55))
         market_context = market or getattr(self, "_recommendation_market_context", {})
@@ -970,7 +1034,8 @@ class QuantApp:
             if included and signal.strategy_name not in included:
                 continue
             is_cycle_top = signal.cycle_used and signal.cycle_signal == "top"
-            if not is_cycle_top and (
+            is_risk_action = signal.trade_action in {"reduce", "sell"}
+            if not is_cycle_top and not is_risk_action and (
                 not np.isfinite(_to_float(signal.predicted_sell_price))
                 or _to_float(signal.predicted_sell_price) <= _to_float(signal.entry_price)
             ):
@@ -980,8 +1045,12 @@ class QuantApp:
                     signal.asset_type,
                     period,
                 )
-            risk_pct, _, reward_risk = (0.0, 0.0, 0.0) if is_cycle_top else self._signal_trade_metrics(signal)
-            if not is_cycle_top and (risk_pct > max_risk or reward_risk < min_reward_risk):
+            risk_pct, _, reward_risk = (
+                (0.0, 0.0, 0.0)
+                if is_cycle_top or is_risk_action
+                else self._signal_trade_metrics(signal)
+            )
+            if not is_cycle_top and not is_risk_action and (risk_pct > max_risk or reward_risk < min_reward_risk):
                 continue
 
             raw_base = _to_float(signal.base_score)
@@ -1002,9 +1071,13 @@ class QuantApp:
             if signal.strategy_name in observation_strategies:
                 strategy_weight *= observation_weight
             regime_adjustment = (
-                float(regime_policy["bonus"])
-                if signal.strategy_name in regime_policy["preferred"]
-                else (-4.0 if regime_bucket == "decline" else -1.0)
+                0.0
+                if direct_market_sizing
+                else (
+                    float(regime_policy["bonus"])
+                    if signal.strategy_name in regime_policy["preferred"]
+                    else (-4.0 if regime_bucket == "decline" else -1.0)
+                )
             )
 
             algorithm_score = (
@@ -1021,7 +1094,10 @@ class QuantApp:
                 signal,
                 score=round(float(algorithm_score), 2),
                 base_score=round(float(base_score), 2),
-                max_position_pct=round(float(max(0.0, _to_float(signal.max_position_pct) if np.isfinite(_to_float(signal.max_position_pct)) else 0.0) * regime_policy["position_multiplier"]), 4),
+                max_position_pct=round(float(
+                    max(0.0, _to_float(signal.max_position_pct) if np.isfinite(_to_float(signal.max_position_pct)) else 0.0)
+                    * (1.0 if direct_market_sizing else regime_policy["position_multiplier"])
+                ), 4),
                 market_regime_bucket=regime_bucket,
                 regime_score_adjustment=regime_adjustment,
             ))
@@ -1061,6 +1137,11 @@ class QuantApp:
                     asset_type TEXT,
                     strategy_name TEXT,
                     signal_type TEXT,
+                    trade_action TEXT NOT NULL DEFAULT 'buy',
+                    holding_entry_date TEXT,
+                    holding_age_trade_days INTEGER,
+                    current_weight_pct REAL,
+                    high_water_price REAL,
                     base_score REAL,
                     algorithm_score REAL,
                     entry_price REAL,
@@ -1146,6 +1227,11 @@ class QuantApp:
             ensure_backtest_schema(conn)
             existing_columns = {row[1] for row in conn.execute("PRAGMA table_info(recommendation_items)")}
             item_columns = {
+                "trade_action": "TEXT NOT NULL DEFAULT 'buy'",
+                "holding_entry_date": "TEXT",
+                "holding_age_trade_days": "INTEGER",
+                "current_weight_pct": "REAL",
+                "high_water_price": "REAL",
                 "data_trade_date": "TEXT",
                 "daily_volume": "REAL",
                 "daily_amount": "REAL",
@@ -1269,6 +1355,11 @@ class QuantApp:
                 signal.asset_type,
                 signal.strategy_name,
                 signal.signal_type,
+                signal.trade_action,
+                signal.holding_entry_date,
+                int(signal.holding_trade_days or 0),
+                signal.current_weight_pct,
+                signal.high_water_price,
                 signal.base_score,
                 signal.score,
                 signal.entry_price,
@@ -1398,6 +1489,7 @@ class QuantApp:
             """, run_row)
             item_insert_columns = [
                 "run_id", "rank", "symbol", "name", "asset_type", "strategy_name", "signal_type",
+                "trade_action", "holding_entry_date", "holding_age_trade_days", "current_weight_pct", "high_water_price",
                 "base_score", "algorithm_score", "entry_price", "predicted_sell_price",
                 "invalid_price", "stop_loss", "max_position_pct", "reward_risk_ratio",
                 "data_trade_date", "daily_volume", "daily_amount", "volume_ratio_5",
@@ -1623,20 +1715,96 @@ class QuantApp:
         }
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    def _history_memory_key(self, asset_type: str, cache_key: str, target_day: dt.date) -> tuple[str, str, str]:
+        return asset_type, cache_key, target_day.isoformat()
+
+    def _remember_history(
+        self,
+        asset_type: str,
+        cache_key: str,
+        target_day: dt.date,
+        hist: pd.DataFrame,
+    ) -> pd.DataFrame:
+        if isinstance(hist, pd.DataFrame) and not hist.empty:
+            self._history_frame_cache[self._history_memory_key(asset_type, cache_key, target_day)] = hist
+        return hist
+
+    def _load_local_history(
+        self,
+        asset_type: str,
+        symbol: str,
+        start_date: Optional[str] = None,
+    ) -> pd.DataFrame:
+        cache_key = _normalize_code(symbol)
+        target_day = self._history_start_day(start_date)
+        memory_key = self._history_memory_key(asset_type, cache_key, target_day)
+        cached = self._history_frame_cache.get(memory_key)
+        if isinstance(cached, pd.DataFrame):
+            return cached
+        category = "etf_hist" if asset_type == "etf" else "stock_hist"
+        hist = self._standardize_hist(self._read_cache(category, cache_key, allow_stale=True))
+        return self._remember_history(asset_type, cache_key, target_day, hist)
+
+    def prepare_report_batch(self, jobs: list[dict] | None = None) -> dict[str, int]:
+        """并发预载批量报告会反复使用的本地历史数据和技术指标。"""
+        selected_jobs = jobs or []
+        scopes = {
+            _normalize_scope(job.get("scope", "all"))
+            for job in selected_jobs
+            if isinstance(job, dict)
+        } or {"all"}
+        stock_symbols: list[str] = []
+        for scope in sorted(scopes):
+            stock_symbols.extend(self._stock_universe_for_scope(scope)["symbol"].astype(str).tolist())
+        stock_symbols = list(dict.fromkeys(stock_symbols))
+        etf_symbols = list(dict.fromkeys(self._etf_universe()["symbol"].astype(str).tolist()))
+        items = [("stock", symbol) for symbol in stock_symbols] + [("etf", symbol) for symbol in etf_symbols]
+        workers = max(1, min(16, int(self.data_cfg.get("report_prepare_workers", self.data_cfg.get("data_update_workers", 8)))))
+        loaded = {"stock": 0, "etf": 0}
+
+        def load_item(asset_type: str, symbol: str) -> tuple[str, bool]:
+            hist = self._load_local_history(asset_type, symbol)
+            if hist.empty:
+                return asset_type, False
+            self._instrument_metrics(hist)
+            return asset_type, True
+
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="report-prepare") as executor:
+            futures = [executor.submit(load_item, asset_type, symbol) for asset_type, symbol in items]
+            for future in as_completed(futures):
+                try:
+                    asset_type, ok = future.result()
+                except Exception:
+                    continue
+                if ok:
+                    loaded[asset_type] += 1
+        return {
+            "requested": len(items),
+            "loaded": loaded["stock"] + loaded["etf"],
+            "stock": loaded["stock"],
+            "etf": loaded["etf"],
+        }
+
     def _get_stock_hist(self, symbol: str, start_date: Optional[str] = None) -> pd.DataFrame:
         cache_key = _normalize_code(symbol)
-        cached = self._read_cache("stock_hist", cache_key, allow_stale=False)
         min_history_days = int(self.data_cfg.get("min_history_days", 80))
         target_day = self._history_start_day(start_date)
+        memory_key = self._history_memory_key("stock", cache_key, target_day)
+        if not self.force_data_refresh and memory_key in self._history_frame_cache:
+            return self._history_frame_cache[memory_key]
         range_requested = self._history_range_was_requested("stock", cache_key, target_day)
-        if not self.force_data_refresh and range_requested and not cached.empty and len(cached) >= min_history_days:
-            return self._standardize_hist(cached)
-        cached_history = self._standardize_hist(
-            self._read_cache("stock_hist", cache_key, allow_stale=True)
-        )
+        cache_path = self._cache_path("stock_hist", cache_key)
+        cached_history = self._standardize_hist(self._read_cache("stock_hist", cache_key, allow_stale=True))
+        if (
+            not self.force_data_refresh
+            and range_requested
+            and self._is_cache_fresh(cache_path)
+            and len(cached_history) >= min_history_days
+        ):
+            return self._remember_history("stock", cache_key, target_day, cached_history)
         ak = self._load_akshare()
         if ak is None:
-            return cached_history
+            return self._remember_history("stock", cache_key, target_day, cached_history)
         code = symbol[:6]
         start_day = target_day
         if range_requested and len(cached_history) >= min_history_days:
@@ -1674,29 +1842,35 @@ class QuantApp:
                                     except Exception:
                                         pass
                                 self._write_history_coverage("stock", cache_key, prior_requested, hist, func, str(kwargs.get("adjust", "")))
-                                return hist
+                                return self._remember_history("stock", cache_key, target_day, hist)
                         break
                     except Exception:
                         if attempt + 1 < retries and delay:
                             time.sleep(delay * (attempt + 1))
-        return cached_history
+        return self._remember_history("stock", cache_key, target_day, cached_history)
 
     def _get_etf_hist(self, symbol: str, start_date: Optional[str] = None) -> pd.DataFrame:
         cache_key = _normalize_code(symbol)
-        cached = self._read_cache("etf_hist", cache_key, allow_stale=False)
         min_history_days = int(self.data_cfg.get("min_history_days", 80))
         target_day = self._history_start_day(start_date)
+        memory_key = self._history_memory_key("etf", cache_key, target_day)
+        if not self.force_data_refresh and memory_key in self._history_frame_cache:
+            return self._history_frame_cache[memory_key]
         range_requested = self._history_range_was_requested("etf", cache_key, target_day)
-        if not self.force_data_refresh and range_requested and not cached.empty and len(cached) >= min_history_days:
-            return self._standardize_hist(cached)
-        cached_history = self._standardize_hist(
-            self._read_cache("etf_hist", cache_key, allow_stale=True)
-        )
+        cache_path = self._cache_path("etf_hist", cache_key)
+        cached_history = self._standardize_hist(self._read_cache("etf_hist", cache_key, allow_stale=True))
+        if (
+            not self.force_data_refresh
+            and range_requested
+            and self._is_cache_fresh(cache_path)
+            and len(cached_history) >= min_history_days
+        ):
+            return self._remember_history("etf", cache_key, target_day, cached_history)
         if not self.data_cfg.get("refresh_etf_history", True):
-            return cached_history
+            return self._remember_history("etf", cache_key, target_day, cached_history)
         ak = self._load_akshare()
         if ak is None:
-            return cached_history
+            return self._remember_history("etf", cache_key, target_day, cached_history)
         code = symbol[:6]
         start_day = target_day
         if range_requested and len(cached_history) >= min_history_days:
@@ -1731,12 +1905,12 @@ class QuantApp:
                                     except Exception:
                                         pass
                                 self._write_history_coverage("etf", cache_key, prior_requested, hist, func, str(kwargs.get("adjust", "")))
-                                return hist
+                                return self._remember_history("etf", cache_key, target_day, hist)
                         break
                     except Exception:
                         if attempt + 1 < retries and delay:
                             time.sleep(delay * (attempt + 1))
-        return cached_history
+        return self._remember_history("etf", cache_key, target_day, cached_history)
 
     def _standardize_hist(self, df: pd.DataFrame) -> pd.DataFrame:
         if df.empty:
@@ -1853,6 +2027,8 @@ class QuantApp:
                     "industry": df.get("industry", pd.Series("", index=df.index)).astype(str),
                     "category": df.get("category", pd.Series("", index=df.index)).astype(str),
                     "note": df.get("note", pd.Series("", index=df.index)).astype(str),
+                    "pe_ttm": df.get("pe_ttm", pd.Series(np.nan, index=df.index)).map(_to_float),
+                    "pb": df.get("pb", pd.Series(np.nan, index=df.index)).map(_to_float),
                 })
                 out["amount"] = np.nan
                 out["price"] = np.nan
@@ -2045,12 +2221,20 @@ class QuantApp:
         return float(np.clip(score, -8.0, 12.0))
 
     def _instrument_metrics(self, hist: pd.DataFrame) -> Optional[dict]:
+        if not isinstance(getattr(self, "_instrument_metrics_cache", None), dict):
+            self._instrument_metrics_cache = {}
+        cache_key = id(hist)
+        cached = self._instrument_metrics_cache.get(cache_key)
+        if cached is not None and cached[0] is hist:
+            return cached[1]
         feat = self._calc_features(hist)
         if feat.empty or len(feat) < 60:
+            self._instrument_metrics_cache[cache_key] = (hist, None)
             return None
         last = feat.iloc[-1]
         close = _to_float(last.get("close"))
         if not np.isfinite(close) or close <= 0:
+            self._instrument_metrics_cache[cache_key] = (hist, None)
             return None
         recent_high_20 = _to_float(feat["close"].tail(20).max())
         recent_low_20 = _to_float(feat["close"].tail(20).min())
@@ -2067,8 +2251,7 @@ class QuantApp:
         volume_ratio_20 = volume_last / volume_ma20 if np.isfinite(volume_last) and np.isfinite(volume_ma20) and volume_ma20 else np.nan
         amount_ratio_5 = amount_last / amount_ma5 if np.isfinite(amount_last) and np.isfinite(amount_ma5) and amount_ma5 else np.nan
         amount_ratio_20 = amount_last / amount_ma20 if np.isfinite(amount_last) and np.isfinite(amount_ma20) and amount_ma20 else np.nan
-        return {
-            "feat": feat,
+        result = {
             "last": last,
             "close": close,
             "ma5": _to_float(last.get("ma_5")),
@@ -2100,6 +2283,8 @@ class QuantApp:
             "low60": recent_low_60,
             "high120": recent_high_120,
         }
+        self._instrument_metrics_cache[cache_key] = (hist, result)
+        return result
 
     def _market_regime_for_period(self, period: str) -> dict:
         rows = []
@@ -2682,6 +2867,1014 @@ class QuantApp:
             ))
         return out
 
+    def _multi_timeframe_cached_history(self, asset_type: str, symbol: str) -> pd.DataFrame:
+        cached = self._load_local_history(asset_type, symbol)
+        if not cached.empty:
+            return cached
+        # 报告生成只对很小的固定ETF池补取缺失文件；1000只个股的远端更新由
+        # “一键更新全部数据”并发完成，避免报告按钮串行请求导致长时间阻塞。
+        return self._get_etf_hist(symbol) if asset_type == "etf" else pd.DataFrame()
+
+    def _multi_timeframe_records(self, scope: str = "all") -> dict:
+        scope_key = _normalize_scope(scope)
+        cache_key = (self.today.isoformat(), scope_key)
+        cached = getattr(self, "_multi_timeframe_record_cache", None)
+        if isinstance(cached, dict) and cached.get("key") == cache_key:
+            return cached
+
+        config = multi_timeframe_config(self.strategy_cfg.get("multi_timeframe_rotation", {}))
+        fundamental_rows = load_fundamentals(self.root, self.today)
+        stock_spot = self._read_cache("spot", "stock_zh_a_spot_em", allow_stale=True)
+        valuations = valuation_map(stock_spot)
+        stock_records = []
+        for _, row in self._stock_universe_for_scope(scope_key).iterrows():
+            symbol = str(row["symbol"])
+            history = self._multi_timeframe_cached_history("stock", symbol)
+            if history.empty:
+                continue
+            code = normalize_multi_timeframe_code(symbol)
+            live_valuation = valuations.get(code, {})
+            pe_ttm = _to_float(live_valuation.get("pe_ttm"))
+            pb = _to_float(live_valuation.get("pb"))
+            stock_records.append({
+                "symbol": symbol,
+                "name": str(row.get("name") or symbol),
+                "industry": str(row.get("industry") or "未分类"),
+                "category": str(row.get("category") or ""),
+                "history": history,
+                "pe_ttm": pe_ttm if np.isfinite(pe_ttm) else _to_float(row.get("pe_ttm")),
+                "pb": pb if np.isfinite(pb) else _to_float(row.get("pb")),
+                **fundamental_rows.get(code, {}),
+            })
+
+        etf_config = config["etf"]
+        requested_codes = [
+            *etf_config.get("offensive_pool", []),
+            *etf_config.get("defensive_pool", []),
+        ]
+        requested_codes = list(dict.fromkeys(normalize_multi_timeframe_code(code) for code in requested_codes))
+        configured_names = {
+            "510300": "沪深300ETF",
+            "510500": "中证500ETF",
+            "159915": "创业板ETF",
+            "510880": "红利ETF",
+            "513100": "纳指ETF",
+            "513500": "标普500ETF",
+            "159920": "恒生ETF",
+            "518880": "黄金ETF",
+            "511010": "国债ETF",
+            "511880": "货币ETF",
+        }
+        local_etfs = {
+            normalize_multi_timeframe_code(row["symbol"]): row
+            for _, row in self._etf_universe().iterrows()
+        }
+        etf_spot = self._read_cache("spot", "fund_etf_spot_em", allow_stale=True)
+        if etf_spot.empty:
+            etf_spot = self._get_etf_spot()
+        premiums = etf_premium_map(etf_spot)
+        defensive_codes = {
+            normalize_multi_timeframe_code(code) for code in etf_config.get("defensive_pool", [])
+        }
+        etf_records = []
+        for code in requested_codes:
+            local = local_etfs.get(code)
+            symbol = str(local["symbol"]) if local is not None else _normalize_code(code)
+            history = self._multi_timeframe_cached_history("etf", symbol)
+            if history.empty:
+                continue
+            etf_records.append({
+                "symbol": symbol,
+                "name": str(local.get("name") if local is not None else configured_names.get(code, code)),
+                "category": str(local.get("category") if local is not None else ("防守" if code in defensive_codes else "进攻")),
+                "is_defensive": code in defensive_codes,
+                "premium_pct": premiums.get(code, np.nan),
+                "history": history,
+            })
+
+        result = {
+            "key": cache_key,
+            "config": config,
+            "stocks": stock_records,
+            "etfs": etf_records,
+            "stock_ranked": rank_stock_records(stock_records, config),
+            "etf_ranked": rank_etf_records(etf_records, config),
+        }
+        self._multi_timeframe_record_cache = result
+        return result
+
+    @staticmethod
+    def _multi_timeframe_market_from_ranked(stocks: pd.DataFrame, etfs: pd.DataFrame) -> dict:
+        benchmark = (
+            etfs[etfs["symbol"].map(normalize_multi_timeframe_code) == "510300"]
+            if not etfs.empty and "symbol" in etfs.columns
+            else pd.DataFrame()
+        )
+        benchmark_above_ma120 = bool(
+            not benchmark.empty
+            and np.isfinite(_to_float(benchmark.iloc[0].get("ma120")))
+            and _to_float(benchmark.iloc[0].get("close")) > _to_float(benchmark.iloc[0].get("ma120"))
+        )
+        benchmark_ma20_rising = bool(
+            not benchmark.empty and _to_float(benchmark.iloc[0].get("slope25")) > 0
+        )
+        breadth_sample = stocks[stocks["ma60"].notna()] if not stocks.empty and "ma60" in stocks.columns else pd.DataFrame()
+        breadth = float((breadth_sample["close"] > breadth_sample["ma60"]).mean()) if not breadth_sample.empty else 0.0
+        breadth_positive = breadth > 0.50
+        passed = int(benchmark_above_ma120) + int(benchmark_ma20_rising) + int(breadth_positive)
+        conditions = (
+            f"沪深300{'站上' if benchmark_above_ma120 else '未站上'}MA120；"
+            f"短期斜率{'向上' if benchmark_ma20_rising else '未向上'}；"
+            f"股票池站上MA60比例{breadth:.1%}"
+        )
+        if passed == 3:
+            return {
+                "regime": "多周期进攻",
+                "position": 1.0,
+                "stock_position": 1.0,
+                "force_defensive_etf": False,
+                "conditions_passed": passed,
+                "reason": f"三项市场条件全部满足，个股与进攻ETF可以按目标组合运行。{conditions}。",
+            }
+        if passed == 2:
+            return {
+                "regime": "多周期均衡",
+                "position": 0.60,
+                "stock_position": 0.60,
+                "force_defensive_etf": False,
+                "conditions_passed": passed,
+                "reason": f"三项市场条件满足两项，总风险仓位上限60%。{conditions}。",
+            }
+        return {
+            "regime": "多周期防守",
+            "position": 1.0,
+            "stock_position": 0.0,
+            "force_defensive_etf": True,
+            "conditions_passed": passed,
+            "reason": f"市场条件仅满足{passed}项，暂停新增个股，ETF只选择黄金、国债或货币类防守资产。{conditions}。",
+        }
+
+    def _multi_timeframe_market_regime(self, period: str, scope: str = "all") -> dict:
+        bundle = self._multi_timeframe_records(scope)
+        market = self._multi_timeframe_market_from_ranked(
+            bundle["stock_ranked"],
+            bundle["etf_ranked"],
+        )
+        holding_states = self._multi_timeframe_holding_states("etf", bundle["etf_ranked"])
+        etf_risk = self._multi_timeframe_etf_portfolio_risk(bundle, holding_states)
+        market["etf_portfolio_risk"] = etf_risk
+        if etf_risk.get("force_cash"):
+            market["force_defensive_etf"] = True
+            market["etf_force_cash"] = True
+            market["reason"] = f"{market.get('reason', '')}{etf_risk.get('reason', '')}"
+        elif float(etf_risk.get("weight_scale", 1.0)) < 1.0:
+            market["reason"] = f"{market.get('reason', '')}{etf_risk.get('reason', '')}"
+        return market
+
+    @staticmethod
+    def _ensure_multi_timeframe_state_schema(conn: sqlite3.Connection) -> None:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS multi_timeframe_strategy_state (
+                strategy_key TEXT PRIMARY KEY,
+                cooldown_remaining_days INTEGER NOT NULL DEFAULT 0,
+                last_trade_date TEXT,
+                trigger_reason TEXT,
+                updated_at TEXT NOT NULL
+            )
+        """)
+
+    def _portfolio_holding_rows(self, asset_type: str) -> list[dict]:
+        try:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                ensure_portfolio_schema(conn)
+                rows = conn.execute(
+                    "SELECT * FROM portfolio_holdings WHERE asset_type = ? AND current_weight_pct > 0",
+                    (asset_type,),
+                ).fetchall()
+            return [dict(row) for row in rows]
+        except sqlite3.Error:
+            return []
+
+    def _portfolio_symbols(self, asset_type: str) -> set[str]:
+        return {str(row.get("symbol") or "") for row in self._portfolio_holding_rows(asset_type)}
+
+    def _multi_timeframe_holding_states(self, asset_type: str, ranked: pd.DataFrame) -> dict[str, dict]:
+        cache_key = (self.today.isoformat(), asset_type)
+        cache = getattr(self, "_multi_timeframe_holding_state_cache", {})
+        if cache_key in cache:
+            return cache[cache_key]
+
+        ranked_by_code = {
+            normalize_multi_timeframe_code(row.get("symbol")): row
+            for _, row in ranked.iterrows()
+        } if not ranked.empty else {}
+        states: dict[str, dict] = {}
+        updates = []
+        for holding in self._portfolio_holding_rows(asset_type):
+            symbol = str(holding.get("symbol") or "")
+            code = normalize_multi_timeframe_code(symbol)
+            if not code:
+                continue
+            ranked_row = ranked_by_code.get(code)
+            history = self._multi_timeframe_cached_history(asset_type, symbol)
+            history = history.copy().sort_values("trade_date") if not history.empty else history
+            entry_text = str(holding.get("entry_date") or holding.get("updated_at") or self.today.isoformat())[:10]
+            try:
+                entry_date = pd.Timestamp(entry_text).date()
+            except Exception:
+                entry_date = self.today
+
+            close = _to_float(ranked_row.get("close")) if ranked_row is not None else np.nan
+            latest_trade_date = str(ranked_row.get("trade_date") or "") if ranked_row is not None else ""
+            high_since_entry = np.nan
+            holding_trade_days = 0
+            if not history.empty and "trade_date" in history.columns:
+                history_dates = pd.to_datetime(history["trade_date"], errors="coerce").dt.date
+                usable = history[history_dates.notna() & (history_dates >= entry_date)].copy()
+                if not usable.empty:
+                    latest_trade_date = str(pd.Timestamp(usable.iloc[-1]["trade_date"]).date())
+                    if not np.isfinite(close):
+                        close = _to_float(usable.iloc[-1].get("close"))
+                    high_column = "high" if "high" in usable.columns else "close"
+                    high_since_entry = _to_float(pd.to_numeric(usable[high_column], errors="coerce").max())
+                    holding_trade_days = max(0, int(len(usable) - 1))
+
+            high_candidates = [
+                value for value in [
+                    _to_float(holding.get("high_water_price")),
+                    _to_float(holding.get("average_cost")),
+                    high_since_entry,
+                    close,
+                ] if np.isfinite(value) and value > 0
+            ]
+            high_water = max(high_candidates) if high_candidates else np.nan
+            row_values = ranked_row.to_dict() if ranked_row is not None else {}
+            state = {
+                **row_values,
+                **holding,
+                "symbol": symbol,
+                "code": code,
+                "entry_date": entry_date.isoformat(),
+                "holding_trade_days": holding_trade_days,
+                "high_water_price": high_water,
+                "close": close,
+                "latest_trade_date": latest_trade_date,
+            }
+            states[code] = state
+            stored_high = _to_float(holding.get("high_water_price"))
+            if (
+                str(holding.get("entry_date") or "") != entry_date.isoformat()
+                or (np.isfinite(high_water) and (not np.isfinite(stored_high) or high_water > stored_high + 1e-9))
+            ):
+                updates.append((entry_date.isoformat(), high_water if np.isfinite(high_water) else None, symbol))
+
+        if updates:
+            try:
+                with sqlite3.connect(self.db_path) as conn:
+                    ensure_portfolio_schema(conn)
+                    conn.executemany(
+                        "UPDATE portfolio_holdings SET entry_date = ?, high_water_price = ? WHERE symbol = ?",
+                        updates,
+                    )
+            except sqlite3.Error:
+                pass
+        cache[cache_key] = states
+        self._multi_timeframe_holding_state_cache = cache
+        return states
+
+    def _multi_timeframe_trading_days_elapsed(self, start: str, end: str) -> int:
+        try:
+            start_date = pd.Timestamp(start).date()
+            end_date = pd.Timestamp(end).date()
+        except Exception:
+            return 0
+        if end_date <= start_date:
+            return 0
+        benchmark = self._multi_timeframe_cached_history("etf", "510300.SH")
+        if benchmark.empty or "trade_date" not in benchmark.columns:
+            return 1
+        dates = pd.to_datetime(benchmark["trade_date"], errors="coerce").dt.date
+        return int(((dates > start_date) & (dates <= end_date)).sum())
+
+    def _multi_timeframe_etf_portfolio_risk(self, bundle: dict, holding_states: dict[str, dict]) -> dict:
+        config = bundle["config"]["etf"]
+        latest_dates = [
+            str(state.get("latest_trade_date") or state.get("trade_date") or "")
+            for state in holding_states.values()
+            if str(state.get("latest_trade_date") or state.get("trade_date") or "")
+        ]
+        if not latest_dates and not bundle["etf_ranked"].empty:
+            latest_dates = [str(value) for value in bundle["etf_ranked"].get("trade_date", pd.Series(dtype=str)).dropna()]
+        latest_trade_date = max(latest_dates) if latest_dates else self.today.isoformat()
+
+        weighted_rows = []
+        for state in holding_states.values():
+            weight = _to_float(state.get("current_weight_pct"))
+            close = _to_float(state.get("close"))
+            high_water = _to_float(state.get("high_water_price"))
+            if np.isfinite(weight) and weight > 0 and np.isfinite(close) and close > 0 and np.isfinite(high_water) and high_water > 0:
+                weighted_rows.append((weight, close / high_water - 1.0))
+        total_weight = sum(weight for weight, _ in weighted_rows)
+        drawdown = (
+            sum(weight / total_weight * value for weight, value in weighted_rows)
+            if total_weight > 0
+            else np.nan
+        )
+
+        state_key = f"{MULTI_TIMEFRAME_ALGORITHM_KEY}:etf"
+        remaining = 0
+        last_trade_date = ""
+        trigger_reason = ""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                self._ensure_multi_timeframe_state_schema(conn)
+                stored = conn.execute(
+                    "SELECT * FROM multi_timeframe_strategy_state WHERE strategy_key = ?",
+                    (state_key,),
+                ).fetchone()
+                if stored:
+                    stored = dict(stored)
+                    remaining = int(stored.get("cooldown_remaining_days") or 0)
+                    last_trade_date = str(stored.get("last_trade_date") or "")
+                    trigger_reason = str(stored.get("trigger_reason") or "")
+                if remaining > 0 and last_trade_date and latest_trade_date > last_trade_date:
+                    remaining = max(
+                        0,
+                        remaining - self._multi_timeframe_trading_days_elapsed(last_trade_date, latest_trade_date),
+                    )
+                    if remaining == 0:
+                        trigger_reason = ""
+
+                cash_threshold = float(config.get("portfolio_cash_drawdown_pct", 0.10))
+                if np.isfinite(drawdown) and drawdown <= -cash_threshold and remaining <= 0:
+                    remaining = int(config.get("cooldown_days", 10))
+                    trigger_reason = f"ETF真实持仓高水位加权回撤{drawdown:.1%}已达到{cash_threshold:.0%}阈值"
+
+                conn.execute("""
+                    INSERT INTO multi_timeframe_strategy_state (
+                        strategy_key, cooldown_remaining_days, last_trade_date,
+                        trigger_reason, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(strategy_key) DO UPDATE SET
+                        cooldown_remaining_days=excluded.cooldown_remaining_days,
+                        last_trade_date=excluded.last_trade_date,
+                        trigger_reason=excluded.trigger_reason,
+                        updated_at=excluded.updated_at
+                """, (
+                    state_key,
+                    remaining,
+                    latest_trade_date,
+                    trigger_reason,
+                    dt.datetime.now().isoformat(timespec="seconds"),
+                ))
+        except sqlite3.Error:
+            pass
+
+        force_cash = remaining > 0
+        reduce_threshold = float(config.get("portfolio_reduce_drawdown_pct", 0.06))
+        reduce = bool(np.isfinite(drawdown) and drawdown <= -reduce_threshold and not force_cash)
+        if force_cash:
+            reason = f"。{trigger_reason or 'ETF组合已触发风险关闭'}，转入货币ETF，冷静期剩余{remaining}个交易日。"
+            mode = "cash_cooldown"
+            weight_scale = 0.0
+        elif reduce:
+            reason = f"。ETF真实持仓高水位加权回撤{drawdown:.1%}，已达到{reduce_threshold:.0%}阈值，风险仓位减半。"
+            mode = "reduce"
+            weight_scale = 0.5
+        elif weighted_rows:
+            reason = f"ETF真实持仓高水位加权回撤{drawdown:.1%}，未触发组合止损。"
+            mode = "normal"
+            weight_scale = 1.0
+        else:
+            reason = "未录入可计算的ETF真实持仓，组合回撤规则暂不触发。"
+            mode = "untracked"
+            weight_scale = 1.0
+        return {
+            "mode": mode,
+            "tracked_holding_count": len(weighted_rows),
+            "drawdown": float(drawdown) if np.isfinite(drawdown) else None,
+            "weight_scale": weight_scale,
+            "force_cash": force_cash,
+            "cooldown_remaining_days": remaining,
+            "latest_trade_date": latest_trade_date,
+            "reason": reason,
+        }
+
+    @staticmethod
+    def _multi_timeframe_volume_kwargs(row: pd.Series) -> dict:
+        volume_ratio = _to_float(row.get("volume_ratio20"))
+        if np.isfinite(volume_ratio):
+            if volume_ratio >= 1.2:
+                volume_state = "温和放量"
+            elif volume_ratio <= 0.75:
+                volume_state = "缩量"
+            else:
+                volume_state = "量能正常"
+        else:
+            volume_state = "暂无量能"
+        return {
+            "data_trade_date": str(row.get("trade_date") or ""),
+            "daily_volume": QuantApp._optional_number(row.get("daily_volume")),
+            "daily_amount": QuantApp._optional_number(row.get("daily_amount")),
+            "volume_ratio_5": None,
+            "volume_ratio_20": QuantApp._optional_number(volume_ratio),
+            "amount_ratio_5": None,
+            "amount_ratio_20": None,
+            "turnover_rate": QuantApp._optional_number(row.get("turnover_rate")),
+            "volume_strength": QuantApp._optional_number(volume_ratio),
+            "volume_score": round(float(np.clip((volume_ratio - 1.0) * 8.0, -8.0, 8.0)), 2) if np.isfinite(volume_ratio) else 0.0,
+            "volume_state": volume_state,
+        }
+
+    @staticmethod
+    def _ranked_stock_targets(frame: pd.DataFrame, period: str, config: dict, held: set[str]) -> pd.DataFrame:
+        if frame.empty:
+            return frame
+        score_thresholds = dict(config.get("minimum_composite_score") or {})
+        minimum_score = float(score_thresholds.get(period, 0.0))
+        eligible = frame[
+            frame["trend_qualified"]
+            & (pd.to_numeric(frame["composite_score"], errors="coerce") >= minimum_score)
+        ].copy()
+        if eligible.empty:
+            return eligible
+        eligible = eligible.sort_values(["composite_score", "symbol"], ascending=[False, True]).reset_index(drop=True)
+        eligible["strategy_rank"] = np.arange(1, len(eligible) + 1)
+        held_normalized = {normalize_multi_timeframe_code(symbol) for symbol in held}
+
+        def filter_new_entries(selected: pd.DataFrame) -> pd.DataFrame:
+            if selected.empty:
+                return selected
+            held_mask = selected["symbol"].map(normalize_multi_timeframe_code).isin(held_normalized)
+            return selected[held_mask | stock_entry_mask(selected, period, config)].copy()
+
+        if period == "monthly":
+            return filter_new_entries(eligible.head(int(config.get("monthly_pool_size", 50))))
+        target_size = int(config.get("weekly_target_size", 15))
+        keep_rank = int(config.get("weekly_keep_rank", 30))
+        preserved = eligible[
+            eligible["symbol"].map(normalize_multi_timeframe_code).isin(held_normalized)
+            & (eligible["strategy_rank"] <= keep_rank)
+        ]
+        selected_indexes = preserved.index.tolist()
+        for index in eligible.index:
+            if len(selected_indexes) >= target_size:
+                break
+            if index not in selected_indexes:
+                selected_indexes.append(index)
+        selected = eligible.loc[selected_indexes].sort_values("strategy_rank").copy()
+        return filter_new_entries(selected)
+
+    @staticmethod
+    def _stock_target_weights(frame: pd.DataFrame, config: dict) -> dict[str, float]:
+        if frame.empty:
+            return {}
+        maximum_position = float(config.get("maximum_position", 0.08))
+        maximum_industry = float(config.get("maximum_industry_weight", 0.25))
+        weights = inverse_volatility_weights(frame, maximum_position)
+        industry_used: dict[str, float] = {}
+        adjusted = {}
+        for _, row in frame.sort_values(["composite_score", "symbol"], ascending=[False, True]).iterrows():
+            industry = str(row.get("industry") or "未分类")
+            remaining = max(0.0, maximum_industry - industry_used.get(industry, 0.0))
+            weight = min(maximum_position, weights.get(str(row["symbol"]), maximum_position), remaining)
+            adjusted[str(row["symbol"])] = weight
+            industry_used[industry] = industry_used.get(industry, 0.0) + weight
+        return adjusted
+
+    def _multi_timeframe_exit_signal(
+        self,
+        asset_type: str,
+        period: str,
+        state: dict,
+        reasons: list[str],
+        trigger_price: float | None = None,
+    ) -> SignalRow | None:
+        close = _to_float(state.get("close"))
+        if not np.isfinite(close) or close <= 0:
+            return None
+        decimals = 3 if asset_type == "etf" else 2
+        strategy_name = (
+            MULTI_TIMEFRAME_ETF_STRATEGIES[period]
+            if asset_type == "etf"
+            else MULTI_TIMEFRAME_STOCK_STRATEGIES[period]
+        )
+        asset_label = "ETF" if asset_type == "etf" else "个股"
+        period_label = {"daily": "日报", "weekly": "周报", "monthly": "月报"}[period]
+        trigger = _to_float(trigger_price)
+        if not np.isfinite(trigger) or trigger <= 0:
+            trigger = close
+        score = max(100.0, _to_float(state.get("composite_score")) + 30.0)
+        return SignalRow(
+            symbol=str(state.get("symbol") or ""),
+            name=str(state.get("name") or state.get("symbol") or ""),
+            asset_type=asset_type,
+            strategy_name=strategy_name,
+            signal_type=f"{asset_label}{period_label}持仓退出",
+            score=round(float(score), 2),
+            base_score=round(float(score), 2),
+            entry_price=round(close, decimals),
+            invalid_price=round(trigger, decimals),
+            stop_loss=round(trigger, decimals),
+            take_profit_rule="下一可交易时段按流动性分批减至0仓；涨停、停牌或流动性异常时顺延处理。",
+            max_position_pct=0.0,
+            reason=f"真实持仓触发退出：{'；'.join(reasons)}。",
+            risk_note="这是基于已录入真实持仓生成的风险动作，不是新建仓推荐。",
+            trade_action="sell",
+            holding_entry_date=str(state.get("entry_date") or ""),
+            holding_trade_days=int(state.get("holding_trade_days") or 0),
+            current_weight_pct=float(_to_float(state.get("current_weight_pct"))) if np.isfinite(_to_float(state.get("current_weight_pct"))) else 0.0,
+            high_water_price=float(_to_float(state.get("high_water_price"))) if np.isfinite(_to_float(state.get("high_water_price"))) else 0.0,
+            predicted_sell_price=round(close, decimals),
+            **self._multi_timeframe_volume_kwargs(pd.Series(state)),
+        )
+
+    def _multi_timeframe_stock_signals(
+        self,
+        period: str,
+        bundle: dict,
+        market: dict,
+        held_symbols: set[str] | None = None,
+    ) -> list[SignalRow]:
+        config = bundle["config"]["stock"]
+        live_holding_states = (
+            self._multi_timeframe_holding_states("stock", bundle["stock_ranked"])
+            if held_symbols is None
+            else {}
+        )
+        held = (
+            {str(state.get("symbol") or "") for state in live_holding_states.values()}
+            if held_symbols is None
+            else held_symbols
+        )
+        exit_codes: set[str] = set()
+        signals: list[SignalRow] = []
+        exit_rank = int(config.get("weekly_exit_rank", 40))
+        minimum_hold_days = int(config.get("minimum_hold_days", 8))
+        atr_multiple = float(config.get("trailing_atr_multiple", 3.0))
+        stop_loss_pct = float(
+            (config.get("stop_loss_pct_by_period") or {}).get(period, config.get("stop_loss_pct", 0.07))
+        )
+        for code, state in live_holding_states.items():
+            close = _to_float(state.get("close"))
+            if not np.isfinite(close) or close <= 0 or not state.get("trade_date"):
+                continue
+            reasons = []
+            trigger_levels = []
+            rank = int(_to_float(state.get("rank"))) if np.isfinite(_to_float(state.get("rank"))) else 10**6
+            if rank > exit_rank:
+                reasons.append(f"综合排名第{rank}名，已跌出前{exit_rank}")
+            ma60 = _to_float(state.get("ma60"))
+            if bool(state.get("below_ma60_two_days")):
+                reasons.append("连续两个交易日收盘低于MA60")
+                if np.isfinite(ma60):
+                    trigger_levels.append(ma60)
+            average_cost = _to_float(state.get("average_cost"))
+            if np.isfinite(average_cost) and average_cost > 0:
+                cost_stop = average_cost * (1.0 - stop_loss_pct)
+                if close <= cost_stop:
+                    reasons.append(f"相对真实成本亏损达到{stop_loss_pct:.0%}保护线")
+                    trigger_levels.append(cost_stop)
+            atr = _to_float(state.get("atr14"))
+            high_water = _to_float(state.get("high_water_price"))
+            holding_days = int(state.get("holding_trade_days") or 0)
+            if holding_days >= minimum_hold_days and np.isfinite(atr) and atr > 0 and np.isfinite(high_water):
+                trailing_stop = high_water - atr_multiple * atr
+                if close <= trailing_stop:
+                    reasons.append(f"持仓{holding_days}日后跌破{atr_multiple:g}ATR跟踪止损")
+                    trigger_levels.append(trailing_stop)
+            if period == "monthly" and not bool(state.get("trend_qualified")):
+                reasons.append("月度MA120与60日正动量资格失效")
+            if reasons:
+                exit_signal = self._multi_timeframe_exit_signal(
+                    "stock",
+                    period,
+                    state,
+                    reasons,
+                    max(trigger_levels) if trigger_levels else close,
+                )
+                if exit_signal:
+                    signals.append(exit_signal)
+                    exit_codes.add(code)
+
+        if float(market.get("stock_position", 0.0)) <= 0:
+            return signals
+        targets = self._ranked_stock_targets(bundle["stock_ranked"], period, config, held)
+        if exit_codes and not targets.empty:
+            targets = targets[
+                ~targets["symbol"].map(normalize_multi_timeframe_code).isin(exit_codes)
+            ].copy()
+        if targets.empty:
+            return signals
+        weights = self._stock_target_weights(targets, config)
+        market_weight_scale = float(np.clip(_to_float(market.get("stock_position", 1.0)), 0.0, 1.0))
+        for _, row in targets.iterrows():
+            close = _to_float(row.get("close"))
+            atr = _to_float(row.get("atr14"))
+            ma20 = _to_float(row.get("ma20"))
+            ma60 = _to_float(row.get("ma60"))
+            if not np.isfinite(close) or close <= 0:
+                continue
+            setup = ""
+            if period == "daily":
+                pullback = bool(
+                    float(config.get("daily_pullback_return_min", -0.05))
+                    <= _to_float(row.get("ret5"))
+                    <= float(config.get("daily_pullback_return_max", 0.03))
+                    and bool(row.get("touch_ma20"))
+                    and close > ma20
+                )
+                breakout = bool(
+                    row.get("breakout20")
+                    and float(config.get("breakout_volume_ratio_min", 1.2))
+                    <= _to_float(row.get("volume_ratio20"))
+                    <= float(config.get("breakout_volume_ratio_max", 2.5))
+                )
+                not_extended = _to_float(row.get("ma20_atr")) <= float(config.get("daily_max_ma20_atr", 2.0))
+                if row.get("limit_blocked") or not not_extended or not (pullback or breakout):
+                    continue
+                setup = "回调企稳" if pullback else "温和突破"
+            stop_floor = close * (1.0 - stop_loss_pct)
+            technical_stop = min(ma60, close - 2.0 * atr) if np.isfinite(ma60) and np.isfinite(atr) else stop_floor
+            stop = min(close * 0.995, max(stop_floor, technical_stop))
+            code = normalize_multi_timeframe_code(row["symbol"])
+            holding_state = live_holding_states.get(code, {})
+            holding_days = int(holding_state.get("holding_trade_days") or 0)
+            high_water = _to_float(holding_state.get("high_water_price"))
+            if holding_days >= minimum_hold_days and np.isfinite(high_water) and np.isfinite(atr) and atr > 0:
+                stop = min(close * 0.995, max(stop, high_water - atr_multiple * atr))
+            factor_note = (
+                f"质量{_to_float(row.get('quality_score')):.1f}、动量{_to_float(row.get('momentum_score')):.1f}、"
+                f"低风险{_to_float(row.get('low_risk_score')):.1f}、价值{_to_float(row.get('value_score')):.1f}"
+            )
+            fundamental_note = (
+                f"财务数据截至{row.get('fundamental_report_period')}，公告日{row.get('fundamental_announcement_date')}"
+                if bool(row.get("fundamental_available"))
+                else "财务快照缺失，质量与价值缺失项按中性分处理"
+            )
+            if period == "daily":
+                strategy_name = MULTI_TIMEFRAME_STOCK_STRATEGIES["daily"]
+                signal_type = f"个股今日可买·{setup}"
+                take_profit = "目标收益3%；连续两日跌破MA60、亏损7%或排名跌出前40退出"
+                risk_note = "执行下一交易日T+1约束；涨停、停牌或开盘显著高于计划价时取消买入。"
+            elif period == "weekly":
+                strategy_name = MULTI_TIMEFRAME_STOCK_STRATEGIES["weekly"]
+                signal_type = "个股周度目标持仓"
+                take_profit = "目标收益5%；旧持仓跌出前30才替换，跌出前40或触发8%保护线时退出"
+                risk_note = "周报负责排名和目标仓位，实际买点必须等待日报触发。"
+            else:
+                strategy_name = MULTI_TIMEFRAME_STOCK_STRATEGIES["monthly"]
+                signal_type = "个股月度核心池"
+                take_profit = "持有满20个交易日后以3%为分段兑现目标；最宽10%保护线，趋势失效时提前移出"
+                risk_note = "月报只确定战略股票池，不直接追价；财务数据严格按已公告日期使用。"
+            target_return = float((config.get("profit_target_pct") or {}).get(period, 0.0))
+            predicted_sell_price = (
+                round(close * (1.0 + target_return), 2)
+                if target_return > 0
+                else _forecast_sell_price(
+                    close,
+                    stop,
+                    "stock",
+                    period,
+                    technical_target=_to_float(row.get("prior_high20")) + 3 * atr if np.isfinite(atr) else None,
+                )
+            )
+            target_weight = float(weights.get(str(row["symbol"]), config.get("maximum_position", 0.08))) * market_weight_scale
+            current_weight = _to_float(holding_state.get("current_weight_pct"))
+            if not np.isfinite(current_weight):
+                current_weight = 0.0
+            trade_action = "buy"
+            if holding_state:
+                trade_action = "reduce" if current_weight > target_weight + 0.005 else "hold"
+                if trade_action == "reduce":
+                    signal_type = f"{signal_type}·减至目标仓位"
+            signals.append(SignalRow(
+                symbol=str(row["symbol"]),
+                name=str(row["name"]),
+                asset_type="stock",
+                strategy_name=strategy_name,
+                signal_type=signal_type,
+                score=round(float(row["composite_score"]), 2),
+                base_score=round(float(row["composite_score"]), 2),
+                entry_price=round(close, 2),
+                invalid_price=round(ma60 if period != "monthly" else _to_float(row.get("ma120")), 2),
+                stop_loss=round(stop, 2),
+                take_profit_rule=take_profit,
+                max_position_pct=round(target_weight, 4),
+                reason=(
+                    f"多周期综合排名第{int(row.get('strategy_rank', row.get('rank', 0)))}；{factor_note}；"
+                    f"{fundamental_note}。" + (f"日报形态为{setup}。" if setup else "")
+                ),
+                risk_note=risk_note,
+                trade_action=trade_action,
+                holding_entry_date=str(holding_state.get("entry_date") or ""),
+                holding_trade_days=holding_days,
+                current_weight_pct=round(float(current_weight), 6),
+                high_water_price=round(float(high_water), 4) if np.isfinite(high_water) else 0.0,
+                predicted_sell_price=predicted_sell_price,
+                **self._multi_timeframe_volume_kwargs(row),
+            ))
+        return signals
+
+    def _multi_timeframe_etf_signals(
+        self,
+        period: str,
+        bundle: dict,
+        market: dict,
+        held_symbols: set[str] | None = None,
+    ) -> list[SignalRow]:
+        frame = bundle["etf_ranked"]
+        if frame.empty:
+            return []
+        config = bundle["config"]["etf"]
+        live_holding_states = (
+            self._multi_timeframe_holding_states("etf", frame)
+            if held_symbols is None
+            else {}
+        )
+        held = (
+            {str(state.get("symbol") or "") for state in live_holding_states.values()}
+            if held_symbols is None
+            else held_symbols
+        )
+        risk_state = market.get("etf_portfolio_risk", {}) if isinstance(market.get("etf_portfolio_risk"), dict) else {}
+        cash_code = normalize_multi_timeframe_code(config.get("cash_code", "511880"))
+        premium_exit = float(config.get("premium_exit_limit_pct", 3.0))
+        exit_rank = int(config.get("weekly_exit_rank", 5))
+        trailing_stop_pct = float(config.get("trailing_stop_pct", 0.08))
+        minimum_hold_days = int(config.get("minimum_hold_days", 10))
+        cash_signal_periods = {str(value) for value in config.get("cash_signal_periods", ["monthly"])}
+        daily_entry_filter = dict((config.get("entry_filters") or {}).get("daily") or {})
+        signals: list[SignalRow] = []
+        exit_codes: set[str] = set()
+        for code, state in live_holding_states.items():
+            close = _to_float(state.get("close"))
+            if not np.isfinite(close) or close <= 0 or not state.get("trade_date") or code == cash_code:
+                continue
+            reasons = []
+            trigger_levels = []
+            is_defensive = bool(state.get("is_defensive"))
+            if bool(market.get("etf_force_cash")):
+                reasons.append("资产组合回撤已触发货币ETF冷静期")
+            elif bool(market.get("force_defensive_etf")) and not is_defensive:
+                reasons.append("市场开关进入防守模式，进攻ETF退出")
+            premium = _to_float(state.get("premium_pct"))
+            if np.isfinite(premium) and premium > premium_exit:
+                reasons.append(f"IOPV溢价{premium:.2f}%超过{premium_exit:.1f}%退出线")
+            rank = int(_to_float(state.get("rank"))) if np.isfinite(_to_float(state.get("rank"))) else 10**6
+            if rank > exit_rank:
+                reasons.append(f"周度综合排名第{rank}名，已跌出前{exit_rank}")
+            if not bool(state.get("weekly_qualified")):
+                reasons.append("MA100、60日收益或短期趋势资格失效")
+            if period == "monthly" and not is_defensive and not bool(state.get("monthly_qualified")):
+                reasons.append("月度MA200、120日收益或长期趋势资格失效")
+            high_water = _to_float(state.get("high_water_price"))
+            if np.isfinite(high_water) and high_water > 0:
+                trailing_stop = high_water * (1.0 - trailing_stop_pct)
+                if close <= trailing_stop:
+                    reasons.append(f"相对持仓最高价回撤达到{trailing_stop_pct:.0%}")
+                    trigger_levels.append(trailing_stop)
+            if reasons:
+                exit_signal = self._multi_timeframe_exit_signal(
+                    "etf",
+                    period,
+                    state,
+                    reasons,
+                    max(trigger_levels) if trigger_levels else close,
+                )
+                if exit_signal:
+                    signals.append(exit_signal)
+                    exit_codes.add(code)
+
+        active_held = {
+            symbol for symbol in held
+            if normalize_multi_timeframe_code(symbol) not in exit_codes
+        }
+        active_states = {
+            code: state for code, state in live_holding_states.items()
+            if code not in exit_codes
+        }
+        if bool(market.get("etf_force_cash")):
+            selected = frame[
+                frame["symbol"].map(normalize_multi_timeframe_code) == cash_code
+            ].head(1).copy()
+        else:
+            selected = select_etfs(
+                frame,
+                period,
+                bundle["config"],
+                held_symbols=active_held,
+                holding_states=active_states,
+                force_defensive=bool(market.get("force_defensive_etf")),
+            )
+        if selected.empty:
+            return signals
+        weights = inverse_volatility_weights(selected, float(config.get("maximum_position", 0.60)))
+        weight_scale = float(np.clip(_to_float(risk_state.get("weight_scale", 1.0)), 0.0, 1.0))
+        if not np.isfinite(weight_scale):
+            weight_scale = 1.0
+        if bool(market.get("etf_force_cash")):
+            weight_scale = 1.0
+        selected_rows = list(selected.iterrows())
+        correlations = {}
+        if len(selected_rows) == 2:
+            left = selected_rows[0][1]
+            right = selected_rows[1][1]
+            value = multi_timeframe_correlation(left["returns60"], right["returns60"])
+            correlations[str(left["symbol"])] = value
+            correlations[str(right["symbol"])] = value
+        selected_codes = {
+            normalize_multi_timeframe_code(symbol) for symbol in selected["symbol"].tolist()
+        }
+        if period == "weekly" and selected_codes:
+            for code, state in active_states.items():
+                if code in selected_codes or code == cash_code:
+                    continue
+                holding_days = int(state.get("holding_trade_days") or 0)
+                if holding_days < minimum_hold_days:
+                    continue
+                exit_signal = self._multi_timeframe_exit_signal(
+                    "etf",
+                    period,
+                    state,
+                    [
+                        f"新轮动目标在分数差、趋势和相关性约束后替代当前持仓，已持有{holding_days}个交易日"
+                    ],
+                    _to_float(state.get("close")),
+                )
+                if exit_signal:
+                    signals.append(exit_signal)
+                    exit_codes.add(code)
+
+        for _, row in selected.iterrows():
+            close = _to_float(row.get("close"))
+            ma100 = _to_float(row.get("ma100"))
+            atr = _to_float(row.get("atr14"))
+            code = normalize_multi_timeframe_code(row["symbol"])
+            is_cash = code == cash_code
+            if is_cash and period not in cash_signal_periods and not bool(market.get("etf_force_cash")):
+                continue
+            holding_state = live_holding_states.get(code, {})
+            is_held = bool(holding_state)
+            if period == "daily" and not is_cash:
+                if not (
+                    close > _to_float(row.get("ma20"))
+                    and _to_float(row.get("ret5")) > -0.05
+                    and _to_float(row.get("ma20_atr")) <= 2.0
+                    and _to_float(row.get("volatility60"))
+                    <= float(daily_entry_filter.get("max_volatility60", float("inf")))
+                    and _to_float(row.get("composite_score"))
+                    >= float(daily_entry_filter.get("min_composite_score", 0.0))
+                    and (bool(row.get("premium_buy_allowed")) or is_held)
+                ):
+                    continue
+            if is_cash:
+                stop = close * 0.995
+            else:
+                stop = close * (1.0 - float(config.get("trailing_stop_pct", 0.08)))
+                holding_high = _to_float(holding_state.get("high_water_price"))
+                if np.isfinite(holding_high) and holding_high > 0:
+                    stop = max(stop, holding_high * (1.0 - trailing_stop_pct))
+                if np.isfinite(ma100) and ma100 < close:
+                    stop = max(stop, ma100 * 0.98)
+                stop = min(stop, close * 0.995)
+            premium = _to_float(row.get("premium_pct"))
+            premium_note = (
+                "现金管理资产不使用QDII溢价过滤"
+                if is_cash
+                else (f"当前IOPV溢价{premium:+.2f}%" if np.isfinite(premium) else "当前无可靠IOPV溢价数据")
+            )
+            correlation_value = correlations.get(str(row["symbol"]))
+            correlation_note = f"；与另一目标60日相关系数{correlation_value:.2f}" if correlation_value is not None else ""
+            defensive = bool(row.get("is_defensive"))
+            if period == "daily":
+                strategy_name = MULTI_TIMEFRAME_ETF_STRATEGIES["daily"]
+                signal_type = "ETF今日防守配置" if defensive else "ETF今日可买"
+                take_profit = "目标收益2%；跌破MA100、60日收益转负、持仓后回撤8%或QDII溢价超过3%时退出"
+                risk_note = "60日波动率超过1.2%、综合分低于55分或距离MA20超过2ATR时不新买。"
+            elif period == "weekly":
+                strategy_name = MULTI_TIMEFRAME_ETF_STRATEGIES["weekly"]
+                signal_type = "ETF周度防守持仓" if defensive else "ETF周度轮动目标"
+                take_profit = "最短计划持有10日；旧持仓仍在前4不换，排名跌出前5或趋势失效退出"
+                risk_note = "最多持有两只且60日相关系数不高于0.85；单只目标上限60%。"
+            else:
+                strategy_name = MULTI_TIMEFRAME_ETF_STRATEGIES["monthly"]
+                signal_type = "ETF月度防守方向" if defensive else "ETF月度资产方向"
+                take_profit = "月末复核MA200、120日收益和趋势斜率；长期资格失效时切换防守池"
+                risk_note = "月度只定资产方向，周报完成轮动，日报检查溢价和追价风险。"
+            if is_cash:
+                signal_type = {
+                    "daily": "ETF今日现金管理",
+                    "weekly": "ETF周度现金管理",
+                    "monthly": "ETF月度现金管理",
+                }[period]
+                take_profit = "作为风险关闭期的现金管理仓位；进攻或黄金/国债资产重新满足趋势资格后换出"
+                risk_note = "货币ETF以流动性和申赎规则为主，不使用普通权益ETF的趋势止盈目标。"
+                cash_return = {"daily": 0.0003, "weekly": 0.0015, "monthly": 0.0040}[period]
+                predicted_sell_price = round(close * (1.0 + cash_return), 3)
+            else:
+                target_return = float((config.get("profit_target_pct") or {}).get(period, 0.0))
+                predicted_sell_price = (
+                    round(close * (1.0 + target_return), 3)
+                    if target_return > 0
+                    else _forecast_sell_price(
+                        close,
+                        stop,
+                        "etf",
+                        period,
+                        technical_target=_to_float(row.get("prior_high20")) + 2 * atr if np.isfinite(atr) else None,
+                    )
+                )
+            target_weight = float(weights.get(str(row["symbol"]), config.get("maximum_position", 0.60))) * weight_scale
+            current_weight = _to_float(holding_state.get("current_weight_pct"))
+            if not np.isfinite(current_weight):
+                current_weight = 0.0
+            trade_action = "buy"
+            if is_held:
+                if not bool(row.get("premium_buy_allowed")) and current_weight < target_weight:
+                    target_weight = current_weight
+                trade_action = "reduce" if current_weight > target_weight + 0.005 else "hold"
+                if trade_action == "reduce":
+                    signal_type = f"{signal_type}·减至目标仓位"
+                    predicted_sell_price = round(close, 3)
+            holding_days = int(holding_state.get("holding_trade_days") or 0)
+            high_water = _to_float(holding_state.get("high_water_price"))
+            signals.append(SignalRow(
+                symbol=str(row["symbol"]),
+                name=str(row["name"]),
+                asset_type="etf",
+                strategy_name=strategy_name,
+                signal_type=signal_type,
+                score=round(float(row["composite_score"]), 2),
+                base_score=round(float(row["composite_score"]), 2),
+                entry_price=round(close, 3),
+                invalid_price=round(ma100 if np.isfinite(ma100) else stop, 3),
+                stop_loss=round(stop, 3),
+                take_profit_rule=take_profit,
+                max_position_pct=round(target_weight, 4),
+                reason=(
+                    f"月度分{_to_float(row.get('monthly_score')):.1f}、周度分{_to_float(row.get('weekly_score')):.1f}、"
+                    f"综合分{_to_float(row.get('composite_score')):.1f}；{premium_note}{correlation_note}。"
+                ),
+                risk_note=risk_note,
+                trade_action=trade_action,
+                holding_entry_date=str(holding_state.get("entry_date") or ""),
+                holding_trade_days=holding_days,
+                current_weight_pct=round(float(current_weight), 6),
+                high_water_price=round(float(high_water), 4) if np.isfinite(high_water) else 0.0,
+                predicted_sell_price=predicted_sell_price,
+                **self._multi_timeframe_volume_kwargs(row),
+            ))
+        return signals
+
+    def _collect_multi_timeframe_signals(
+        self,
+        period: str,
+        scope: str,
+        market: dict,
+    ) -> tuple[list[SignalRow], list[SignalRow]]:
+        bundle = self._multi_timeframe_records(scope)
+        stock_signals = self._multi_timeframe_stock_signals(period, bundle, market)
+        etf_signals = self._multi_timeframe_etf_signals(period, bundle, market)
+        return stock_signals, etf_signals
+
+    def _score_multi_timeframe_history_records(
+        self,
+        period: str,
+        stock_records: list[dict],
+        etf_records: list[dict],
+    ) -> tuple[list[SignalRow], list[SignalRow], dict]:
+        config = multi_timeframe_config(self.strategy_cfg.get("multi_timeframe_rotation", {}))
+        requested_etfs = {
+            normalize_multi_timeframe_code(code)
+            for code in [*config["etf"].get("offensive_pool", []), *config["etf"].get("defensive_pool", [])]
+        }
+        defensive_etfs = {
+            normalize_multi_timeframe_code(code) for code in config["etf"].get("defensive_pool", [])
+        }
+        historical_etfs = []
+        for record in etf_records:
+            code = normalize_multi_timeframe_code(record.get("symbol"))
+            if code not in requested_etfs:
+                continue
+            historical_etfs.append({
+                **record,
+                "is_defensive": code in defensive_etfs,
+                "premium_pct": np.nan,
+            })
+        bundle = {
+            "config": config,
+            "stock_ranked": rank_stock_records(stock_records, config),
+            "etf_ranked": rank_etf_records(historical_etfs, config),
+        }
+        market = self._multi_timeframe_market_from_ranked(bundle["stock_ranked"], bundle["etf_ranked"])
+        stocks = self._multi_timeframe_stock_signals(period, bundle, market, held_symbols=set())
+        etfs = self._multi_timeframe_etf_signals(period, bundle, market, held_symbols=set())
+        return stocks, etfs, market
+
     def _collect_legacy_daily_stock_signals(self, scope: str = "all") -> list[SignalRow]:
         """保留旧规则用于历史对照；正式日报主流程不再调用。"""
         universe = self._stock_universe_for_scope(scope)
@@ -2736,9 +3929,14 @@ class QuantApp:
         period_key = str(period or "daily").strip().lower()
         if period_key not in {"daily", "weekly", "monthly"}:
             raise ValueError(f"unsupported report period: {period_key}")
+        scope_key = _normalize_scope(scope)
+        cache_key = (self.today.isoformat(), period_key, scope_key)
+        if cache_key in self._period_signal_cache:
+            stocks, etfs = self._period_signal_cache[cache_key]
+            return [replace(signal) for signal in stocks], [replace(signal) for signal in etfs]
 
         stock_signals: list[SignalRow] = []
-        for _, row in self._stock_universe_for_scope(scope).iterrows():
+        for _, row in self._stock_universe_for_scope(scope_key).iterrows():
             hist = self._get_stock_hist(row["symbol"])
             if hist.empty:
                 continue
@@ -2767,7 +3965,10 @@ class QuantApp:
                     signal = self._score_etf_spot_fallback(row)
                     if signal:
                         etf_signals.append(signal)
-        return stock_signals, etf_signals
+        cached_stocks = [replace(signal) for signal in stock_signals]
+        cached_etfs = [replace(signal) for signal in etf_signals]
+        self._period_signal_cache[cache_key] = (cached_stocks, cached_etfs)
+        return [replace(signal) for signal in cached_stocks], [replace(signal) for signal in cached_etfs]
 
     def _collect_cycle_signals(self, period: str, scope: str = "all") -> tuple[list[SignalRow], list[SignalRow]]:
         """按报告窗口扫描短/中/长周期底部机会和顶部风险预警。"""
@@ -2785,6 +3986,7 @@ class QuantApp:
 
         def signals_for_universe(universe: pd.DataFrame, asset_type: str) -> list[SignalRow]:
             output: list[SignalRow] = []
+            prepared: list[tuple[str, str, pd.DataFrame, dict]] = []
             for _, universe_row in universe.iterrows():
                 symbol = str(universe_row["symbol"])
                 name = str(universe_row["name"])
@@ -2797,8 +3999,18 @@ class QuantApp:
                 close = _to_float(metrics.get("close"))
                 if not np.isfinite(close) or close <= 0:
                     continue
+                prepared.append((symbol, name, hist, metrics))
+            predictions_by_cycle = {
+                cycle_key: self.cycle_predictor.predict_many(
+                    [(hist, asset_type) for _, _, hist, _ in prepared],
+                    cycle_key,
+                )
+                for cycle_key in cycle_keys
+            }
+            for item_index, (symbol, name, _hist, metrics) in enumerate(prepared):
+                close = _to_float(metrics.get("close"))
                 predictions = {
-                    cycle_key: self.cycle_predictor.predict(hist, asset_type, cycle_key)
+                    cycle_key: predictions_by_cycle[cycle_key][item_index]
                     for cycle_key in cycle_keys
                 }
                 for cycle_key, prediction in predictions.items():
@@ -2920,6 +4132,8 @@ class QuantApp:
         return stock_signals, etf_signals
 
     def _load_aux_data(self) -> dict:
+        if isinstance(self._aux_data_memory_cache, dict):
+            return self._aux_data_memory_cache
         aux = {"lhb": pd.DataFrame(), "margin": pd.DataFrame(), "announcements": pd.DataFrame(), "northbound": pd.DataFrame()}
         cache_map = {
             "lhb": "stock_lhb_detail_em",
@@ -2935,16 +4149,23 @@ class QuantApp:
             )
             if not cached.empty:
                 aux[key] = cached
+        if not self.force_data_refresh and all(
+            isinstance(frame, pd.DataFrame) and not frame.empty for frame in aux.values()
+        ):
+            self._aux_data_memory_cache = aux
+            return aux
         ak = self._load_akshare()
         if ak is None:
             for key in list(aux.keys()):
                 if aux[key].empty:
                     aux[key] = self._read_cache(key, cache_map[key], allow_stale=True)
+            self._aux_data_memory_cache = aux
             return aux
         if not self.data_cfg.get("refresh_aux_data", True):
             for key in list(aux.keys()):
                 if isinstance(aux[key], pd.DataFrame) and aux[key].empty:
                     aux[key] = self._read_cache(key, cache_map[key], allow_stale=True)
+            self._aux_data_memory_cache = aux
             return aux
         if hasattr(ak, "stock_lhb_detail_em"):
             try:
@@ -2973,6 +4194,7 @@ class QuantApp:
         for key in list(aux.keys()):
             if isinstance(aux[key], pd.DataFrame) and aux[key].empty:
                 aux[key] = self._read_cache(key, cache_map[key], allow_stale=True)
+        self._aux_data_memory_cache = aux
         return aux
 
     def _build_summary(
@@ -3004,6 +4226,9 @@ class QuantApp:
         lines.append(f"- 推荐算法：{algorithm_label}（{algorithm_key} v{algorithm_version}）")
         if algorithm_key == "cycle_turning":
             lines.append("- 基础信号引擎：cycle_turning_v2（短10日 / 中20日 / 长60日顶底规则基线 + 分方向机器学习概率）")
+        elif algorithm_key == MULTI_TIMEFRAME_ALGORITHM_KEY:
+            lines.append(f"- 基础信号引擎：{MULTI_TIMEFRAME_ENGINE_VERSION}（月度定方向、周度选标的、日度定交易）")
+            lines.append("- 验证状态：当前为新增规则策略，可生成研究与模拟报告；完成历史盲测和模拟盘前不应直接据此放大实盘资金。")
         else:
             lines.append(f"- 基础信号引擎：{profile.get('signal_engine_version', SIGNAL_ENGINE_VERSION)}（日报/周报/月报统一周期规则）")
         lines.append(f"- 算法说明：{profile.get('description', '')}")
@@ -3032,6 +4257,14 @@ class QuantApp:
         lines.append(f"- 结论：{market.get('regime', 'unknown')}")
         lines.append(f"- 建议总仓位：{int(market.get('position', 0.3) * 100)}%")
         lines.append(f"- 说明：{market.get('reason', '')}")
+        if algorithm_key == MULTI_TIMEFRAME_ALGORITHM_KEY:
+            etf_risk = market.get("etf_portfolio_risk", {}) if isinstance(market.get("etf_portfolio_risk"), dict) else {}
+            drawdown = _to_float(etf_risk.get("drawdown"))
+            drawdown_text = f"{drawdown:.2%}" if np.isfinite(drawdown) else "暂无"
+            lines.append(
+                f"- ETF持仓风险：{etf_risk.get('reason') or '未建立持仓风险状态'}"
+                f"（当前高水位加权回撤 {drawdown_text}）"
+            )
         lines.append(f"- 建议买入日期区间：{date_window['buy_start']} 至 {date_window['buy_end']}")
         lines.append(f"- 预计卖出日期区间：{date_window['sell_start']} 至 {date_window['sell_end']}")
         lines.append(f"- 信号时间有效期：{date_window['valid_from']} 至 {date_window['valid_until']}")
@@ -3043,7 +4276,7 @@ class QuantApp:
                 if not np.isfinite(_to_float(signal.base_score)) or _to_float(signal.base_score) == 0:
                     signal.base_score = round(float(_to_float(signal.score)), 2)
                 current_target = _to_float(signal.predicted_sell_price)
-                if signal.cycle_signal != "top" and (
+                if signal.cycle_signal != "top" and signal.trade_action not in {"reduce", "sell"} and (
                     not np.isfinite(current_target) or current_target <= _to_float(signal.entry_price)
                 ):
                     signal.predicted_sell_price = _forecast_sell_price(
@@ -3082,6 +4315,9 @@ class QuantApp:
                 return block
             for _, row in subset.iterrows():
                 is_cycle_top = bool(row.get("cycle_used", False)) and row.get("cycle_signal") == "top"
+                trade_action = str(row.get("trade_action") or "buy")
+                is_exit = trade_action == "sell"
+                is_reduce = trade_action == "reduce"
                 if is_cycle_top:
                     block.append(
                         f"- {row['symbol']} {row['name']} | {row['strategy_name']} | 分数 {row['score']} | 原始分 {row['base_score']} | 参考价 {row['entry_price']} | 建议减仓/卖出 {row['predicted_sell_price']} | 预警失效 {row['invalid_price']} | 建议新增仓位 0%"
@@ -3089,12 +4325,32 @@ class QuantApp:
                     block.append(
                         f"  - 日期：预警 {date_window['recommendation_date']} | 减仓观察 {date_window['buy_start']} 至 {date_window['buy_end']} | 风险观察 {date_window['sell_start']} 至 {date_window['sell_end']} | 有效 {date_window['valid_from']} 至 {date_window['valid_until']}"
                     )
+                elif is_exit:
+                    block.append(
+                        f"- {row['symbol']} {row['name']} | {row['strategy_name']} | 风险分 {row['score']} | 参考价 {row['entry_price']} | 建议卖出 {row['predicted_sell_price']} | 触发线 {row['stop_loss']} | 当前仓位 {float(row.get('current_weight_pct') or 0):.1%} | 目标仓位 0%"
+                    )
+                    block.append(
+                        f"  - 日期：风险确认 {date_window['recommendation_date']} | 处理 {date_window['buy_start']} 至 {date_window['buy_end']} | 有效 {date_window['valid_from']} 至 {date_window['valid_until']}"
+                    )
+                elif is_reduce:
+                    block.append(
+                        f"- {row['symbol']} {row['name']} | {row['strategy_name']} | 分数 {row['score']} | 参考价 {row['entry_price']} | 当前仓位 {float(row.get('current_weight_pct') or 0):.1%} | 目标仓位 {float(row.get('max_position_pct') or 0):.1%} | 动作 减仓"
+                    )
+                    block.append(
+                        f"  - 日期：推荐 {date_window['recommendation_date']} | 调整 {date_window['buy_start']} 至 {date_window['buy_end']} | 有效 {date_window['valid_from']} 至 {date_window['valid_until']}"
+                    )
                 else:
                     block.append(
                         f"- {row['symbol']} {row['name']} | {row['strategy_name']} | 分数 {row['score']} | 原始分 {row['base_score']} | 买入 {row['entry_price']} | 预测卖出 {row['predicted_sell_price']} | 失效 {row['invalid_price']} | 止损 {row['stop_loss']} | 仓位 {int(float(row['max_position_pct']) * 100)}%"
                     )
                     block.append(
                         f"  - 日期：推荐 {date_window['recommendation_date']} | 买入 {date_window['buy_start']} 至 {date_window['buy_end']} | 预计卖出 {date_window['sell_start']} 至 {date_window['sell_end']} | 有效 {date_window['valid_from']} 至 {date_window['valid_until']}"
+                    )
+                if trade_action in {"hold", "reduce", "sell"}:
+                    block.append(
+                        f"  - 真实持仓：买入日 {row.get('holding_entry_date') or '-'} | "
+                        f"已持有 {int(row.get('holding_trade_days') or 0)} 个交易日 | "
+                        f"持仓最高价 {display_metric(row.get('high_water_price'), 3)}"
                     )
                 block.append(
                     "  - 量能："
@@ -3149,6 +4405,28 @@ class QuantApp:
             lines.extend(render_block("中线周周期顶部风险", medium_top))
             lines.append("")
             lines.extend(render_block("长线大周期顶部风险", long_top))
+        elif algorithm_key == MULTI_TIMEFRAME_ALGORITHM_KEY:
+            stock = df[df["asset_type"] == "stock"]
+            etf = df[df["asset_type"] == "etf"]
+            if period == "daily":
+                lines.extend(render_block("个股今日执行清单", stock))
+                lines.append("")
+                lines.extend(render_block("ETF今日执行清单", etf))
+            elif period == "weekly":
+                lines.extend(render_block("个股下周目标持仓", stock))
+                lines.append("")
+                lines.extend(render_block("ETF下周轮动目标", etf))
+            else:
+                lines.extend(render_block("个股月度核心池", stock))
+                lines.append("")
+                lines.extend(render_block("ETF月度资产方向", etf))
+            lines.append("")
+            lines.append("## 多周期执行规则")
+            lines.append("- 月报负责核心池和长期资产方向；周报负责排名、相关性和目标持仓；日报只在回调企稳或温和突破后给出执行信号。")
+            lines.append("- 个股市场开关满足3项时可满额运行，满足2项时总风险仓位上限60%，不超过1项时暂停新增个股并切换ETF防守池。")
+            lines.append("- ETF的QDII溢价不超过1.5%才允许新买，超过3%生成退出动作；排名跌出前5、趋势失效或持仓高水位回撤8%同样退出。")
+            lines.append("- ETF换仓在无硬性退出时执行最短10个交易日和0.15个横截面标准差的分数差门槛；真实持仓高水位加权回撤6%减半，10%转货币ETF并冷静10个交易日。")
+            lines.append("- 持仓退出和组合回撤需要先在首页录入真实持仓、买入日期和持仓最高价；未录入时系统不会虚构持仓动作。")
         elif period == "daily":
             trigger = df[df["strategy_name"].isin(["daily_trigger", "trend_following"])]
             low_buy = df[df["strategy_name"].isin(["daily_low_buy", "mean_reversion"])]
@@ -3223,25 +4501,38 @@ class QuantApp:
         scope_key = _normalize_scope(scope)
         requested_algorithm_key, _ = self._algorithm_profile(algorithm)
         cycle_run = requested_algorithm_key == "cycle_turning"
+        multi_timeframe_run = requested_algorithm_key == MULTI_TIMEFRAME_ALGORITHM_KEY
         refresh_snapshot = period == "daily" and bool(self.data_cfg.get("force_refresh_daily", True))
-        if cycle_run:
+        if cycle_run or multi_timeframe_run:
             refresh_snapshot = True
         snapshot = {} if refresh_snapshot else self._load_snapshot(scope_key)
-        if snapshot and period == "daily" and not cycle_run:
+        if snapshot and period == "daily" and not cycle_run and not multi_timeframe_run:
             market = snapshot.get("market", {"regime": "unknown", "position": 0.3, "reason": "快照读取失败，采用防守仓位。"})
             signals = [SignalRow(**item) for item in snapshot.get("signals", [])]
             aux = snapshot.get("aux", {})
         else:
-            market = self._market_regime_for_period(period)
+            market_engine = "multi_timeframe" if multi_timeframe_run else "period_rules"
+            market_cache_key = (market_engine, str(period), scope_key)
+            if market_cache_key in self._report_market_cache:
+                market = dict(self._report_market_cache[market_cache_key])
+            else:
+                market = (
+                    self._multi_timeframe_market_regime(period, scope_key)
+                    if multi_timeframe_run
+                    else self._market_regime_for_period(period)
+                )
+                self._report_market_cache[market_cache_key] = dict(market)
             if cycle_run:
                 stock_signals, etf_signals = self._collect_cycle_signals(period, scope_key)
+            elif multi_timeframe_run:
+                stock_signals, etf_signals = self._collect_multi_timeframe_signals(period, scope_key, market)
             else:
                 # 三种报告统一使用周期化 V2 规则。历史盲测也调用同一评分器，确保生产、
                 # 回测和真实结果学习使用一致的基础候选定义。
                 stock_signals, etf_signals = self._collect_period_signals(period, scope_key)
             signals = etf_signals + stock_signals
             aux = self._load_aux_data()
-            if period == "daily" and not cycle_run:
+            if period == "daily" and not cycle_run and not multi_timeframe_run:
                 self._save_snapshot(market, signals, aux, scope_key)
         base_signals = sorted(signals, key=lambda x: x.score, reverse=True)
         # 保持三参数调用兼容，便于旧脚本和测试继续替换该方法；市场状态通过

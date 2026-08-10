@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from scripts import dashboard_server
+from scripts import update_all_data as update_all_data_script
 from scripts.migrate_platform_brand import migrate_platform_brand
 from scripts.update_universe_lists import preserve_manual_rows, update_stocks
 from src.backtest_engine import (
@@ -45,6 +46,14 @@ from src.ml_engine import (
     validate_ml_training_config,
 )
 from src.model_governance import evaluate_challenger_promotion, model_governance_payload
+from src.multi_timeframe_strategy import (
+    load_fundamentals,
+    merged_config as multi_timeframe_config,
+    rank_etf_records,
+    rank_stock_records,
+    select_etfs,
+    stock_entry_mask,
+)
 from src.portfolio_engine import (
     build_executable_portfolio,
     delete_portfolio_holding,
@@ -88,6 +97,503 @@ def test_machine_learning_algorithms_are_registered_and_rule_algorithms_are_upgr
     assert profiles["balanced"]["version"] == "3.3"
     assert profiles["ml_random_forest"]["ml_required"] is True
     assert profiles["ml_extra_trees"]["ml_required"] is True
+
+
+def test_multi_timeframe_rotation_is_registered_for_all_report_periods(tmp_path):
+    catalog = QuantApp().recommendation_algorithm_catalog()
+    rows = {row["key"]: row for row in catalog["algorithms"]}
+    strategy = rows["multi_timeframe_rotation"]
+    assert strategy["label"] == "多周期质量趋势轮动"
+    assert strategy["parameters"]["signal_engine"] == "multi_timeframe_rotation_v4"
+    assert strategy["version"] == "1.3"
+    assert strategy["parameters"]["direct_market_sizing"] is True
+    assert strategy["parameters"]["production_gate"]["min_win_rate"] == 65.0
+
+    gated = dashboard_server.algorithm_catalog_payload(root=tmp_path)
+    gated_strategy = next(row for row in gated["algorithms"] if row["key"] == "multi_timeframe_rotation")
+    assert gated_strategy["available_periods"] == ["daily", "weekly", "monthly"]
+    assert gated_strategy["period_availability"]["daily"]["status"] == "provisional_unvalidated"
+    assert gated_strategy["production_ready"] is False
+    assert gated_strategy["production_readiness"]["status"] == "target_not_met"
+
+
+def test_multi_timeframe_blind_gate_feeds_batch_report_jobs(tmp_path):
+    experiment_dir = tmp_path / "data" / "historical_experiments" / "walk_test"
+    experiment_dir.mkdir(parents=True)
+    period_rows = [
+        {
+            "algorithm_key": "multi_timeframe_rotation",
+            "algorithm_version": "1.3",
+            "period": "daily",
+            "evaluated_count": 134,
+            "sample_sufficient": True,
+            "avg_return_pct": -0.9541,
+            "median_return_pct": -1.0408,
+            "win_rate": 33.58,
+            "profit_factor": 0.6588,
+            "avg_max_drawdown_pct": -4.2546,
+        },
+        {
+            "algorithm_key": "multi_timeframe_rotation",
+            "algorithm_version": "1.3",
+            "period": "weekly",
+            "evaluated_count": 503,
+            "sample_sufficient": True,
+            "avg_return_pct": 0.7854,
+            "median_return_pct": -3.0644,
+            "win_rate": 38.37,
+            "profit_factor": 1.2259,
+            "avg_max_drawdown_pct": -5.3015,
+        },
+        {
+            "algorithm_key": "multi_timeframe_rotation",
+            "algorithm_version": "1.3",
+            "period": "monthly",
+            "evaluated_count": 1518,
+            "sample_sufficient": True,
+            "avg_return_pct": 1.5109,
+            "median_return_pct": -6.4266,
+            "win_rate": 28.26,
+            "profit_factor": 1.3219,
+            "avg_max_drawdown_pct": -6.4602,
+        },
+    ]
+    (experiment_dir / "summary.json").write_text(json.dumps({
+        "status": "complete",
+        "experiment_id": "walk_test",
+        "period_ranking": period_rows,
+    }), encoding="utf-8")
+
+    catalog = dashboard_server.algorithm_catalog_payload(root=tmp_path)
+    strategy = next(row for row in catalog["algorithms"] if row["key"] == "multi_timeframe_rotation")
+    assert strategy["available_periods"] == ["daily", "weekly", "monthly"]
+    assert strategy["period_availability"]["daily"]["status"] == "explicitly_enabled"
+    assert strategy["period_availability"]["weekly"]["status"] == "historical_passed"
+    assert strategy["period_availability"]["monthly"]["status"] == "historical_passed"
+    assert strategy["production_ready"] is False
+    assert strategy["production_readiness"]["status"] == "target_not_met"
+    assert any("胜率" in reason for reason in strategy["production_readiness"]["failures"])
+
+    jobs, skipped = dashboard_server.all_report_jobs(root=tmp_path)
+    strategy_jobs = [row for row in jobs if row["algorithm"] == "multi_timeframe_rotation"]
+    strategy_skipped = [row for row in skipped if row["algorithm"] == "multi_timeframe_rotation"]
+    assert [(row["period"], row["scope"]) for row in strategy_jobs] == [
+        ("daily", "all"),
+        ("weekly", "all"),
+        ("monthly", "all"),
+    ]
+    assert strategy_skipped == []
+    html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
+    assert "可生成·未达实盘门槛" in html
+
+
+def test_multi_timeframe_gate_aggregates_unique_same_version_experiments(tmp_path):
+    base = tmp_path / "data" / "historical_experiments"
+    for experiment_number in (1, 2):
+        experiment_id = f"walk_aggregate_{experiment_number}"
+        directory = base / experiment_id
+        directory.mkdir(parents=True)
+        (directory / "summary.json").write_text(json.dumps({
+            "status": "complete",
+            "experiment_id": experiment_id,
+            "period_ranking": [{
+                "algorithm_key": "multi_timeframe_rotation",
+                "algorithm_version": "1.3",
+                "period": "daily",
+                "evaluated_count": 60,
+                "sample_sufficient": True,
+                "avg_return_pct": -1.0,
+                "profit_factor": 0.5,
+            }],
+        }), encoding="utf-8")
+        rows = []
+        for index in range(60):
+            positive = index < 40
+            rows.append({
+                "cutoff_date": f"202{experiment_number}-{index // 28 + 1:02d}-{index % 28 + 1:02d}",
+                "period": "daily",
+                "algorithm_key": "multi_timeframe_rotation",
+                "algorithm_version": "1.3",
+                "symbol": f"{experiment_number}{index:05d}.SZ",
+                "asset_type": "stock",
+                "strategy_name": "mtf_stock_daily_setup",
+                "signal_type": "个股今日可买·回调企稳",
+                "outcome_status": "evaluated",
+                "return_pct": 1.0 if positive else -1.0,
+                "max_gain_pct": 1.5 if positive else 0.2,
+                "max_drawdown_pct": -0.3 if positive else -1.2,
+            })
+        pd.DataFrame(rows).to_csv(directory / "trade_results.csv", index=False, encoding="utf-8-sig")
+
+    catalog = dashboard_server.algorithm_catalog_payload(root=tmp_path)
+    strategy = next(row for row in catalog["algorithms"] if row["key"] == "multi_timeframe_rotation")
+    daily = strategy["period_availability"]["daily"]
+    assert daily["status"] == "historical_passed"
+    assert daily["evidence"]["evaluated_count"] == 120
+    assert daily["evidence"]["experiment_count"] == 2
+    assert daily["evidence"]["profit_factor"] == 2.0
+
+
+def test_multi_timeframe_positive_but_small_sample_remains_research_available(tmp_path):
+    directory = tmp_path / "data" / "historical_experiments" / "walk_small_positive"
+    directory.mkdir(parents=True)
+    (directory / "summary.json").write_text(json.dumps({
+        "status": "complete",
+        "experiment_id": "walk_small_positive",
+        "period_ranking": [{
+            "algorithm_key": "multi_timeframe_rotation",
+            "algorithm_version": "1.3",
+            "period": "daily",
+            "evaluated_count": 81,
+            "sample_sufficient": True,
+            "win_rate": 59.26,
+            "avg_return_pct": 0.1403,
+            "median_return_pct": 0.3688,
+            "profit_factor": 1.1493,
+            "avg_max_drawdown_pct": -1.6469,
+        }],
+    }), encoding="utf-8")
+
+    catalog = dashboard_server.algorithm_catalog_payload(root=tmp_path)
+    strategy = next(row for row in catalog["algorithms"] if row["key"] == "multi_timeframe_rotation")
+    daily = strategy["period_availability"]["daily"]
+    assert daily["enabled"] is True
+    assert daily["status"] == "provisional_insufficient_samples"
+    assert strategy["production_ready"] is False
+
+    jobs, _ = dashboard_server.all_report_jobs(root=tmp_path)
+    assert any(row["algorithm"] == "multi_timeframe_rotation" and row["period"] == "daily" for row in jobs)
+
+
+def test_multi_timeframe_stock_ranking_combines_quality_momentum_risk_and_value():
+    dates = pd.bdate_range("2025-01-02", periods=280)
+
+    def history(multiplier: float) -> pd.DataFrame:
+        close = pd.Series(10 + np.arange(len(dates)) * multiplier + np.sin(np.arange(len(dates)) / 9) * 0.08)
+        return pd.DataFrame({
+            "trade_date": dates,
+            "open": close * 0.998,
+            "high": close * 1.012,
+            "low": close * 0.988,
+            "close": close,
+            "volume": 20_000_000,
+            "amount": 220_000_000,
+        })
+
+    ranked = rank_stock_records([
+        {
+            "symbol": "600001.SH", "name": "高质量", "industry": "测试行业", "history": history(0.035),
+            "roe": 18, "operating_cashflow_per_share": 1.8, "gross_margin": 42,
+            "revenue_growth": 20, "profit_growth": 25, "pe_ttm": 18, "pb": 2.2,
+        },
+        {
+            "symbol": "600002.SH", "name": "低质量", "industry": "测试行业", "history": history(0.018),
+            "roe": 5, "operating_cashflow_per_share": 0.2, "gross_margin": 15,
+            "revenue_growth": -5, "profit_growth": -10, "pe_ttm": 65, "pb": 7.5,
+        },
+    ])
+    assert ranked.iloc[0]["symbol"] == "600001.SH"
+    assert ranked.iloc[0]["composite_score"] > ranked.iloc[1]["composite_score"]
+    assert ranked["trend_qualified"].all()
+
+
+def test_multi_timeframe_stock_period_filters_and_trade_parameters():
+    config = multi_timeframe_config({})
+    frame = pd.DataFrame([
+        {"ret5": 0.005, "ret60": 0.20, "ret120": 0.35, "r2_60": 0.70},
+        {"ret5": 0.02, "ret60": 0.20, "ret120": 0.35, "r2_60": 0.70},
+        {"ret5": 0.00, "ret60": 0.50, "ret120": 0.35, "r2_60": 0.70},
+        {"ret5": 0.00, "ret60": 0.20, "ret120": 0.70, "r2_60": 0.70},
+        {"ret5": 0.00, "ret60": 0.20, "ret120": 0.35, "r2_60": 0.40},
+    ])
+    stock_config = config["stock"]
+    assert stock_entry_mask(frame, "daily", stock_config).tolist() == [True, False, False, False, False]
+    assert stock_entry_mask(frame, "weekly", stock_config).tolist() == [True, True, False, False, True]
+    assert stock_entry_mask(frame, "monthly", stock_config).tolist() == [True, True, False, False, True]
+    assert stock_config["minimum_composite_score"] == {"daily": 69.5, "weekly": 69.5, "monthly": 70.0}
+    assert stock_config["profit_target_pct"] == {"daily": 0.03, "weekly": 0.05, "monthly": 0.03}
+    assert stock_config["stop_loss_pct_by_period"] == {"daily": 0.05, "weekly": 0.07, "monthly": 0.07}
+
+
+def test_multi_timeframe_stock_filter_does_not_backfill_lower_ranked_names():
+    config = multi_timeframe_config({})["stock"]
+    config["weekly_target_size"] = 2
+    frame = pd.DataFrame([
+        {"symbol": "600001.SH", "composite_score": 90.0, "trend_qualified": True,
+         "ret60": 0.60, "ret120": 0.35, "ret5": 0.0, "r2_60": 0.8},
+        {"symbol": "600002.SH", "composite_score": 85.0, "trend_qualified": True,
+         "ret60": 0.20, "ret120": 0.35, "ret5": 0.0, "r2_60": 0.8},
+        {"symbol": "600003.SH", "composite_score": 80.0, "trend_qualified": True,
+         "ret60": 0.20, "ret120": 0.35, "ret5": 0.0, "r2_60": 0.8},
+    ])
+    selected = QuantApp._ranked_stock_targets(frame, "weekly", config, held=set())
+    assert selected["symbol"].tolist() == ["600002.SH"]
+
+    held = QuantApp._ranked_stock_targets(frame, "weekly", config, held={"600001.SH"})
+    assert held["symbol"].tolist() == ["600001.SH", "600002.SH"]
+
+
+def test_multi_timeframe_etf_period_entry_qualifications():
+    base = {
+        "close": 1.20, "ma20": 1.18, "ma100": 1.10, "ma200": 1.00,
+        "ret5": 0.005, "ret20": 0.03, "ret60": 0.12, "ret120": 0.20, "ret250": 0.25,
+        "slope25": 0.002, "slope120": 0.001, "trend25": 0.002,
+        "trend60": 0.0015, "trend120": 0.001, "volatility60": 0.01,
+        "volatility_percentile": 0.50, "ma20_atr": 0.80, "premium_pct": 0.0,
+        "returns60": pd.Series(np.linspace(-0.01, 0.01, 60)),
+    }
+    records = [
+        {"symbol": "510300.SH", "name": "合格ETF", "metrics": dict(base)},
+        {"symbol": "510500.SH", "name": "日报追涨", "metrics": {**base, "ret5": 0.02}},
+        {"symbol": "159915.SZ", "name": "周报弱趋势", "metrics": {**base, "ret120": 0.08}},
+        {"symbol": "518880.SH", "name": "月报高波动", "metrics": {**base, "volatility60": 0.014}},
+    ]
+    ranked = rank_etf_records(records)
+    rows = ranked.set_index("symbol")
+    assert bool(rows.loc["510300.SH", "daily_entry_qualified"])
+    assert bool(rows.loc["510300.SH", "weekly_entry_qualified"])
+    assert bool(rows.loc["510300.SH", "monthly_entry_qualified"])
+    assert not bool(rows.loc["510500.SH", "daily_entry_qualified"])
+    assert not bool(rows.loc["159915.SZ", "weekly_entry_qualified"])
+    assert not bool(rows.loc["518880.SH", "monthly_entry_qualified"])
+    etf_config = multi_timeframe_config({})["etf"]
+    assert etf_config["profit_target_pct"]["daily"] == 0.02
+    assert etf_config["entry_filters"]["daily"]["max_volatility60"] == 0.012
+    assert etf_config["entry_filters"]["daily"]["min_composite_score"] == 55.0
+
+
+def test_multi_timeframe_etf_selection_respects_premium_and_correlation():
+    returns_a = pd.Series(np.linspace(-0.01, 0.012, 60))
+    returns_b = returns_a * 0.98
+    returns_c = pd.Series(np.sin(np.arange(60)) * 0.008)
+    frame = pd.DataFrame([
+        {
+            "symbol": "513100.SH", "is_defensive": False, "monthly_qualified": True,
+            "weekly_qualified": True, "premium_buy_allowed": False, "composite_score": 99,
+            "rank": 1, "returns60": returns_a,
+        },
+        {
+            "symbol": "510300.SH", "is_defensive": False, "monthly_qualified": True,
+            "weekly_qualified": True, "premium_buy_allowed": True, "composite_score": 90,
+            "rank": 2, "returns60": returns_a,
+        },
+        {
+            "symbol": "510500.SH", "is_defensive": False, "monthly_qualified": True,
+            "weekly_qualified": True, "premium_buy_allowed": True, "composite_score": 88,
+            "rank": 3, "returns60": returns_b,
+        },
+        {
+            "symbol": "518880.SH", "is_defensive": True, "monthly_qualified": True,
+            "weekly_qualified": True, "premium_buy_allowed": True, "composite_score": 80,
+            "rank": 4, "returns60": returns_c,
+        },
+        {
+            "symbol": "159915.SZ", "is_defensive": False, "monthly_qualified": True,
+            "weekly_qualified": True, "premium_buy_allowed": True, "composite_score": 82,
+            "rank": 5, "returns60": returns_c,
+        },
+    ])
+    selected = select_etfs(frame, "weekly")
+    assert "513100.SH" not in set(selected["symbol"])
+    assert set(selected["symbol"]) == {"510300.SH", "159915.SZ"}
+
+    defensive = select_etfs(frame, "weekly", force_defensive=True)
+    assert defensive.iloc[0]["symbol"] == "518880.SH"
+
+
+def test_multi_timeframe_etf_rotation_enforces_minimum_hold_and_score_gap():
+    returns = pd.Series(np.sin(np.arange(60)) * 0.005)
+    frame = pd.DataFrame([
+        {"symbol": "510300.SH", "is_defensive": False, "monthly_qualified": True, "weekly_qualified": True,
+         "premium_buy_allowed": True, "composite_score": 90.0, "rank": 1, "returns60": returns},
+        {"symbol": "510500.SH", "is_defensive": False, "monthly_qualified": True, "weekly_qualified": True,
+         "premium_buy_allowed": True, "composite_score": 89.0, "rank": 5, "returns60": returns},
+        {"symbol": "159915.SZ", "is_defensive": False, "monthly_qualified": True, "weekly_qualified": True,
+         "premium_buy_allowed": True, "composite_score": 50.0, "rank": 6, "returns60": returns},
+    ])
+    config = {"etf": {"maximum_assets": 1, "minimum_hold_days": 10, "replacement_score_gap": 0.15}}
+
+    minimum_hold = select_etfs(
+        frame, "weekly", config, held_symbols={"510500.SH"},
+        holding_states={"510500": {"holding_trade_days": 5}},
+    )
+    assert minimum_hold.iloc[0]["symbol"] == "510500.SH"
+
+    insufficient_gap = select_etfs(
+        frame, "weekly", config, held_symbols={"510500.SH"},
+        holding_states={"510500": {"holding_trade_days": 20}},
+    )
+    assert insufficient_gap.iloc[0]["symbol"] == "510500.SH"
+
+    stronger = frame.copy()
+    stronger.loc[stronger["symbol"] == "510300.SH", "composite_score"] = 130.0
+    replacement = select_etfs(
+        stronger, "weekly", config, held_symbols={"510500.SH"},
+        holding_states={"510500": {"holding_trade_days": 20}},
+    )
+    assert replacement.iloc[0]["symbol"] == "510300.SH"
+
+
+def test_multi_timeframe_fundamentals_require_known_past_announcement_date(tmp_path):
+    cache = tmp_path / "data" / "cache" / "fundamentals"
+    cache.mkdir(parents=True)
+    pd.DataFrame([
+        {"股票代码": "600001", "报告期": 20260331, "最新公告日期": "2026-06-01", "净资产收益率": 20},
+        {"股票代码": "600002", "报告期": 20260331, "最新公告日期": "", "净资产收益率": 18},
+        {"股票代码": "600003", "报告期": 20260331, "最新公告日期": "2026-04-30", "净资产收益率": 16},
+    ]).to_csv(cache / "stock_yjbb_20260331.csv", index=False)
+    rows = load_fundamentals(tmp_path, dt.date(2026, 5, 15))
+    assert set(rows) == {"600003"}
+    assert rows["600003"]["fundamental_report_period"] == "20260331"
+
+
+def test_multi_timeframe_real_holdings_generate_trailing_and_premium_exits(tmp_path):
+    app = QuantApp()
+    app.db_path = tmp_path / "quant.sqlite"
+    config = multi_timeframe_config({})
+    stock_state = {
+        "symbol": "600001.SH", "name": "测试股", "trade_date": "2026-08-07", "close": 94.0,
+        "rank": 1, "atr14": 5.0, "ma60": 92.0, "below_ma60_two_days": False,
+        "trend_qualified": True, "average_cost": 100.0, "high_water_price": 110.0,
+        "holding_trade_days": 12, "current_weight_pct": 0.08, "composite_score": 80.0,
+    }
+    app._multi_timeframe_holding_states = lambda asset_type, ranked: (
+        {"600001": stock_state} if asset_type == "stock" else {}
+    )
+    stock_signals = app._multi_timeframe_stock_signals(
+        "daily", {"config": config, "stock_ranked": pd.DataFrame([stock_state])},
+        {"stock_position": 0.0},
+    )
+    assert stock_signals[0].trade_action == "sell"
+    assert "3ATR" in stock_signals[0].reason
+
+    returns = pd.Series(np.sin(np.arange(60)) * 0.005)
+    etf_state = {
+        "symbol": "513100.SH", "name": "纳指ETF", "trade_date": "2026-08-07", "close": 1.2,
+        "rank": 1, "is_defensive": False, "weekly_qualified": True, "monthly_qualified": True,
+        "premium_pct": 3.6, "premium_buy_allowed": False, "high_water_price": 1.2,
+        "holding_trade_days": 20, "current_weight_pct": 0.4, "composite_score": 95.0,
+        "monthly_score": 90.0, "weekly_score": 98.0, "ma100": 1.1, "ma20": 1.18,
+        "ret5": 0.01, "ma20_atr": 0.5, "atr14": 0.03, "prior_high20": 1.22,
+        "returns60": returns,
+    }
+    cash = {
+        "symbol": "511880.SH", "name": "货币ETF", "trade_date": "2026-08-07", "close": 100.0,
+        "rank": 2, "is_defensive": True, "weekly_qualified": True, "monthly_qualified": True,
+        "premium_pct": np.nan, "premium_buy_allowed": True, "composite_score": 70.0,
+        "monthly_score": 65.0, "weekly_score": 75.0, "ma100": 99.8, "ma20": 99.9,
+        "ret5": 0.001, "ma20_atr": 0.2, "atr14": 0.02, "prior_high20": 100.0,
+        "returns60": returns,
+    }
+    app._multi_timeframe_holding_states = lambda asset_type, ranked: (
+        {"513100": etf_state} if asset_type == "etf" else {}
+    )
+    etf_signals = app._multi_timeframe_etf_signals(
+        "weekly", {"config": config, "etf_ranked": pd.DataFrame([etf_state, cash])},
+        {"force_defensive_etf": False, "etf_portfolio_risk": {"weight_scale": 1.0}},
+    )
+    exit_signal = next(signal for signal in etf_signals if signal.symbol == "513100.SH")
+    assert exit_signal.trade_action == "sell"
+    assert "3.60%" in exit_signal.reason
+
+
+def test_multi_timeframe_cash_etf_is_skipped_intraperiod_unless_forced():
+    app = QuantApp()
+    config = multi_timeframe_config({})
+    returns = pd.Series(np.linspace(-0.001, 0.001, 60))
+    cash = {
+        "symbol": "511880.SH", "name": "货币ETF", "trade_date": "2026-08-07",
+        "close": 100.0, "ma20": 99.99, "ma100": 99.9, "ma200": 99.8,
+        "rank": 1, "is_defensive": True, "daily_entry_qualified": True,
+        "weekly_entry_qualified": True, "monthly_entry_qualified": True,
+        "weekly_qualified": True, "monthly_qualified": True,
+        "premium_pct": np.nan, "premium_buy_allowed": True,
+        "composite_score": 60.0, "monthly_score": 58.0, "weekly_score": 62.0,
+        "ret5": 0.001, "ma20_atr": 0.2, "atr14": 0.02, "prior_high20": 100.0,
+        "volatility60": 0.001, "returns60": returns,
+    }
+    bundle = {"config": config, "etf_ranked": pd.DataFrame([cash])}
+    normal_market = {"force_defensive_etf": False, "etf_portfolio_risk": {"weight_scale": 1.0}}
+    assert app._multi_timeframe_etf_signals("daily", bundle, normal_market, held_symbols=set()) == []
+    assert app._multi_timeframe_etf_signals("weekly", bundle, normal_market, held_symbols=set()) == []
+    monthly = app._multi_timeframe_etf_signals("monthly", bundle, normal_market, held_symbols=set())
+    assert [signal.symbol for signal in monthly] == ["511880.SH"]
+
+    forced = app._multi_timeframe_etf_signals(
+        "daily",
+        bundle,
+        {"etf_force_cash": True, "etf_portfolio_risk": {"weight_scale": 0.0}},
+        held_symbols=set(),
+    )
+    assert [signal.symbol for signal in forced] == ["511880.SH"]
+    assert forced[0].signal_type == "ETF今日现金管理"
+
+
+def test_multi_timeframe_daily_etf_execution_requires_low_volatility_and_score():
+    app = QuantApp()
+    config = multi_timeframe_config({})
+    returns = pd.Series(np.linspace(-0.01, 0.01, 60))
+    base = {
+        "symbol": "510300.SH", "name": "沪深300ETF", "trade_date": "2026-08-07",
+        "close": 1.20, "ma20": 1.18, "ma100": 1.10, "rank": 1,
+        "is_defensive": False, "daily_entry_qualified": True,
+        "weekly_entry_qualified": True, "monthly_entry_qualified": True,
+        "weekly_qualified": True, "monthly_qualified": True,
+        "premium_pct": 0.0, "premium_buy_allowed": True,
+        "composite_score": 60.0, "monthly_score": 58.0, "weekly_score": 62.0,
+        "ret5": 0.0, "ma20_atr": 0.5, "atr14": 0.03, "prior_high20": 1.22,
+        "volatility60": 0.011, "returns60": returns,
+    }
+    market = {"force_defensive_etf": False, "etf_portfolio_risk": {"weight_scale": 1.0}}
+
+    accepted = app._multi_timeframe_etf_signals(
+        "daily", {"config": config, "etf_ranked": pd.DataFrame([base])}, market, held_symbols=set(),
+    )
+    assert len(accepted) == 1
+    assert accepted[0].predicted_sell_price == 1.224
+
+    high_volatility = {**base, "volatility60": 0.013}
+    assert app._multi_timeframe_etf_signals(
+        "daily", {"config": config, "etf_ranked": pd.DataFrame([high_volatility])}, market,
+        held_symbols=set(),
+    ) == []
+
+    low_score = {**base, "composite_score": 54.9}
+    assert app._multi_timeframe_etf_signals(
+        "daily", {"config": config, "etf_ranked": pd.DataFrame([low_score])}, market,
+        held_symbols=set(),
+    ) == []
+
+
+def test_multi_timeframe_etf_portfolio_drawdown_persists_cooldown(tmp_path):
+    app = QuantApp()
+    app.db_path = tmp_path / "quant.sqlite"
+    config = multi_timeframe_config({})
+    bundle = {"config": config, "etf_ranked": pd.DataFrame()}
+    reduce_state = {
+        "510300": {"current_weight_pct": 0.5, "close": 93.0, "high_water_price": 100.0,
+                   "latest_trade_date": "2026-08-07"},
+    }
+    reduced = app._multi_timeframe_etf_portfolio_risk(bundle, reduce_state)
+    assert reduced["mode"] == "reduce"
+    assert reduced["weight_scale"] == 0.5
+
+    cash_state = {
+        "510300": {"current_weight_pct": 0.5, "close": 89.0, "high_water_price": 100.0,
+                   "latest_trade_date": "2026-08-07"},
+    }
+    stopped = app._multi_timeframe_etf_portfolio_risk(bundle, cash_state)
+    assert stopped["force_cash"] is True
+    assert stopped["cooldown_remaining_days"] == 10
+
+    app._multi_timeframe_trading_days_elapsed = lambda start, end: 1
+    recovered_state = {
+        "510300": {"current_weight_pct": 0.5, "close": 100.0, "high_water_price": 100.0,
+                   "latest_trade_date": "2026-08-10"},
+    }
+    cooling = app._multi_timeframe_etf_portfolio_risk(bundle, recovered_state)
+    assert cooling["force_cash"] is True
+    assert cooling["cooldown_remaining_days"] == 9
 
 
 def test_machine_learning_features_do_not_change_when_future_rows_change():
@@ -506,7 +1012,13 @@ def test_run_all_reports_button_and_batch_generation(monkeypatch):
     monkeypatch.setattr(dashboard_server, "record_task_event", lambda payload, db_path=None: events.append(payload) or {"ok": True})
     monkeypatch.setattr(dashboard_server, "sync_report_files", lambda *args, **kwargs: {"ok": True})
 
+    prepared = []
+
     class FakeApp:
+        def prepare_report_batch(self, jobs):
+            prepared.append(list(jobs))
+            return {"requested": len(jobs), "loaded": len(jobs)}
+
         def run(self, period, scope="all", algorithm=None):
             return dashboard_server.ROOT / "data" / "reports" / period / f"{scope}_{algorithm}.md"
 
@@ -524,8 +1036,103 @@ def test_run_all_reports_button_and_batch_generation(monkeypatch):
     assert result["ok"] is True
     assert result["generated"] == 2
     assert result["skipped"] == 1
+    assert len(prepared) == 1
+    assert result["preparation"]["loaded"] == 2
     assert events[0]["action"] == "begin"
     assert events[-1]["action"] == "complete"
+
+
+def test_fresh_aux_cache_skips_network_and_is_reused(monkeypatch):
+    app = QuantApp()
+    app.force_data_refresh = False
+    frames = {
+        "lhb": pd.DataFrame({"value": [1]}),
+        "margin": pd.DataFrame({"value": [2]}),
+        "announcements": pd.DataFrame({"value": [3]}),
+        "northbound": pd.DataFrame({"value": [4]}),
+    }
+    monkeypatch.setattr(app, "_read_cache", lambda category, *_args, **_kwargs: frames[category])
+    monkeypatch.setattr(app, "_load_akshare", lambda: (_ for _ in ()).throw(AssertionError("network should not be used")))
+
+    first = app._load_aux_data()
+    second = app._load_aux_data()
+
+    assert first is second
+    assert {key: len(value) for key, value in first.items()} == {key: 1 for key in frames}
+
+
+def test_period_signal_candidates_are_reused(monkeypatch):
+    app = QuantApp()
+    universe = pd.DataFrame([{"symbol": "000001.SZ", "name": "测试股票"}])
+    monkeypatch.setattr(app, "_stock_universe_for_scope", lambda _scope: universe)
+    monkeypatch.setattr(app, "_etf_universe", lambda: pd.DataFrame(columns=["symbol", "name"]))
+    monkeypatch.setattr(app, "_get_stock_hist", lambda _symbol: pd.DataFrame({"trade_date": [dt.date(2026, 8, 7)], "close": [10.0]}))
+    calls = []
+
+    def fake_score(symbol, name, _hist, period):
+        calls.append((symbol, period))
+        return [SignalRow(
+            symbol=symbol,
+            name=name,
+            asset_type="stock",
+            strategy_name="weekly_trend_continuation",
+            signal_type="test",
+            score=80,
+            entry_price=10,
+            invalid_price=9,
+            stop_loss=9,
+            take_profit_rule="test",
+            max_position_pct=0.1,
+            reason="test",
+            risk_note="test",
+            predicted_sell_price=12,
+        )]
+
+    monkeypatch.setattr(app, "_score_stock_for_period", fake_score)
+    first, _ = app._collect_period_signals("weekly", "all")
+    second, _ = app._collect_period_signals("weekly", "all")
+
+    assert calls == [("000001.SZ", "weekly")]
+    assert first[0] == second[0]
+    assert first[0] is not second[0]
+
+
+def test_history_table_sync_updates_only_recent_rows(tmp_path):
+    folder = tmp_path / "stock_hist"
+    folder.mkdir()
+    first_path = folder / "000001_SZ.csv"
+    second_path = folder / "600000_SH.csv"
+    columns = ["trade_date", "open", "high", "low", "close", "volume", "amount", "turnover_rate"]
+    pd.DataFrame([
+        ["2026-08-06", 10, 11, 9, 10.5, 100, 1000, 1.0],
+        ["2026-08-07", 10.5, 12, 10, 11.5, 120, 1300, 1.1],
+    ], columns=columns).to_csv(first_path, index=False)
+    pd.DataFrame([
+        ["2026-08-06", 20, 21, 19, 20.5, 200, 2000, 1.0],
+        ["2026-08-07", 20.5, 22, 20, 21.5, 220, 2300, 1.1],
+    ], columns=columns).to_csv(second_path, index=False)
+
+    db_path = tmp_path / "quant.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        assert update_all_data_script.sync_history_table(conn, "stock_hist", folder, overlap_days=2) == 4
+
+    pd.DataFrame([
+        ["2026-08-06", 10, 11, 9, 10.5, 100, 1000, 1.0],
+        ["2026-08-07", 10.5, 12, 10, 11.6, 120, 1300, 1.1],
+        ["2026-08-10", 11.6, 12.5, 11.4, 12.0, 150, 1800, 1.2],
+    ], columns=columns).to_csv(first_path, index=False)
+
+    with sqlite3.connect(db_path) as conn:
+        assert update_all_data_script.sync_history_table(conn, "stock_hist", folder, overlap_days=2) == 5
+        rows = conn.execute(
+            "SELECT symbol, trade_date, close FROM stock_hist ORDER BY symbol, trade_date"
+        ).fetchall()
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(stock_hist)")}
+
+    assert rows[-1] == ("600000.SH", "2026-08-07", 21.5)
+    assert ("000001.SZ", "2026-08-07", 11.6) in rows
+    assert ("000001.SZ", "2026-08-10", 12.0) in rows
+    assert "idx_stock_hist_symbol_trade_date" in indexes
 
 
 def test_task_history_persists_duration_and_failure_step(tmp_path):
@@ -696,6 +1303,45 @@ def test_update_stocks_falls_back_when_eastmoney_spot_fails(tmp_path):
     assert len(out) == 3
     assert (tmp_path / "lists" / "stocks.csv").exists()
     assert set(out["name"]) == {"测试A", "测试B", "测试C"}
+
+
+def test_update_stocks_uses_tencent_market_caps_and_preserves_them_on_later_fallback(tmp_path):
+    class TencentAk:
+        def stock_zh_a_spot_em(self):
+            raise RuntimeError("eastmoney blocked")
+
+        def stock_zh_a_spot_tx(self):
+            return pd.DataFrame({
+                "code": ["sh600001", "sz000001"],
+                "name": ["测试A", "测试B"],
+                "zsz": [1200.0, 800.0],
+                "ltsz": [900.0, 600.0],
+                "turnover": [12345.0, 23456.0],
+                "zxj": [10.5, 11.2],
+                "zdf": [1.2, -0.4],
+                "pe_ttm": [12.0, 15.0],
+                "pn": [1.1, 1.3],
+            })
+
+    first = update_stocks(TencentAk(), root=tmp_path)
+    assert first["market_cap"].tolist() == [120_000_000_000.0, 80_000_000_000.0]
+    assert first["float_market_cap"].tolist() == [90_000_000_000.0, 60_000_000_000.0]
+
+    class NameOnlyAk:
+        def stock_zh_a_spot_em(self):
+            raise RuntimeError("eastmoney blocked")
+
+        def stock_zh_a_spot_tx(self):
+            raise RuntimeError("tencent blocked")
+
+        def stock_zh_a_spot(self):
+            raise RuntimeError("sina blocked")
+
+        def stock_info_a_code_name(self):
+            return pd.DataFrame({"代码": ["600001", "000001"], "名称": ["测试A", "测试B"]})
+
+    second = update_stocks(NameOnlyAk(), root=tmp_path)
+    assert second["market_cap"].tolist() == [120_000_000_000.0, 80_000_000_000.0]
 
 
 def test_current_pool_uses_full_csv_lists_without_legacy_inline_seeds():
@@ -1256,6 +1902,42 @@ def test_scheduled_data_update_runs_once_per_schedule_key(tmp_path):
     assert first["ok"] is True
     assert second["skipped"] is True
     assert len(calls) == 1
+
+
+def test_scheduled_full_update_triggers_all_available_reports(monkeypatch, tmp_path):
+    db_path = tmp_path / "quant.sqlite"
+    report_calls = []
+
+    monkeypatch.setattr(dashboard_server, "ROOT", tmp_path)
+    monkeypatch.setattr(dashboard_server, "DB_PATH", db_path)
+    monkeypatch.setattr(
+        dashboard_server.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout="scheduled update complete"),
+    )
+    monkeypatch.setattr(
+        dashboard_server,
+        "update_portfolio_validation",
+        lambda *_args, **_kwargs: {"ok": True},
+    )
+
+    def fake_generate_all_reports(**kwargs):
+        report_calls.append(kwargs)
+        return {"ok": True, "generated": 2, "failed": 0, "skipped": 1}
+
+    monkeypatch.setattr(dashboard_server, "generate_all_reports", fake_generate_all_reports)
+
+    result = dashboard_server.execute_data_update(
+        "update_all_data",
+        "scheduled@15:40",
+        schedule_key="2026-08-09@15:40",
+    )
+
+    assert result["ok"] is True
+    assert result["auto_reports"]["generated"] == 2
+    assert len(report_calls) == 1
+    assert report_calls[0]["source"] == "scheduler"
+    assert report_calls[0]["detail_prefix"] == "一键更新全部数据完成后自动执行"
 
 
 def test_daily_snapshot_rejects_legacy_signal_engine(tmp_path):

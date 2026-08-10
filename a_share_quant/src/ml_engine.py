@@ -2038,6 +2038,7 @@ class MLPredictor:
         self._manifest: dict | None = None
         self._manifest_mtime_ns = -1
         self._artifact_cache: dict[str, object] = {}
+        self._latest_feature_cache: dict[tuple[int, str], tuple[pd.DataFrame, pd.DataFrame]] = {}
 
     def _reload(self) -> None:
         if not self.manifest_path.exists():
@@ -2068,6 +2069,16 @@ class MLPredictor:
             path.relative_to(self.root)
             self._artifact_cache[relative_path] = joblib.load(path)
         return self._artifact_cache[relative_path]
+
+    def _latest_features(self, history: pd.DataFrame, asset_type: str) -> pd.DataFrame:
+        cache_key = (id(history), str(asset_type))
+        cached = self._latest_feature_cache.get(cache_key)
+        if cached is not None and cached[0] is history:
+            return cached[1]
+        features = technical_feature_frame(history, asset_type)
+        latest = features.dropna(subset=["trade_date"]).tail(1) if not features.empty else pd.DataFrame()
+        self._latest_feature_cache[cache_key] = (history, latest)
+        return latest
 
     def _calibrate(self, prediction: dict, signal, period: str) -> dict:
         self._reload()
@@ -2149,11 +2160,10 @@ class MLPredictor:
         period_meta = ((self._manifest or {}).get("periods") or {}).get(period)
         if not period_meta:
             return {"available": False, "reason": f"尚未训练{PERIOD_LABELS.get(period, period)}模型"}
-        features = technical_feature_frame(history, asset_type)
-        if features.empty:
+        latest = self._latest_features(history, asset_type)
+        if latest.empty:
             return {"available": False, "reason": "历史行情不足，无法生成机器学习特征"}
-        latest = features.dropna(subset=["trade_date"]).tail(1)
-        if latest.empty or latest[FEATURE_COLUMNS].notna().sum(axis=1).iloc[0] < max(12, len(FEATURE_COLUMNS) // 2):
+        if latest[FEATURE_COLUMNS].notna().sum(axis=1).iloc[0] < max(12, len(FEATURE_COLUMNS) // 2):
             return {"available": False, "reason": "有效机器学习特征不足"}
         models = period_meta.get("models") or {}
         requested = str(model_key or "ensemble")

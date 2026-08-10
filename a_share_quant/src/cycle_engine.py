@@ -1152,6 +1152,7 @@ class CyclePredictor:
         self.config = load_cycle_config(self.root)
         self.manifest = active_cycle_manifest(self.root) or {}
         self._artifacts: dict[str, dict | None] = {}
+        self._latest_feature_cache: dict[tuple[int, str], tuple[pd.DataFrame, pd.Series | None]] = {}
 
     @property
     def available(self) -> bool:
@@ -1185,76 +1186,107 @@ class CyclePredictor:
         self._artifacts[cycle_key] = artifact
         return artifact, meta
 
-    def predict(self, history: pd.DataFrame, asset_type: str, cycle_key: str) -> dict:
-        if cycle_key not in CYCLE_LABELS:
-            return {"available": False, "reason": "unknown cycle"}
+    def _latest_cycle_feature(self, history: pd.DataFrame, asset_type: str) -> pd.Series | None:
+        feature_key = (id(history), str(asset_type))
+        cached = self._latest_feature_cache.get(feature_key)
+        if cached is not None and cached[0] is history:
+            return cached[1]
         features = cycle_feature_frame(history, asset_type)
-        if features.empty:
-            return {"available": False, "reason": "历史行情不足"}
-        latest = features.iloc[-1]
-        usable_count = int(latest[CYCLE_FEATURE_COLUMNS].notna().sum())
-        if usable_count < max(14, len(CYCLE_FEATURE_COLUMNS) // 2):
-            return {"available": False, "reason": "周期特征不足"}
-        rule_top, rule_bottom = _rule_cycle_probabilities(latest, cycle_key)
-        top_probability = rule_top
-        bottom_probability = rule_bottom
+        latest = features.iloc[-1].copy() if not features.empty else None
+        self._latest_feature_cache[feature_key] = (history, latest)
+        return latest
+
+    def predict_many(
+        self,
+        items: list[tuple[pd.DataFrame, str]],
+        cycle_key: str,
+    ) -> list[dict]:
+        if cycle_key not in CYCLE_LABELS:
+            return [{"available": False, "reason": "unknown cycle"} for _ in items]
         artifact, meta = self._artifact(cycle_key)
-        ml_top = ml_bottom = None
-        source_parts: list[str] = []
         trained_config = artifact.get("config", {}) if isinstance(artifact, dict) else {}
         effective_config = {**self.config, **(trained_config if isinstance(trained_config, dict) else {})}
         blend = float(effective_config.get("ml_blend_weight", 0.70))
-        row = pd.DataFrame([latest[CYCLE_FEATURE_COLUMNS].to_dict()])
-        if artifact and meta.get("top_usable"):
+        results: list[dict | None] = [None] * len(items)
+        prepared: list[tuple[int, pd.Series, float, float]] = []
+        for index, (history, asset_type) in enumerate(items):
+            latest = self._latest_cycle_feature(history, asset_type)
+            if latest is None:
+                results[index] = {"available": False, "reason": "历史行情不足"}
+                continue
+            usable_count = int(latest[CYCLE_FEATURE_COLUMNS].notna().sum())
+            if usable_count < max(14, len(CYCLE_FEATURE_COLUMNS) // 2):
+                results[index] = {"available": False, "reason": "周期特征不足"}
+                continue
+            rule_top, rule_bottom = _rule_cycle_probabilities(latest, cycle_key)
+            prepared.append((index, latest, rule_top, rule_bottom))
+
+        rows = pd.DataFrame([latest[CYCLE_FEATURE_COLUMNS].to_dict() for _, latest, _, _ in prepared])
+        ml_top_values: list[float | None] = [None] * len(prepared)
+        ml_bottom_values: list[float | None] = [None] * len(prepared)
+        if artifact and meta.get("top_usable") and not rows.empty:
             try:
-                ml_top = float(_positive_probability(artifact["top_classifier"], row)[0])
+                ml_top_values = [float(value) for value in _positive_probability(artifact["top_classifier"], rows)]
+            except Exception:
+                pass
+        if artifact and meta.get("bottom_usable") and not rows.empty:
+            try:
+                ml_bottom_values = [float(value) for value in _positive_probability(artifact["bottom_classifier"], rows)]
+            except Exception:
+                pass
+
+        for prepared_index, (result_index, latest, rule_top, rule_bottom) in enumerate(prepared):
+            ml_top = ml_top_values[prepared_index] if prepared_index < len(ml_top_values) else None
+            ml_bottom = ml_bottom_values[prepared_index] if prepared_index < len(ml_bottom_values) else None
+            source_parts: list[str] = []
+            top_probability = rule_top
+            bottom_probability = rule_bottom
+            if ml_top is not None:
                 top_probability = (1.0 - blend) * rule_top + blend * ml_top
                 source_parts.append("顶部ML")
-            except Exception:
-                ml_top = None
-        if artifact and meta.get("bottom_usable"):
-            try:
-                ml_bottom = float(_positive_probability(artifact["bottom_classifier"], row)[0])
+            if ml_bottom is not None:
                 bottom_probability = (1.0 - blend) * rule_bottom + blend * ml_bottom
                 source_parts.append("底部ML")
-            except Exception:
-                ml_bottom = None
-        top_probability = float(np.clip(top_probability, 0.0, 1.0))
-        bottom_probability = float(np.clip(bottom_probability, 0.0, 1.0))
-        direction = "top" if top_probability >= bottom_probability else "bottom"
-        confidence = float(np.clip(abs(top_probability - bottom_probability) * (0.55 + _safe_float(meta.get("quality_score"), 0.0) * 0.45), 0.0, 1.0))
-        trade_date = latest.get("trade_date")
-        if hasattr(trade_date, "date"):
-            trade_date = trade_date.date().isoformat()
-        return {
-            "available": True,
-            "cycle_key": cycle_key,
-            "cycle_label": CYCLE_LABELS[cycle_key],
-            "horizon": int(effective_config[f"{cycle_key}_horizon"]),
-            "lookback": int(effective_config[f"{cycle_key}_lookback"]),
-            "trade_date": str(trade_date or ""),
-            "top_probability": top_probability,
-            "bottom_probability": bottom_probability,
-            "rule_top_probability": rule_top,
-            "rule_bottom_probability": rule_bottom,
-            "ml_top_probability": ml_top,
-            "ml_bottom_probability": ml_bottom,
-            "dominant_signal": direction,
-            "confidence": confidence,
-            "ml_used": bool(source_parts),
-            "model_key": str(meta.get("model_key") or "rule_fallback"),
-            "model_label": str(meta.get("model_label") or "周期规则回退"),
-            "training_run_id": str(meta.get("source_training_run_id") or ""),
-            "quality_score": _safe_float(meta.get("quality_score"), 0.0),
-            "top_usable": bool(meta.get("top_usable")),
-            "bottom_usable": bool(meta.get("bottom_usable")),
-            "source": "、".join(source_parts) if source_parts else "周期规则回退",
-            "explanation": (
-                f"{CYCLE_LABELS[cycle_key]}：顶部概率 {top_probability:.1%}，底部概率 {bottom_probability:.1%}；"
-                f"{('已融合' + '、'.join(source_parts)) if source_parts else '尚无通过门槛的对应机器学习能力，使用规则回退'}。"
-            ),
-            "features": {key: _json_value(latest.get(key)) for key in CYCLE_FEATURE_COLUMNS},
-        }
+            top_probability = float(np.clip(top_probability, 0.0, 1.0))
+            bottom_probability = float(np.clip(bottom_probability, 0.0, 1.0))
+            direction = "top" if top_probability >= bottom_probability else "bottom"
+            confidence = float(np.clip(abs(top_probability - bottom_probability) * (0.55 + _safe_float(meta.get("quality_score"), 0.0) * 0.45), 0.0, 1.0))
+            trade_date = latest.get("trade_date")
+            if hasattr(trade_date, "date"):
+                trade_date = trade_date.date().isoformat()
+            results[result_index] = {
+                "available": True,
+                "cycle_key": cycle_key,
+                "cycle_label": CYCLE_LABELS[cycle_key],
+                "horizon": int(effective_config[f"{cycle_key}_horizon"]),
+                "lookback": int(effective_config[f"{cycle_key}_lookback"]),
+                "trade_date": str(trade_date or ""),
+                "top_probability": top_probability,
+                "bottom_probability": bottom_probability,
+                "rule_top_probability": rule_top,
+                "rule_bottom_probability": rule_bottom,
+                "ml_top_probability": ml_top,
+                "ml_bottom_probability": ml_bottom,
+                "dominant_signal": direction,
+                "confidence": confidence,
+                "ml_used": bool(source_parts),
+                "model_key": str(meta.get("model_key") or "rule_fallback"),
+                "model_label": str(meta.get("model_label") or "周期规则回退"),
+                "training_run_id": str(meta.get("source_training_run_id") or ""),
+                "quality_score": _safe_float(meta.get("quality_score"), 0.0),
+                "top_usable": bool(meta.get("top_usable")),
+                "bottom_usable": bool(meta.get("bottom_usable")),
+                "source": "、".join(source_parts) if source_parts else "周期规则回退",
+                "explanation": (
+                    f"{CYCLE_LABELS[cycle_key]}：顶部概率 {top_probability:.1%}，底部概率 {bottom_probability:.1%}；"
+                    f"{('已融合' + '、'.join(source_parts)) if source_parts else '尚无通过门槛的对应机器学习能力，使用规则回退'}。"
+                ),
+                "features": {key: _json_value(latest.get(key)) for key in CYCLE_FEATURE_COLUMNS},
+            }
+        return [result or {"available": False, "reason": "周期预测失败"} for result in results]
+
+    def predict(self, history: pd.DataFrame, asset_type: str, cycle_key: str) -> dict:
+        return self.predict_many([(history, asset_type)], cycle_key)[0]
 
     def predict_all(self, history: pd.DataFrame, asset_type: str) -> dict[str, dict]:
         return {cycle_key: self.predict(history, asset_type, cycle_key) for cycle_key in CYCLE_LABELS}

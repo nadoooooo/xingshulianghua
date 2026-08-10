@@ -38,6 +38,7 @@ from src.cycle_engine import (
     validate_cycle_training_config,
 )
 from src.historical_experiment import (
+    _metrics as historical_experiment_metrics,
     list_historical_experiments,
     load_historical_experiment,
     run_historical_experiment,
@@ -212,6 +213,12 @@ STRATEGY_LABELS = {
     "weekly_etf_rotation": "周报 ETF 轮动",
     "monthly_core_allocation": "月报核心配置",
     "monthly_etf_allocation": "月报 ETF 配置",
+    "mtf_stock_daily_setup": "多周期个股日报执行",
+    "mtf_stock_weekly_rank": "多周期个股周度排名",
+    "mtf_stock_monthly_core": "多周期个股月度核心池",
+    "mtf_etf_daily_execution": "多周期 ETF 日报执行",
+    "mtf_etf_weekly_rotation": "多周期 ETF 周度轮动",
+    "mtf_etf_monthly_allocation": "多周期 ETF 月度方向",
     "cycle_short_bottom": "短周期底部机会",
     "cycle_medium_bottom": "中线周周期底部机会",
     "cycle_long_bottom": "长周期底部机会",
@@ -1359,22 +1366,23 @@ def requested_scope(raw_scope: str | None) -> str | None:
 
 
 def _historical_period_metrics(root: Path) -> dict[tuple[str, str, str], dict]:
-    """读取最新的同版本历史盲测周期结果，旧版本不会替当前算法背书。"""
+    """汇总同版本盲测并按截点、标的和信号去重，旧版本不会替当前算法背书。"""
     experiment_root = Path(root) / "data" / "historical_experiments"
     if not experiment_root.exists():
         return {}
-    summaries: list[tuple[float, dict]] = []
+    summaries: list[tuple[float, Path, dict]] = []
     for path in experiment_root.glob("*/summary.json"):
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             if str(payload.get("status") or "") != "complete":
                 continue
-            summaries.append((path.stat().st_mtime, payload))
+            summaries.append((path.stat().st_mtime, path, payload))
         except Exception:
             continue
-    output: dict[tuple[str, str, str], dict] = {}
-    for _, payload in sorted(summaries, key=lambda item: item[0], reverse=True):
-        experiment_id = str(payload.get("experiment_id") or "")
+    latest: dict[tuple[str, str, str], dict] = {}
+    sources: dict[tuple[str, str, str], list[tuple[float, str, Path]]] = {}
+    for modified, summary_path, payload in sorted(summaries, key=lambda item: item[0], reverse=True):
+        experiment_id = str(payload.get("experiment_id") or summary_path.parent.name)
         for raw in payload.get("period_ranking") or []:
             row = dict(raw or {})
             key = (
@@ -1382,10 +1390,58 @@ def _historical_period_metrics(root: Path) -> dict[tuple[str, str, str], dict]:
                 str(row.get("algorithm_version") or ""),
                 str(row.get("period") or ""),
             )
-            if key[2] not in REPORT_PERIODS or key in output:
+            if key[2] not in REPORT_PERIODS:
                 continue
-            row["experiment_id"] = experiment_id
-            output[key] = row
+            sources.setdefault(key, []).append((modified, experiment_id, summary_path.parent))
+            if key not in latest:
+                row["experiment_id"] = experiment_id
+                latest[key] = row
+
+    output: dict[tuple[str, str, str], dict] = {}
+    dedupe_columns = [
+        "cutoff_date", "period", "algorithm_key", "algorithm_version", "symbol",
+        "asset_type", "strategy_name", "signal_type",
+    ]
+    for key, latest_row in latest.items():
+        frames = []
+        experiment_ids = []
+        for modified, experiment_id, directory in sources.get(key, []):
+            trade_path = directory / "trade_results.csv"
+            if not trade_path.exists():
+                continue
+            try:
+                frame = pd.read_csv(trade_path, encoding="utf-8-sig")
+            except Exception:
+                continue
+            required = {"algorithm_key", "algorithm_version", "period"}
+            if frame.empty or not required.issubset(frame.columns):
+                continue
+            filtered = frame[
+                frame["algorithm_key"].map(_normalize_algorithm_key).eq(key[0])
+                & frame["algorithm_version"].astype(str).eq(key[1])
+                & frame["period"].astype(str).eq(key[2])
+            ].copy()
+            if filtered.empty:
+                continue
+            filtered["_source_modified"] = modified
+            filtered["_experiment_id"] = experiment_id
+            frames.append(filtered)
+            experiment_ids.append(experiment_id)
+        if not frames:
+            output[key] = latest_row
+            continue
+        combined = pd.concat(frames, ignore_index=True)
+        available_dedupe = [column for column in dedupe_columns if column in combined.columns]
+        if available_dedupe:
+            combined = combined.sort_values("_source_modified", ascending=False).drop_duplicates(
+                available_dedupe,
+                keep="first",
+            )
+        row = {**latest_row, **historical_experiment_metrics(combined, minimum_samples=5)}
+        row["experiment_ids"] = list(dict.fromkeys(experiment_ids))
+        row["experiment_count"] = len(row["experiment_ids"])
+        row["aggregation_method"] = "deduplicated_same_version"
+        output[key] = row
     return output
 
 
@@ -1404,6 +1460,9 @@ def _historical_gate(metrics: dict | None) -> dict:
     enabled = sample_sufficient and avg_return > 0 and profit_factor > 1.0
     evidence = {
         "experiment_id": metrics.get("experiment_id"),
+        "experiment_ids": metrics.get("experiment_ids") or ([metrics.get("experiment_id")] if metrics.get("experiment_id") else []),
+        "experiment_count": int(metrics.get("experiment_count") or (1 if metrics.get("experiment_id") else 0)),
+        "aggregation_method": metrics.get("aggregation_method") or "latest_summary",
         "evaluated_count": evaluated,
         "avg_return_pct": avg_return,
         "median_return_pct": metrics.get("median_return_pct"),
@@ -1421,6 +1480,96 @@ def _historical_gate(metrics: dict | None) -> dict:
         reason = f"历史盲测未通过：平均净收益{avg_return:+.2f}%，盈利因子{profit_factor:.2f}"
         status = "historical_failed"
     return {"enabled": enabled, "status": status, "reason": reason, "evidence": evidence}
+
+
+def _provisional_historical_gate(metrics: dict | None) -> dict:
+    gate = _historical_gate(metrics)
+    if metrics:
+        if (
+            gate.get("status") == "insufficient_samples"
+            and float(metrics.get("avg_return_pct") or 0.0) > 0
+            and float(metrics.get("profit_factor") or 0.0) > 1.0
+        ):
+            return {
+                **gate,
+                "enabled": True,
+                "status": "provisional_insufficient_samples",
+                "reason": (
+                    f"研究报告可用但样本不足：{int(metrics.get('evaluated_count') or 0):,}笔，"
+                    f"平均净收益{float(metrics.get('avg_return_pct') or 0.0):+.2f}%，"
+                    f"盈利因子{float(metrics.get('profit_factor') or 0.0):.2f}；不能视为实盘达标"
+                ),
+            }
+        return gate
+    return {
+        "enabled": True,
+        "status": "provisional_unvalidated",
+        "reason": "可生成研究/模拟报告；当前版本尚无历史盲测结果，不能视为已验证实盘策略",
+        "evidence": {},
+    }
+
+
+def _production_readiness(profile: dict, period_availability: dict) -> dict:
+    available_periods = [
+        period for period in REPORT_PERIODS
+        if bool((period_availability.get(period) or {}).get("enabled"))
+    ]
+    target = dict(profile.get("production_gate") or {})
+    if not target:
+        ready = bool(available_periods) and all(
+            (period_availability.get(period) or {}).get("status") != "provisional_unvalidated"
+            for period in available_periods
+        )
+        return {
+            "ready": ready,
+            "status": "ready" if ready else "not_ready",
+            "reason": "已通过当前生产可用性门禁" if ready else "尚无通过门禁的可用周期",
+            "target": {},
+            "failures": [],
+        }
+
+    required_periods = [
+        str(period) for period in (target.get("required_periods") or REPORT_PERIODS)
+        if str(period) in REPORT_PERIODS
+    ] or list(REPORT_PERIODS)
+    min_evaluated = int(target.get("min_evaluated_count") or 0)
+    min_win_rate = float(target.get("min_win_rate") or 0.0)
+    min_profit_factor = float(target.get("min_profit_factor") or 0.0)
+    min_avg_return = float(target.get("min_avg_return_pct") or 0.0)
+    failures: list[str] = []
+    for period in required_periods:
+        gate = dict(period_availability.get(period) or {})
+        label = REPORT_PERIOD_LABELS.get(period, period)
+        if not gate.get("enabled"):
+            failures.append(f"{label}未通过历史盲测报告门禁")
+            continue
+        evidence = dict(gate.get("evidence") or {})
+        evaluated = int(evidence.get("evaluated_count") or 0)
+        win_rate = float(evidence.get("win_rate") or 0.0)
+        profit_factor = float(evidence.get("profit_factor") or 0.0)
+        avg_return = float(evidence.get("avg_return_pct") or 0.0)
+        if evaluated < min_evaluated:
+            failures.append(f"{label}完成交易{evaluated:,}笔 < {min_evaluated:,}笔")
+        if win_rate < min_win_rate:
+            failures.append(f"{label}胜率{win_rate:.2f}% < {min_win_rate:.2f}%")
+        if profit_factor < min_profit_factor:
+            failures.append(f"{label}盈利因子{profit_factor:.2f} < {min_profit_factor:.2f}")
+        if avg_return < min_avg_return:
+            failures.append(f"{label}平均净收益{avg_return:+.2f}% < {min_avg_return:+.2f}%")
+    ready = not failures
+    return {
+        "ready": ready,
+        "status": "target_passed" if ready else "target_not_met",
+        "reason": "已达到实盘目标门槛" if ready else "已允许生成通过基础盲测的研究报告，但尚未达到实盘目标门槛",
+        "target": {
+            "required_periods": required_periods,
+            "min_evaluated_count": min_evaluated,
+            "min_win_rate": min_win_rate,
+            "min_profit_factor": min_profit_factor,
+            "min_avg_return_pct": min_avg_return,
+        },
+        "failures": failures,
+    }
 
 
 def _ml_period_gate(profile: dict, period: str, manifest: dict) -> dict:
@@ -1512,16 +1661,33 @@ def algorithm_catalog_payload(root: Path | None = None) -> dict:
         version = str(item.get("version") or profile.get("version") or "")
         period_availability = {}
         for period in REPORT_PERIODS:
+            force_enabled = (
+                (str(item.get("key") or ""), period)
+                in {("balanced", "weekly"), ("multi_timeframe_rotation", "daily")}
+            )
             if profile.get("cycle_required"):
                 gate = _cycle_period_gate(period, cycle_manifest)
             elif profile.get("ml_required"):
                 gate = _ml_period_gate(profile, period, ml_manifest)
+            elif profile.get("provisional_report_enabled"):
+                gate = _provisional_historical_gate(
+                    history.get((str(item.get("key") or ""), version, period))
+                )
             else:
                 gate = _historical_gate(history.get((str(item.get("key") or ""), version, period)))
+            if force_enabled and not gate.get("enabled"):
+                gate = {
+                    **gate,
+                    "enabled": True,
+                    "status": "explicitly_enabled",
+                    "reason": f"该算法与报告周期已明确开放生成；原质量提示：{gate.get('reason') or '未通过门禁'}",
+                }
             period_availability[period] = gate
         item["period_availability"] = period_availability
         item["available_periods"] = [period for period, gate in period_availability.items() if gate.get("enabled")]
-        item["production_ready"] = bool(item["available_periods"])
+        readiness = _production_readiness(profile, period_availability)
+        item["production_readiness"] = readiness
+        item["production_ready"] = bool(readiness.get("ready"))
         algorithms.append(item)
     return {"ok": True, **catalog, "algorithms": algorithms}
 
@@ -1600,6 +1766,17 @@ def generate_all_reports(
     failures: list[dict] = []
     try:
         app = QuantApp()
+        preparation = None
+        prepare_batch = getattr(app, "prepare_report_batch", None)
+        if callable(prepare_batch):
+            record_task_event({
+                "action": "step",
+                "task_id": history_task_id,
+                "label": COMMAND_LABELS["run_all_reports"],
+                "category": "report",
+                "current_step": "并发预载本地历史数据并计算公共指标",
+            })
+            preparation = prepare_batch(jobs)
         total = len(jobs)
         for index, job in enumerate(jobs, start=1):
             step = (
@@ -1665,6 +1842,7 @@ def generate_all_reports(
             "reports": generated,
             "failures": failures,
             "skipped_items": skipped,
+            "preparation": preparation,
         }
     finally:
         REPORT_BATCH_LOCK.release()
@@ -1736,7 +1914,7 @@ def _report_number(value, default=None):
         return default
 
 
-def _report_file_metadata(path: Path) -> dict | None:
+def _report_file_metadata(path: Path, algorithm_keys: set[str] | None = None) -> dict | None:
     period = path.parent.name
     if period not in REPORT_PERIOD_LABELS:
         return None
@@ -1744,14 +1922,16 @@ def _report_file_metadata(path: Path) -> dict | None:
     if not path.name.startswith(prefix) or path.suffix.lower() != ".md":
         return None
     remainder = path.stem[len(prefix):]
-    algorithm_keys = {
-        str(item.get("key") or "")
-        for item in algorithm_catalog_payload().get("algorithms", [])
-        if item.get("key")
-    }
-    algorithm_keys.add(DEFAULT_RECOMMENDATION_ALGORITHM)
+    known_algorithm_keys = set(algorithm_keys or ())
+    if not known_algorithm_keys:
+        known_algorithm_keys = {
+            str(item.get("key") or "")
+            for item in QuantApp().recommendation_algorithm_catalog().get("algorithms", [])
+            if item.get("key")
+        }
+    known_algorithm_keys.add(DEFAULT_RECOMMENDATION_ALGORITHM)
     algorithm = DEFAULT_RECOMMENDATION_ALGORITHM
-    for key in sorted(algorithm_keys, key=len, reverse=True):
+    for key in sorted(known_algorithm_keys, key=len, reverse=True):
         suffix = f"_{key}"
         if remainder.endswith(suffix):
             algorithm = key
@@ -1782,12 +1962,17 @@ def _report_sync_candidates(root: Path) -> list[tuple[Path, dict]]:
     base = root / "data" / "reports"
     if not base.exists():
         return []
+    algorithm_keys = {
+        str(item.get("key") or "")
+        for item in QuantApp().recommendation_algorithm_catalog().get("algorithms", [])
+        if item.get("key")
+    }
     for period in REPORT_PERIOD_LABELS:
         folder = base / period
         if not folder.exists():
             continue
         for path in folder.glob("*.md"):
-            meta = _report_file_metadata(path)
+            meta = _report_file_metadata(path, algorithm_keys)
             if meta is None:
                 continue
             key = (meta["period"], meta["period_token"], meta["scope"], meta["algorithm"])
@@ -1820,7 +2005,7 @@ def parse_report_markdown(
     """把控制台生成的 Markdown 报告解析为推荐实验和结构化明细。"""
     selected_root = (root or ROOT).resolve()
     text = path.read_text(encoding="utf-8")
-    catalog = algorithm_catalog_payload()
+    catalog = QuantApp().recommendation_algorithm_catalog()
     profile = next(
         (item for item in catalog.get("algorithms", []) if item.get("key") == algorithm),
         {"key": algorithm, "label": algorithm, "version": "1.0", "description": "由 Markdown 报告同步。"},
@@ -2770,6 +2955,7 @@ def report_data_payload(
     db_path: Path | None = None,
     run_id: str = "",
     root: Path | None = None,
+    sync_reports: bool = True,
 ) -> dict:
     """返回指定报告组合或实验编号的结构化推荐，供统一报告查看器使用。"""
     selected_db = db_path or DB_PATH
@@ -2791,10 +2977,12 @@ def report_data_payload(
     }
     if not selected_db.exists():
         return empty
-    try:
-        sync_info = sync_report_files(selected_db, selected_root)
-    except Exception as exc:
-        sync_info = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    sync_info = {"ok": True, "scanned": 0, "synced": 0, "skipped": 0}
+    if sync_reports:
+        try:
+            sync_info = sync_report_files(selected_db, selected_root)
+        except Exception as exc:
+            sync_info = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     with sqlite3.connect(selected_db) as conn:
         conn.row_factory = sqlite3.Row
@@ -4394,6 +4582,7 @@ class Handler(BaseHTTPRequestHandler):
         data = text.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         try:
@@ -4521,7 +4710,7 @@ class Handler(BaseHTTPRequestHandler):
             run_id = str(query.get("run_id", [""])[0]).strip()
             if run_id:
                 try:
-                    self.send_json(report_data_payload("", "", "", run_id=run_id))
+                    self.send_json(report_data_payload("", "", "", run_id=run_id, sync_reports=False))
                 except sqlite3.Error as exc:
                     self.send_json({"ok": False, "error": f"SQLite: {exc}"}, status=500)
                 return
@@ -4538,7 +4727,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": "unknown algorithm"}, status=400)
                 return
             try:
-                self.send_json(report_data_payload(period, scope, algorithm))
+                self.send_json(report_data_payload(period, scope, algorithm, sync_reports=False))
             except sqlite3.Error as exc:
                 self.send_json({"ok": False, "error": f"SQLite: {exc}"}, status=500)
             return
@@ -4552,7 +4741,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": "unknown algorithm"}, status=400)
                 return
             try:
-                sync_report_files()
                 self.send_json(build_executable_portfolio(ROOT, DB_PATH, scope, algorithm))
             except Exception as exc:
                 self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)

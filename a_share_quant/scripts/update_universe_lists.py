@@ -54,6 +54,28 @@ def preserve_manual_rows(generated: pd.DataFrame, target: Path) -> pd.DataFrame:
     return pd.concat([out, missing], ignore_index=True).drop_duplicates("code", keep="first")
 
 
+def preserve_existing_values(generated: pd.DataFrame, target: Path, columns: list[str]) -> pd.DataFrame:
+    """数据源缺字段时保留同代码的上一版值，避免临时接口降级清空股票池。"""
+    out = generated.copy()
+    if not target.exists() or "code" not in out.columns:
+        return out
+    try:
+        existing = pd.read_csv(target, dtype={"code": str})
+    except Exception:
+        return out
+    if existing.empty or "code" not in existing.columns:
+        return out
+    out["code"] = out["code"].astype(str).str.zfill(6)
+    existing["code"] = existing["code"].astype(str).str.zfill(6)
+    existing = existing.drop_duplicates("code", keep="first").set_index("code")
+    for column in columns:
+        if column not in out.columns or column not in existing.columns:
+            continue
+        missing = out[column].isna() | out[column].astype(str).str.strip().isin({"", "nan", "None"})
+        out.loc[missing, column] = out.loc[missing, "code"].map(existing[column])
+    return out
+
+
 def to_float(value) -> float:
     try:
         if isinstance(value, str):
@@ -157,6 +179,7 @@ def classify_etf(name: str) -> tuple[str, str, str]:
 def update_stocks(ak, root: Path = ROOT) -> pd.DataFrame:
     raw, source_func, source_error = _try_call(ak, [
         "stock_zh_a_spot_em",
+        "stock_zh_a_spot_tx",
         "stock_zh_a_spot",
     ])
     if raw.empty:
@@ -181,6 +204,8 @@ def update_stocks(ak, root: Path = ROOT) -> pd.DataFrame:
             "amount": np.nan,
             "price": np.nan,
             "pct_change": np.nan,
+            "pe_ttm": np.nan,
+            "pb": np.nan,
         })
         df = df.drop_duplicates("code")
         df["is_st"] = df["name"].str.contains("ST", case=False, na=False) | df["name"].str.contains("退", na=False)
@@ -191,18 +216,21 @@ def update_stocks(ak, root: Path = ROOT) -> pd.DataFrame:
         df["industry"] = df["name"].map(classify_stock).map(lambda x: x[0])
         df["category"] = df["name"].map(classify_stock).map(lambda x: x[1])
         df["note"] = f"备用接口名单生成：{name_col or '代码名称列表'}；东方财富失败后自动回退"
-        out = df[["code", "name", "market_cap", "float_market_cap", "amount", "price", "pct_change", "industry", "category", "note"]].copy()
+        out = df[["code", "name", "market_cap", "float_market_cap", "amount", "price", "pct_change", "pe_ttm", "pb", "industry", "category", "note"]].copy()
         out.insert(2, "enabled", True)
         out["manual_added"] = False
         target = root / "lists" / "stocks.csv"
         target.parent.mkdir(parents=True, exist_ok=True)
+        out = preserve_existing_values(
+            out, target,
+            ["market_cap", "float_market_cap", "amount", "price", "pct_change", "pe_ttm", "pb"],
+        )
         out = preserve_manual_rows(out, target)
         out.to_csv(target, index=False, encoding="utf-8-sig")
         return out
 
     spot_path = root / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv"
     spot_path.parent.mkdir(parents=True, exist_ok=True)
-    raw.to_csv(spot_path, index=False, encoding="utf-8-sig")
     df = raw.copy()
     code_col = "代码" if "代码" in df.columns else next((c for c in df.columns if "代码" in c or "code" in c.lower()), None)
     name_col = "名称" if "名称" in df.columns else next((c for c in df.columns if "名称" in c or "name" in c.lower()), None)
@@ -210,11 +238,31 @@ def update_stocks(ak, root: Path = ROOT) -> pd.DataFrame:
         raise RuntimeError(f"个股名单接口返回数据缺少代码或名称列：{source_func or source_error}")
     df["code"] = df[code_col].astype(str).map(normalize_code)
     df["name"] = df[name_col].astype(str)
-    df["market_cap"] = df["总市值"].map(to_float) if "总市值" in df.columns else np.nan
-    df["float_market_cap"] = df["流通市值"].map(to_float) if "流通市值" in df.columns else np.nan
-    df["amount"] = df["成交额"].map(to_float) if "成交额" in df.columns else np.nan
-    df["price"] = df["最新价"].map(to_float) if "最新价" in df.columns else np.nan
-    df["pct_change"] = df["涨跌幅"].map(to_float) if "涨跌幅" in df.columns else np.nan
+    market_cap_col = "总市值" if "总市值" in df.columns else ("zsz" if "zsz" in df.columns else None)
+    float_market_cap_col = "流通市值" if "流通市值" in df.columns else ("ltsz" if "ltsz" in df.columns else None)
+    amount_col = "成交额" if "成交额" in df.columns else ("turnover" if "turnover" in df.columns else None)
+    price_col = "最新价" if "最新价" in df.columns else ("zxj" if "zxj" in df.columns else None)
+    pct_change_col = "涨跌幅" if "涨跌幅" in df.columns else ("zdf" if "zdf" in df.columns else None)
+    pe_col = next((column for column in df.columns if "市盈率" in str(column)), "pe_ttm" if "pe_ttm" in df.columns else None)
+    pb_col = next((column for column in df.columns if "市净率" in str(column)), "pn" if "pn" in df.columns else None)
+    market_cap_scale = 1e8 if market_cap_col == "zsz" else 1.0
+    float_market_cap_scale = 1e8 if float_market_cap_col == "ltsz" else 1.0
+    amount_scale = 1e4 if amount_col == "turnover" else 1.0
+    df["market_cap"] = df[market_cap_col].map(to_float) * market_cap_scale if market_cap_col else np.nan
+    df["float_market_cap"] = df[float_market_cap_col].map(to_float) * float_market_cap_scale if float_market_cap_col else np.nan
+    df["amount"] = df[amount_col].map(to_float) * amount_scale if amount_col else np.nan
+    df["price"] = df[price_col].map(to_float) if price_col else np.nan
+    df["pct_change"] = df[pct_change_col].map(to_float) if pct_change_col else np.nan
+    df["pe_ttm"] = df[pe_col].map(to_float) if pe_col else np.nan
+    df["pb"] = df[pb_col].map(to_float) if pb_col else np.nan
+    cache = raw.copy()
+    for column, values in {
+        "代码": df["code"], "名称": df["name"], "最新价": df["price"],
+        "涨跌幅": df["pct_change"], "成交额": df["amount"], "总市值": df["market_cap"],
+        "流通市值": df["float_market_cap"], "市盈率-动态": df["pe_ttm"], "市净率": df["pb"],
+    }.items():
+        cache[column] = values
+    cache.to_csv(spot_path, index=False, encoding="utf-8-sig")
     df = df[~df["name"].str.contains("ST|退", case=False, regex=True, na=False)]
     has_market_cap = df["market_cap"].notna().any()
     if has_market_cap:
@@ -232,11 +280,15 @@ def update_stocks(ak, root: Path = ROOT) -> pd.DataFrame:
     df["industry"] = classified.map(lambda x: x[0])
     df["category"] = classified.map(lambda x: x[1])
     df["note"] = f"实时列表筛选：优先使用东方财富；{source_func or '备用代码名单'}；排除ST/退市，按市值和成交额优先"
-    out = df[["code", "name", "market_cap", "float_market_cap", "amount", "price", "pct_change", "industry", "category", "note"]].copy()
+    out = df[["code", "name", "market_cap", "float_market_cap", "amount", "price", "pct_change", "pe_ttm", "pb", "industry", "category", "note"]].copy()
     out.insert(2, "enabled", True)
     out["manual_added"] = False
     target = root / "lists" / "stocks.csv"
     target.parent.mkdir(parents=True, exist_ok=True)
+    out = preserve_existing_values(
+        out, target,
+        ["market_cap", "float_market_cap", "amount", "price", "pct_change", "pe_ttm", "pb"],
+    )
     out = preserve_manual_rows(out, target)
     out.to_csv(target, index=False, encoding="utf-8-sig")
     return out

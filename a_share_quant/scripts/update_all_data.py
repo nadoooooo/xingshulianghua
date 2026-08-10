@@ -10,6 +10,7 @@ import pandas as pd
 
 from scripts.update_universe_lists import update_etfs, update_stocks, write_markdown
 from src.quant_app import DATABASE_DISPLAY_NAME, DEFAULT_REPORT_TITLE, PLATFORM_NAME, QuantApp
+from src.multi_timeframe_strategy import refresh_fundamental_cache
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,17 +47,110 @@ def history_folder_to_frame(folder: Path) -> pd.DataFrame:
     if not folder.exists():
         return pd.DataFrame()
     for path in sorted(folder.glob("*.csv")):
-        try:
-            df = pd.read_csv(path)
-        except Exception:
-            continue
+        df = history_file_to_frame(path)
         if df.empty:
             continue
-        df.insert(0, "symbol", path.stem.replace("_", "."))
         frames.append(df)
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True)
+
+
+def history_file_to_frame(path: Path) -> pd.DataFrame:
+    try:
+        df = pd.read_csv(path)
+    except Exception:
+        return pd.DataFrame()
+    if df.empty or "trade_date" not in df.columns:
+        return pd.DataFrame()
+    df = df.copy()
+    df.insert(0, "symbol", path.stem.replace("_", "."))
+    dates = pd.to_datetime(df["trade_date"], errors="coerce")
+    df = df[dates.notna()].copy()
+    df["trade_date"] = dates[dates.notna()].dt.strftime("%Y-%m-%d")
+    return df
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone() is not None
+
+
+def sync_history_table(
+    conn: sqlite3.Connection,
+    name: str,
+    folder: Path,
+    overlap_days: int = 30,
+) -> int:
+    """只覆盖最近增量；首次建库或字段变化时才执行完整导入。"""
+    paths = sorted(folder.glob("*.csv")) if folder.exists() else []
+    if not paths:
+        return int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]) if _table_exists(conn, name) else 0
+
+    sample = next((frame for path in paths if not (frame := history_file_to_frame(path)).empty), pd.DataFrame())
+    if sample.empty:
+        return int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]) if _table_exists(conn, name) else 0
+    expected_columns = list(sample.columns)
+    current_columns = [row[1] for row in conn.execute(f"PRAGMA table_info({name})").fetchall()] if _table_exists(conn, name) else []
+    if current_columns != expected_columns:
+        count = write_table(conn, name, history_folder_to_frame(folder))
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{name}_symbol_trade_date ON {name}(symbol, trade_date)")
+        print(f"{name}_sync_mode=full;rows={count}")
+        return count
+
+    existing = {
+        str(row[0]): {"min": str(row[1] or ""), "max": str(row[2] or "")}
+        for row in conn.execute(
+            f"SELECT symbol, MIN(trade_date), MAX(trade_date) FROM {name} GROUP BY symbol"
+        ).fetchall()
+    }
+    file_symbols = {path.stem.replace("_", ".") for path in paths}
+    removed_symbols = sorted(set(existing) - file_symbols)
+    if removed_symbols:
+        conn.executemany(f"DELETE FROM {name} WHERE symbol = ?", [(symbol,) for symbol in removed_symbols])
+
+    delete_ranges: list[tuple[str, str]] = []
+    replace_symbols: list[tuple[str]] = []
+    pending: list[pd.DataFrame] = []
+    for path in paths:
+        frame = history_file_to_frame(path)
+        if frame.empty:
+            continue
+        symbol = str(frame.iloc[0]["symbol"])
+        dates = pd.to_datetime(frame["trade_date"], errors="coerce")
+        file_min = dates.min()
+        state = existing.get(symbol)
+        if not state or pd.isna(file_min):
+            if state:
+                replace_symbols.append((symbol,))
+            pending.append(frame)
+            continue
+        db_min = pd.to_datetime(state.get("min"), errors="coerce")
+        db_max = pd.to_datetime(state.get("max"), errors="coerce")
+        if pd.isna(db_min) or pd.isna(db_max) or file_min < db_min:
+            replace_symbols.append((symbol,))
+            pending.append(frame)
+            continue
+        cutoff = (db_max - pd.Timedelta(days=max(1, int(overlap_days)))).strftime("%Y-%m-%d")
+        recent = frame[frame["trade_date"] >= cutoff].copy()
+        delete_ranges.append((symbol, cutoff))
+        if not recent.empty:
+            pending.append(recent)
+
+    if replace_symbols:
+        conn.executemany(f"DELETE FROM {name} WHERE symbol = ?", replace_symbols)
+    if delete_ranges:
+        conn.executemany(f"DELETE FROM {name} WHERE symbol = ? AND trade_date >= ?", delete_ranges)
+    changed_rows = 0
+    if pending:
+        updates = normalize_for_sql(pd.concat(pending, ignore_index=True))
+        changed_rows = int(len(updates))
+        updates.to_sql(name, conn, if_exists="append", index=False, chunksize=10000)
+    conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{name}_symbol_trade_date ON {name}(symbol, trade_date)")
+    total = int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0])
+    print(f"{name}_sync_mode=incremental;changed_rows={changed_rows};total_rows={total}")
+    return total
 
 
 def _update_history_batch(app: QuantApp, symbols: list[str], asset_type: str) -> int:
@@ -80,6 +174,43 @@ def _update_history_batch(app: QuantApp, symbols: list[str], asset_type: str) ->
                 print(f"{asset_type}_history_error={futures[future]}:{type(exc).__name__}:{exc}")
             if completed % 50 == 0 or completed == len(symbols):
                 print(f"{asset_type}_history_progress={completed}/{len(symbols)} success={success}")
+    return success
+
+
+def _update_history_assets(app: QuantApp, universes: dict[str, list[str]]) -> dict[str, int]:
+    workers = max(1, min(32, int(app.data_cfg.get("data_update_workers", 8))))
+    target_day = app._history_start_day()
+    completed = {asset_type: 0 for asset_type in universes}
+    success = {asset_type: 0 for asset_type in universes}
+    total = {asset_type: len(symbols) for asset_type, symbols in universes.items()}
+
+    def load(asset_type: str, symbol: str) -> tuple[str, str, pd.DataFrame]:
+        loader = app._get_etf_hist if asset_type == "etf" else app._get_stock_hist
+        return asset_type, symbol, loader(symbol)
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="history") as executor:
+        futures = {
+            executor.submit(load, asset_type, symbol): (asset_type, symbol)
+            for asset_type, symbols in universes.items()
+            for symbol in symbols
+        }
+        for future in as_completed(futures):
+            asset_type, symbol = futures[future]
+            completed[asset_type] += 1
+            try:
+                _, _, hist = future.result()
+                coverage_ok = app._history_range_was_requested(asset_type, symbol, target_day)
+                if isinstance(hist, pd.DataFrame) and not hist.empty and coverage_ok:
+                    success[asset_type] += 1
+                elif isinstance(hist, pd.DataFrame) and not hist.empty:
+                    print(f"{asset_type}_history_incomplete={symbol}:missing_full_range_source_confirmation")
+            except Exception as exc:
+                print(f"{asset_type}_history_error={symbol}:{type(exc).__name__}:{exc}")
+            if completed[asset_type] % 50 == 0 or completed[asset_type] == total[asset_type]:
+                print(
+                    f"{asset_type}_history_progress={completed[asset_type]}/{total[asset_type]} "
+                    f"success={success[asset_type]}"
+                )
     return success
 
 
@@ -171,18 +302,32 @@ def update_history_and_aux(include_aux: bool = True) -> tuple[int, int, dict[str
 
     # 本地名单中的所有启用标的都应参与更新；报告/缓存不能因为固定 head(n)
     # 而漏掉排在后面的股票。
-    stock_ok = _update_history_batch(app, stock_universe["symbol"].astype(str).tolist(), "stock")
-    etf_ok = _update_history_batch(app, etf_universe["symbol"].astype(str).tolist(), "etf")
-    write_history_audit(app, {
+    universes = {
         "stock": stock_universe["symbol"].astype(str).tolist(),
         "etf": etf_universe["symbol"].astype(str).tolist(),
-    })
+    }
+    history_counts = _update_history_assets(app, universes)
+    stock_ok = int(history_counts.get("stock", 0))
+    etf_ok = int(history_counts.get("etf", 0))
+    write_history_audit(app, universes)
 
-    aux = app._load_aux_data() if include_aux else {}
+    fundamental_result = {"updated": [], "errors": []}
+    ak = app._load_akshare()
+    aux = {}
+    if include_aux:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="aux-update") as executor:
+            fundamental_future = executor.submit(refresh_fundamental_cache, ak, ROOT, app.today) if ak is not None else None
+            aux_future = executor.submit(app._load_aux_data)
+            if fundamental_future is not None:
+                fundamental_result = fundamental_future.result()
+            aux = aux_future.result()
+        for error in fundamental_result.get("errors", []):
+            print(f"fundamental_update_error={error}")
     aux_counts = {
         key: int(len(value)) if isinstance(value, pd.DataFrame) else 0
         for key, value in aux.items()
     }
+    aux_counts["fundamental_rows"] = sum(int(item.get("rows") or 0) for item in fundamental_result.get("updated", []))
     return stock_ok, etf_ok, aux_counts
 
 
@@ -192,12 +337,15 @@ def sync_database() -> dict[str, int]:
     QuantApp()._ensure_recommendation_tables()
     counts: dict[str, int] = {}
     with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         counts["stock_list"] = write_table(conn, "stock_list", read_csv(ROOT / "lists" / "stocks.csv"))
         counts["etf_list"] = write_table(conn, "etf_list", read_csv(ROOT / "lists" / "etfs.csv"))
         counts["stock_spot"] = write_table(conn, "stock_spot", read_csv(ROOT / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv"))
         counts["etf_spot"] = write_table(conn, "etf_spot", read_csv(ROOT / "data" / "cache" / "spot" / "fund_etf_spot_em.csv"))
-        counts["stock_hist"] = write_table(conn, "stock_hist", history_folder_to_frame(ROOT / "data" / "cache" / "stock_hist"))
-        counts["etf_hist"] = write_table(conn, "etf_hist", history_folder_to_frame(ROOT / "data" / "cache" / "etf_hist"))
+        overlap_days = max(15, int(QuantApp().data_cfg.get("history_update_overlap_days", 15)) * 2)
+        counts["stock_hist"] = sync_history_table(conn, "stock_hist", ROOT / "data" / "cache" / "stock_hist", overlap_days)
+        counts["etf_hist"] = sync_history_table(conn, "etf_hist", ROOT / "data" / "cache" / "etf_hist", overlap_days)
         counts["lhb"] = write_table(conn, "lhb", read_csv(ROOT / "data" / "cache" / "lhb" / "stock_lhb_detail_em.csv"))
         counts["margin"] = write_table(conn, "margin", read_csv(ROOT / "data" / "cache" / "margin" / "stock_margin_detail_sse.csv"))
         counts["announcements"] = write_table(conn, "announcements", read_csv(ROOT / "data" / "cache" / "announcements" / "stock_notice_report.csv"))

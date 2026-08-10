@@ -173,7 +173,12 @@ def _universe(app: QuantApp, asset_types: list[str], scope: str) -> tuple[list[d
             if scope != "all":
                 frame = frame[frame["symbol"].map(_stock_scope_for_code) == scope]
             stocks = [
-                {"asset_type": "stock", "symbol": str(row["symbol"]), "name": str(row["name"])}
+                {
+                    "asset_type": "stock",
+                    "symbol": str(row["symbol"]),
+                    "name": str(row["name"]),
+                    "industry": str(row.get("industry") or "未分类"),
+                }
                 for _, row in frame.iterrows()
             ]
     if "etf" in asset_types:
@@ -586,6 +591,8 @@ def run_historical_experiment(
         instruments = [*round_stocks, *round_etfs]
         for period in config["periods"]:
             base_signals = []
+            multi_timeframe_stock_records = []
+            multi_timeframe_etf_records = []
             training_bounds: dict[tuple[str, str], tuple[str, str, int]] = {}
             for instrument in instruments:
                 history = history_for(instrument)
@@ -601,14 +608,43 @@ def run_historical_experiment(
                 )
                 if instrument["asset_type"] == "stock":
                     signals = app._score_stock_for_period(instrument["symbol"], instrument["name"], training, period)
+                    multi_timeframe_stock_records.append({
+                        "symbol": instrument["symbol"],
+                        "name": instrument["name"],
+                        "industry": instrument.get("industry", "未分类"),
+                        "history": training,
+                    })
                 else:
                     signals = app._score_etf_for_period(instrument["symbol"], instrument["name"], training, period)
+                    multi_timeframe_etf_records.append({
+                        "symbol": instrument["symbol"],
+                        "name": instrument["name"],
+                        "history": training,
+                    })
                 base_signals.extend(signals)
             base_signals.sort(key=lambda item: (item.score, item.symbol), reverse=True)
+            multi_timeframe_signals = None
             date_window = _report_date_window(app.report_cfg, cutoff, period)
             case_id = f"R{round_index:04d}-{cutoff.isoformat()}-{period}"
             for algorithm_key, profile in algorithm_profiles.items():
-                _, _, selected = app._apply_recommendation_algorithm(base_signals, period, algorithm_key)
+                algorithm_base_signals = base_signals
+                if algorithm_key == "multi_timeframe_rotation":
+                    if multi_timeframe_signals is None:
+                        stock_rows, etf_rows, market = app._score_multi_timeframe_history_records(
+                            period,
+                            multi_timeframe_stock_records,
+                            multi_timeframe_etf_records,
+                        )
+                        multi_timeframe_signals = sorted(
+                            [*etf_rows, *stock_rows],
+                            key=lambda item: (item.score, item.symbol),
+                            reverse=True,
+                        )
+                        app._recommendation_market_context = market
+                    algorithm_base_signals = multi_timeframe_signals
+                else:
+                    app._recommendation_market_context = {}
+                _, _, selected = app._apply_recommendation_algorithm(algorithm_base_signals, period, algorithm_key)
                 meta_rows.append({
                     "experiment_id": experiment_id,
                     "case_id": case_id,
@@ -621,7 +657,7 @@ def run_historical_experiment(
                     "algorithm_version": str(profile.get("version", "1.0")),
                     "sampled_stock_count": len(round_stocks),
                     "sampled_etf_count": len(round_etfs),
-                    "base_candidate_count": len(base_signals),
+                    "base_candidate_count": len(algorithm_base_signals),
                     "selected_recommendation_count": len(selected),
                 })
                 for rank, signal in enumerate(selected, start=1):

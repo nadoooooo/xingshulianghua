@@ -357,7 +357,10 @@ def _evaluate_cycle_top_warning(item: dict, history: pd.DataFrame, as_of_date: d
 
 
 def evaluate_recommendation(item: dict, history: pd.DataFrame, as_of_date: dt.date, cfg: dict) -> dict:
-    if str(item.get("cycle_signal") or "").lower() == "top":
+    if (
+        str(item.get("cycle_signal") or "").lower() == "top"
+        or str(item.get("trade_action") or "").lower() in {"reduce", "sell"}
+    ):
         return _evaluate_cycle_top_warning(item, history, as_of_date)
     buy_start = _to_date(item.get("buy_start"))
     buy_end = _to_date(item.get("buy_end"))
