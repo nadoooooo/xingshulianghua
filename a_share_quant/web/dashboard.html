@@ -604,6 +604,27 @@
       .modal-body { padding: 16px 18px 20px; color: #374151; line-height: 1.7; }
       .modal-body h3 { margin: 14px 0 6px; font-size: 15px; color: var(--text); }
       .modal-body ol, .modal-body ul { margin-top: 6px; padding-left: 22px; }
+      .help-modal { overflow: hidden; }
+      .help-modal .modal-body { max-height: calc(88vh - 66px); overflow: auto; }
+      .help-tabs { margin-bottom: 14px; border-bottom: 1px solid var(--line); }
+      .help-tab { min-width: 110px; border: 0; border-radius: 0; border-bottom: 3px solid transparent; }
+      .help-tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 700; }
+      .help-panel[hidden] { display: none; }
+      .help-guide-note { margin-bottom: 12px; padding: 10px 12px; border: 1px solid #b8d5ee; border-radius: 8px; background: #f2f8fd; color: #425466; font-size: 12px; }
+      .help-tab-layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 14px; min-height: 610px; }
+      .help-algorithm-list { border: 1px solid var(--line); border-radius: 8px; overflow: auto; background: #fbfcfe; }
+      .help-algorithm-item { width: 100%; min-height: 68px; display: block; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 10px 12px; background: transparent; text-align: left; }
+      .help-algorithm-item.active { background: #eaf3fb; color: var(--accent); }
+      .help-algorithm-name { display: block; font-weight: 700; }
+      .help-algorithm-meta { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; line-height: 1.45; }
+      .help-guide-main { min-width: 0; }
+      .help-guide-title { margin-bottom: 8px; color: var(--text); font-size: 16px; font-weight: 700; }
+      .help-period-tabs { margin-bottom: 8px; }
+      .help-period-tab.active { border-color: var(--accent); color: var(--accent); background: #eaf3fb; font-weight: 700; }
+      .algorithm-guide-meta { min-height: 22px; margin-bottom: 8px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+      .algorithm-guide-textarea { min-height: 500px; }
+      .algorithm-guide-textarea.dirty { border-color: var(--warn); box-shadow: 0 0 0 3px rgba(154, 103, 0, 0.10); }
+      .algorithm-guide-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; }
       .modal-foot {
         display: flex;
         justify-content: flex-end;
@@ -611,6 +632,40 @@
         padding: 12px 18px 16px;
         border-top: 1px solid var(--line);
       }
+      .trade-detail-link {
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: var(--accent);
+        font: inherit;
+        font-weight: 700;
+        text-align: left;
+        cursor: pointer;
+      }
+      .trade-detail-link:hover { text-decoration: underline; }
+      .trade-facts {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 1px;
+        margin-bottom: 14px;
+        border: 1px solid var(--line);
+        background: var(--line);
+      }
+      .trade-fact { min-width: 0; padding: 10px 12px; background: #fff; }
+      .trade-fact-label { color: var(--muted); font-size: 12px; }
+      .trade-fact-value { margin-top: 3px; color: var(--text); font-weight: 700; overflow-wrap: anywhere; }
+      .trade-chart-wrap { overflow-x: auto; border: 1px solid var(--line); background: #fff; }
+      .trade-chart-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 12px; border-bottom: 1px solid var(--line); background: #f8fafc; }
+      .trade-chart-legend { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+      .trade-chart-legend input { accent-color: var(--accent); }
+      .trade-chart-swatch { display: inline-block; width: 22px; border-top: 2px dashed currentColor; }
+      .trade-candle-readout { flex: 1 1 260px; min-width: 240px; color: var(--text); font-size: 13px; font-weight: 700; }
+      .trade-candle-readout.muted { color: var(--muted); font-weight: 500; }
+      .trade-candle-svg { display: block; width: 100%; min-width: 720px; height: auto; }
+      .trade-candle-hit { cursor: pointer; fill: transparent; }
+      .trade-candle-hit:hover, .trade-candle-hit.selected { fill: rgba(23, 105, 170, 0.10); stroke: rgba(23, 105, 170, 0.45); }
+      .trade-execution-line { margin: 8px 0; font-size: 14px; font-weight: 700; }
+      @media (max-width: 760px) { .trade-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
       .confirm-note { margin: 0; padding: 12px; border: 1px solid #f0c7c2; border-radius: 8px; background: #fff6f5; color: #7a271a; }
       .algorithm-report-frame { width: 100%; min-height: 68vh; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
       .docs-layout { display: grid; grid-template-columns: 280px 1fr; gap: 14px; min-height: 560px; }
@@ -681,6 +736,8 @@
         .backtest-chart-grid { grid-template-columns: 1fr; }
         .pool-summary { grid-template-columns: 1fr; }
         .docs-layout { grid-template-columns: 1fr; }
+        .help-tab-layout { grid-template-columns: 1fr; min-height: 0; }
+        .help-algorithm-list { max-height: 250px; }
         .md-workspace { grid-template-columns: 1fr; }
         .pool-add-grid { grid-template-columns: 1fr; }
         .historical-experiment-grid .wide-field { grid-column: span 1; }
@@ -1328,13 +1385,9 @@
           <div class="portfolio-decision-card no-trade" id="portfolioValidationAssessment">正在读取样本积累状态。</div>
           <div class="status" id="portfolioValidationStatus" style="margin:10px 0;">正在读取模拟成交记录。</div>
           <div class="stat-grid" id="portfolioValidationStats" style="margin-bottom:12px;"></div>
-
-          <div class="subsection-title">算法组合与市场基准对比</div>
-          <div class="backtest-note" id="portfolioValidationMethodology"></div>
-          <div class="table-wrap"><table id="portfolioValidationComparisonTable"></table></div>
-
-          <div class="subsection-title">资金曲线（起始净值 100）</div>
-          <div class="backtest-chart-card"><div id="portfolioValidationEquityChart"></div></div>
+          <div class="actions" style="margin:10px 0;">
+            <button id="portfolioValidationAnalyticsBtn">查看算法对比与资金曲线</button>
+          </div>
 
           <div class="subsection-title">模拟成交明细</div>
           <div class="table-wrap"><table id="portfolioValidationTradesTable"></table></div>
@@ -1546,50 +1599,107 @@
       </section>
     </main>
 
+    <div class="modal-backdrop" id="portfolioTradeModal">
+      <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="portfolioTradeTitle">
+        <div class="modal-head">
+          <div>
+            <div class="panel-title" id="portfolioTradeTitle">模拟成交详情</div>
+            <div class="status" id="portfolioTradeStatus">正在读取真实行情。</div>
+          </div>
+          <button id="closePortfolioTradeBtn">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div id="portfolioTradeFacts"></div>
+          <div id="portfolioTradeExecutions"></div>
+          <div class="trade-chart-wrap" id="portfolioTradeChart"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-backdrop" id="portfolioValidationAnalyticsModal">
+      <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="portfolioValidationAnalyticsTitle">
+        <div class="modal-head">
+          <div class="panel-title" id="portfolioValidationAnalyticsTitle">算法组合与市场基准对比</div>
+          <button id="closePortfolioValidationAnalyticsBtn">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="backtest-note" id="portfolioValidationMethodology"></div>
+          <div class="table-wrap"><table id="portfolioValidationComparisonTable"></table></div>
+          <div class="subsection-title">资金曲线（起始净值 100）</div>
+          <div class="backtest-chart-card"><div id="portfolioValidationEquityChart"></div></div>
+        </div>
+      </div>
+    </div>
+
     <div class="modal-backdrop" id="helpModal">
-      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+      <div class="modal wide help-modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
         <div class="modal-head">
           <div class="panel-title" id="helpTitle">使用说明</div>
           <button id="closeHelpBtn">关闭</button>
         </div>
         <div class="modal-body">
-          <h3>每天怎么用</h3>
-          <ol>
-            <li>系统会按“数据与股票池参数”中的时间自动执行“一键更新全部数据”；人工点击时即使当天已有缓存，也会排队并强制再拉取一次，再同步到本地 SQLite 数据库。</li>
-            <li>选择“日报”，再点蓝色“按所选算法生成日报”：得到当天机会点、低吸观察、ETF短线触发和风控价位。</li>
-            <li>每周选择“周报”后点蓝色生成按钮：看下周主线个股和ETF轮动方向。</li>
-            <li>每月选择“月报”后点蓝色生成按钮：看中期核心配置和仓位方向。</li>
-          </ol>
-          <h3>按钮区别</h3>
-          <ul>
-            <li>一键更新全部数据：最完整，包含名单、行情、辅助数据、数据库。</li>
-            <li>更新历史缓存：只补历史日线缓存，不重建名单，不同步数据库。</li>
-            <li>日报/周报/月报：三个按钮只负责选择报告类型，不会立即运行；只有点击蓝色“按所选算法生成…”按钮才会真正生成报告。</li>
-            <li>生成报告时会先自动校验并保存“报告参数与调试”中的全部参数，再按当前“报告范围”和“推荐算法”重新跑策略；四个范围分别保存。</li>
-            <li>推荐算法：可选择综合平衡、通过盲测的机器学习算法或周期顶底轮回，蓝色生成按钮使用当前选择。</li>
-            <li>页面模块：执行命令下方可以切换数据概况、算法与回测、参数、股票池、报告中心和系统日志，页面一次只展示当前模块。</li>
-            <li>算法实验记录：每次生成都会写入 SQLite 的 recommendation_runs 和 recommendation_items；记录支持分页、弹窗查看对应报告，也可二次确认后删除数据库记录（报告文件保留）。</li>
-            <li>一键更新回测结果：按本地真实历史日线自动判断是否成交、止盈、止损或到期退出并回填净收益；回测面板可按日报/周报/月报、算法、市场范围、个股/ETF、具体代码或名称和状态筛选，图表、排名及服务端分页明细会同步联动。</li>
-            <li>每条推荐显示推荐日期、买入日期区间、预计卖出日期区间、信号有效期、预测卖出点位和卖出规则。</li>
-            <li>最新报告：可切换日报、周报、月报、市场范围和推荐算法；“表格视图”支持关键词、个股/ETF、策略、信号和回测状态筛选，也可以按类别分组和按指标排序。</li>
-            <li>报告参数与调试：前台可查看并修改 data.yaml、strategy.yaml、risk.yaml 和 report.yaml 的全部参数；支持 YAML 校验、风控关系校验和当前范围影响预览。</li>
-            <li>当前全量信息：查看名单、行情、历史日线、辅助数据和数据库表行数，弹窗会随页面每10秒自动刷新。</li>
-            <li>Markdown 文档：查看、预览并编辑项目内所有 README、docs、lists 和 reports 里的 md 文件。</li>
-          </ul>
-          <h3>怎么看名单</h3>
-          <ul>
-            <li>个股名单按分类标签筛选，每页30条。</li>
-            <li>ETF名单按类型标签筛选，每页30条。</li>
-            <li>名单来源是本地CSV：lists/stocks.csv 和 lists/etfs.csv。</li>
-          </ul>
-          <h3>重要限制</h3>
-          <ul>
-            <li>当前不是自动下单系统，只生成机会识别和买卖点建议。</li>
-            <li>当前策略已升级为“规则基线 + 多种本地机器学习模型 + 历史真实结果校准”；模型质量不足或文件不可用时自动回退规则基线。</li>
-            <li>机器学习训练中心：当前只训练通过筛选的随机森林、极端随机树、XGBoost和直方图提升周报模型；页面展示随机截点验证排名、冠军模型、历史版本和本地训练报告。日报和月报使用规则引擎。</li>
-            <li>持续学习：一键更新回测后会把真实收益同步到机器学习结果日志；新增结果达到阈值或模型过期后可自动后台重训。</li>
-            <li>免费数据源偶尔会慢或失败，失败时系统会优先使用本地缓存。</li>
-          </ul>
+          <div class="tabs help-tabs" id="helpTabs" role="tablist" aria-label="帮助内容分类">
+            <button type="button" class="help-tab active" id="helpUsageTab" data-help-tab="usage" role="tab" aria-selected="true">使用说明</button>
+            <button type="button" class="help-tab" id="helpAlgorithmsTab" data-help-tab="algorithms" role="tab" aria-selected="false">算法说明</button>
+          </div>
+          <section id="helpUsagePanel" class="help-panel" aria-labelledby="helpUsageTab">
+            <h3>每天怎么用</h3>
+            <ol>
+              <li>系统会按“数据与股票池参数”中的时间自动执行“一键更新全部数据”；人工点击时即使当天已有缓存，也会排队并强制再拉取一次，再同步到本地 SQLite 数据库。</li>
+              <li>选择“日报”，再点蓝色“按所选算法生成日报”：得到当天机会点、低吸观察、ETF短线触发和风控价位。</li>
+              <li>每周选择“周报”后点蓝色生成按钮：看下周主线个股和ETF轮动方向。</li>
+              <li>每月选择“月报”后点蓝色生成按钮：看中期核心配置和仓位方向。</li>
+            </ol>
+            <h3>按钮区别</h3>
+            <ul>
+              <li>一键更新全部数据：最完整，包含名单、行情、辅助数据、数据库。</li>
+              <li>更新历史缓存：只补历史日线缓存，不重建名单，不同步数据库。</li>
+              <li>日报/周报/月报：三个按钮只负责选择报告类型，不会立即运行；只有点击蓝色“按所选算法生成…”按钮才会真正生成报告。</li>
+              <li>生成报告时会先自动校验并保存“报告参数与调试”中的全部参数，再按当前“报告范围”和“推荐算法”重新跑策略；四个范围分别保存。</li>
+              <li>推荐算法：可选择综合平衡、通过盲测的机器学习算法或周期顶底轮回，蓝色生成按钮使用当前选择。</li>
+              <li>页面模块：执行命令下方可以切换数据概况、算法与回测、参数、股票池、报告中心和系统日志，页面一次只展示当前模块。</li>
+              <li>算法实验记录：每次生成都会写入 SQLite 的 recommendation_runs 和 recommendation_items；记录支持分页、弹窗查看对应报告，也可二次确认后删除数据库记录（报告文件保留）。</li>
+              <li>一键更新回测结果：按本地真实历史日线自动判断是否成交、止盈、止损或到期退出并回填净收益；回测面板可按日报/周报/月报、算法、市场范围、个股/ETF、具体代码或名称和状态筛选，图表、排名及服务端分页明细会同步联动。</li>
+              <li>每条推荐显示推荐日期、买入日期区间、预计卖出日期区间、信号有效期、预测卖出点位和卖出规则。</li>
+              <li>最新报告：可切换日报、周报、月报、市场范围和推荐算法；“表格视图”支持关键词、个股/ETF、策略、信号和回测状态筛选，也可以按类别分组和按指标排序。</li>
+              <li>报告参数与调试：前台可查看并修改 data.yaml、strategy.yaml、risk.yaml 和 report.yaml 的全部参数；支持 YAML 校验、风控关系校验和当前范围影响预览。</li>
+              <li>当前全量信息：查看名单、行情、历史日线、辅助数据和数据库表行数，弹窗会随页面每10秒自动刷新。</li>
+              <li>Markdown 文档：查看、预览并编辑项目内所有 README、docs、lists 和 reports 里的 md 文件。</li>
+            </ul>
+            <h3>怎么看名单</h3>
+            <ul>
+              <li>个股名单按分类标签筛选，每页30条。</li>
+              <li>ETF名单按类型标签筛选，每页30条。</li>
+              <li>名单来源是本地CSV：lists/stocks.csv 和 lists/etfs.csv。</li>
+            </ul>
+            <h3>重要限制</h3>
+            <ul>
+              <li>当前不是自动下单系统，只生成机会识别和买卖点建议。</li>
+              <li>当前策略已升级为“规则基线 + 多种本地机器学习模型 + 历史真实结果校准”；模型质量不足或文件不可用时自动回退规则基线。</li>
+              <li>机器学习训练中心：按当前配置人工训练候选模型，并通过严格的时序验证决定是否晋级；页面展示验证排名、现役模型、历史版本和本地训练报告。独立的 ML 随机森林推荐算法已停用，不会出现在推荐算法或算法说明列表中。</li>
+              <li>持续学习：一键更新回测后会把真实收益同步到机器学习结果日志；新增结果达到阈值或模型过期后可自动后台重训。</li>
+              <li>免费数据源偶尔会慢或失败，失败时系统会优先使用本地缓存。</li>
+            </ul>
+          </section>
+          <section id="helpAlgorithmsPanel" class="help-panel" hidden aria-labelledby="helpAlgorithmsTab">
+            <div class="help-guide-note" id="algorithmGuideStatus">打开后读取本地算法说明 Markdown。</div>
+            <div class="help-tab-layout">
+              <aside class="help-algorithm-list" id="helpAlgorithmList" aria-label="算法列表"></aside>
+              <div class="help-guide-main">
+                <div class="help-guide-title" id="algorithmGuideTitle">请选择算法</div>
+                <div class="tabs help-period-tabs" id="helpPeriodTabs" role="tablist" aria-label="报告周期"></div>
+                <div class="algorithm-guide-meta" id="algorithmGuideMeta">-</div>
+                <textarea id="algorithmGuideEditor" class="algorithm-guide-textarea" spellcheck="false" aria-label="算法说明 Markdown 编辑器"></textarea>
+                <div class="algorithm-guide-actions">
+                  <span class="status" id="algorithmGuideSaveStatus">-</span>
+                  <div class="actions">
+                    <button type="button" id="algorithmGuideReloadBtn">重新加载</button>
+                    <button type="button" class="success" id="algorithmGuideSaveBtn">确认保存</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
         </div>
       </div>
     </div>
@@ -1800,9 +1910,19 @@
       };
       const configState = { loaded: false, dirty: false, active: 'data', poolSummary: null };
       const algorithmState = { default: 'balanced', algorithms: [], loaded: false };
+      const algorithmGuideState = {
+        loaded: false,
+        loading: false,
+        activeHelpTab: 'usage',
+        algorithms: [],
+        periods: [],
+        selectedAlgorithm: '',
+        selectedPeriod: 'daily',
+        dirty: false,
+      };
       const dashboardModuleState = { active: 'overview' };
       const portfolioState = { payload: null, loading: false, requestSerial: 0 };
-      const portfolioValidationState = { payload: null, loading: false, requestSerial: 0, page: 1, pageSize: 20 };
+      const portfolioValidationState = { payload: null, loading: false, requestSerial: 0, page: 1, pageSize: 20, tradeFilters: { source: '', status: '', assetType: '', search: '' } };
       const taskHistoryState = { page: 1, pageSize: 20, total: 0, totalPages: 1, selected: new Set() };
       const algorithmRunsState = {
         page: 1,
@@ -2312,9 +2432,40 @@
         const body = rows.map((row) => `<tr>${columns.map((c) => {
           const className = typeof c.className === 'function' ? c.className(row) : (c.className || (c.key === 'code' ? 'code' : ''));
           const value = typeof c.format === 'function' ? c.format(row[c.key], row) : row[c.key];
-          return `<td class="${escapeHtml(className)}">${escapeHtml(value)}</td>`;
+          const content = typeof c.render === 'function' ? c.render(value, row) : escapeHtml(value);
+          return `<td class="${escapeHtml(className)}">${content}</td>`;
         }).join('')}</tr>`).join('');
         el.innerHTML = `${head}<tbody>${body}</tbody>`;
+      }
+
+      function renderPortfolioValidationTrades(rows, columns) {
+        const el = document.getElementById('portfolioValidationTradesTable');
+        const filterHead = `<tr class="portfolio-validation-filter-row">${columns.map((column) => {
+          if (column.key === 'source_display') return `<th><select id="portfolioValidationSourceFilter" aria-label="筛选来源"><option value="">全部来源</option><option value="午报">午报</option><option value="晚报">晚报</option><option value="未知来源">未知来源</option></select></th>`;
+          if (column.key === 'asset_type_label') return `<th><select id="portfolioValidationAssetFilter" aria-label="筛选资产类型"><option value="">全部类型</option><option value="stock">个股</option><option value="etf">ETF</option></select></th>`;
+          if (column.key === 'status_label') return `<th><select id="portfolioValidationStatusFilter" aria-label="筛选状态"><option value="">全部状态</option></select></th>`;
+          if (column.key === 'symbol_display') return `<th><input id="portfolioValidationTradeSearch" type="search" aria-label="筛选代码或名称" placeholder="代码 / 名称" /></th>`;
+          return '<th></th>';
+        }).join('')}</tr>`;
+        if (!rows.length) {
+          el.innerHTML = `<thead><tr>${columns.map((column) => `<th>${escapeHtml(column.label)}</th>`).join('')}</tr>${filterHead}</thead><tbody><tr><td class="muted" colspan="${columns.length}">当前表头筛选下暂无数据</td></tr></tbody>`;
+        } else {
+          const head = `<thead><tr>${columns.map((column) => `<th>${escapeHtml(column.label)}</th>`).join('')}</tr>${filterHead}</thead>`;
+          const body = rows.map((row) => `<tr>${columns.map((column) => {
+            const className = typeof column.className === 'function' ? column.className(row) : (column.className || '');
+            const value = typeof column.format === 'function' ? column.format(row[column.key], row) : row[column.key];
+            const content = typeof column.render === 'function' ? column.render(value, row) : escapeHtml(value);
+            return `<td class="${escapeHtml(className)}">${content}</td>`;
+          }).join('')}</tr>`).join('');
+          el.innerHTML = `${head}<tbody>${body}</tbody>`;
+        }
+        const statusSelect = document.getElementById('portfolioValidationStatusFilter');
+        const statuses = [...new Map((portfolioValidationState.payload?.trades?.rows || []).map((row) => [String(row.status || ''), row.status_label || row.status])).entries()].filter(([status]) => status);
+        statusSelect.innerHTML = `<option value="">全部状态</option>${statuses.map(([status, label]) => `<option value="${escapeHtml(status)}">${escapeHtml(label)}</option>`).join('')}`;
+        document.getElementById('portfolioValidationSourceFilter').value = portfolioValidationState.tradeFilters.source;
+        document.getElementById('portfolioValidationAssetFilter').value = portfolioValidationState.tradeFilters.assetType;
+        statusSelect.value = portfolioValidationState.tradeFilters.status;
+        document.getElementById('portfolioValidationTradeSearch').value = portfolioValidationState.tradeFilters.search;
       }
 
       function formatDuration(milliseconds) {
@@ -2670,9 +2821,21 @@
         assessmentEl.innerHTML = `<div class="portfolio-decision-title">${escapeHtml(assessment.label || '积累样本')}</div><div class="portfolio-decision-reason">${escapeHtml(assessment.reason || '-')}</div>`;
         document.getElementById('portfolioValidationStats').innerHTML = [
           { label: '模拟委托', value: `${formatCount(summary.trade_count || 0)} 笔` },
-          { label: '已完成交易', value: `${formatCount(summary.completed_count || 0)} 笔` },
-          { label: '持仓 / 等待', value: `${formatCount(summary.open_count || 0)} / ${formatCount(summary.pending_count || 0)}` },
-          { label: '未成交 / 缺行情', value: `${formatCount(summary.not_filled_count || 0)} / ${formatCount(summary.no_data_count || 0)}` },
+          { label: '已卖出', value: `${formatCount(summary.completed_count || 0)} 笔` },
+          { label: '持仓 / 计划买入', value: `${formatCount(summary.open_count || 0)} / ${formatCount(summary.pending_count || 0)}` },
+          { label: '未买入 / 缺行情', value: `${formatCount(summary.not_filled_count || 0)} / ${formatCount(summary.no_data_count || 0)}` },
+          { label: '当前全部持仓仓位', value: formatPct(summary.current_total_position_pct, 2) },
+          { label: '已卖出盈利成功率', value: formatPct(summary.sold_win_rate_pct, 2) },
+          { label: '含持仓盈利成功率', value: formatPct(summary.including_open_win_rate_pct, 2) },
+          { label: '已卖出总盈利收益率（直接加和 / 按仓位加权）', value: `${formatPct(summary.sold_total_return_direct_pct, 2, true)} / ${formatPct(summary.sold_total_return_weighted_pct, 2, true)}`, className: valueClass(summary.sold_total_return_weighted_pct) },
+          { label: '含持仓总盈利收益率（直接加和 / 按仓位加权）', value: `${formatPct(summary.including_open_total_return_direct_pct, 2, true)} / ${formatPct(summary.including_open_total_return_weighted_pct, 2, true)}`, className: valueClass(summary.including_open_total_return_weighted_pct) },
+          { label: '已卖出盈利单数占比', value: formatPct(summary.sold_profitable_count_pct, 2) },
+          { label: '含持仓盈利单数占比', value: formatPct(summary.including_open_profitable_count_pct, 2) },
+          { label: '个股平均持仓天数', value: formatNumber(summary.stock_average_holding_days, 2) },
+          { label: 'ETF平均持仓天数', value: formatNumber(summary.etf_average_holding_days, 2) },
+          { label: '盈亏比', value: formatNumber(summary.profit_loss_ratio, 2) },
+          { label: '最大连续亏损天数', value: `${formatCount(summary.max_consecutive_loss_days || 0)} 天` },
+          { label: '夏普比率', value: formatNumber(summary.sharpe_ratio, 2) },
           { label: '平均净收益', value: formatPct(summary.average_return_pct, 2, true), className: valueClass(summary.average_return_pct) },
           { label: '95% 置信区间', value: `${formatPct(summary.ci95_low_pct, 2, true)} ～ ${formatPct(summary.ci95_high_pct, 2, true)}` },
           { label: '中位收益', value: formatPct(summary.median_return_pct, 2, true), className: valueClass(summary.median_return_pct) },
@@ -2697,26 +2860,49 @@
           { key: 'equity_display', label: '资金曲线收益', className: (row) => valueClass(lastCurve[row.key] === undefined ? null : Number(lastCurve[row.key]) - 100) },
         ]);
         const method = data.methodology || {};
-        document.getElementById('portfolioValidationMethodology').textContent = `${method.benchmark || ''} ${method.confidence_interval || ''}`;
+        document.getElementById('portfolioValidationMethodology').textContent = `${method.position_and_profit || ''} ${method.benchmark || ''} ${method.confidence_interval || ''}`;
         renderPortfolioValidationEquity(data.equity_curve || []);
 
         const trades = data.trades || { rows: [], page: 1, total_pages: 1, total: 0 };
         portfolioValidationState.page = Number(trades.page || 1);
-        const detailRows = (trades.rows || []).map((row) => ({
-          ...row,
-          recommendation_display: `${row.recommendation_date || '-'}；${formatPct(Number(row.target_weight_pct || 0) * 100)}`,
-          symbol_display: `${row.symbol || '-'} ${row.name || ''}`.trim(),
-          entry_display: row.actual_entry_date ? `${row.actual_entry_date} @ ${formatNumber(row.actual_entry_price, 3)}` : (row.unfilled_reason || '-'),
-          exit_display: row.actual_exit_date ? `${row.actual_exit_date} @ ${formatNumber(row.actual_exit_price, 3)}` : row.mark_date ? `${row.mark_date} @ ${formatNumber(row.mark_price, 3)}（持仓）` : '-',
-          return_display: row.status === 'evaluated' ? formatPct(row.net_return_pct, 2, true) : row.status === 'open' ? formatPct(row.unrealized_return_pct, 2, true) : '-',
-          reason_display: row.exit_reason_label || row.unfilled_reason || '-',
-        }));
-        renderTable(document.getElementById('portfolioValidationTradesTable'), detailRows, [
+        const detailRows = (trades.rows || []).map((row) => {
+          const referencePrice = Number(row.actual_entry_price ?? row.recommended_entry_price);
+          const targetPrice = Number(row.predicted_sell_price);
+          const stopPrice = Number(row.stop_loss);
+          const targetMove = referencePrice > 0 && targetPrice > 0 ? (targetPrice / referencePrice - 1) * 100 : null;
+          const stopMove = referencePrice > 0 && stopPrice > 0 ? (stopPrice / referencePrice - 1) * 100 : null;
+          return {
+            ...row,
+            source_display: row.selection_source || '未知来源',
+            asset_type_label: row.asset_type === 'etf' ? 'ETF' : '个股',
+            holding_days_display: row.holding_trade_days == null ? '-' : `${formatCount(row.holding_trade_days)} 天`,
+            score_display: row.recommendation_score == null ? '-' : formatNumber(row.recommendation_score, 1),
+            rating_display: row.recommendation_rating ? `${'★'.repeat(Math.max(1, Math.min(5, Number(row.recommendation_rating))))}${'☆'.repeat(5 - Math.max(1, Math.min(5, Number(row.recommendation_rating))))}` : '-',
+            recommendation_display: `${row.recommendation_date || '-'}；${formatPct(Number(row.target_weight_pct || 0) * 100)}`,
+            symbol_display: `${row.symbol || '-'} ${row.name || ''}`.trim(),
+            planned_entry_display: row.recommended_entry_price == null ? '-' : `¥${formatNumber(row.recommended_entry_price, 3)}`,
+            entry_display: row.actual_entry_date ? `${row.actual_entry_date}，¥${formatNumber(row.actual_entry_price, 3)} 买入` : (row.unfilled_reason || '-'),
+            target_display: targetPrice > 0 ? `¥${formatNumber(targetPrice, 3)} / ${formatPct(targetMove, 2, true)}` : '-',
+            stop_display: stopPrice > 0 ? `¥${formatNumber(stopPrice, 3)} / ${formatPct(stopMove, 2, true)}` : '-',
+            exit_display: row.actual_exit_date ? `${row.actual_exit_date}，¥${formatNumber(row.actual_exit_price, 3)} 卖出` : row.mark_date ? `${row.mark_date}，¥${formatNumber(row.mark_price, 3)}（持仓价）` : '-',
+            return_display: row.status === 'evaluated' ? formatPct(row.net_return_pct, 2, true) : row.status === 'open' ? formatPct(row.unrealized_return_pct, 2, true) : '-',
+            reason_display: row.exit_reason_label || row.unfilled_reason || '-',
+          };
+        });
+        renderPortfolioValidationTrades(detailRows, [
+          { key: 'source_display', label: '来源', className: 'nowrap' },
           { key: 'recommendation_display', label: '推荐日 / 目标仓位', className: 'nowrap' },
           { key: 'algorithm_label', label: '裁决算法', className: 'nowrap' },
-          { key: 'symbol_display', label: '标的', className: 'nowrap code' },
+          { key: 'symbol_display', label: '标的', className: 'nowrap code', render: (value, row) => `<button type="button" class="trade-detail-link" data-trade-id="${escapeHtml(row.trade_id)}">${escapeHtml(value)}</button>` },
+          { key: 'asset_type_label', label: '类型', className: 'nowrap' },
+          { key: 'holding_days_display', label: '持仓天数', className: 'nowrap' },
+          { key: 'score_display', label: '评分（1-100）', className: 'nowrap' },
+          { key: 'rating_display', label: '推荐等级', className: 'nowrap' },
           { key: 'status_label', label: '状态', className: 'nowrap' },
+          { key: 'planned_entry_display', label: '计划买入价格', className: 'nowrap' },
           { key: 'entry_display', label: '实际成交 / 未成交原因' },
+          { key: 'target_display', label: '目标价 / 涨幅', className: 'positive-text nowrap' },
+          { key: 'stop_display', label: '止损价 / 跌幅', className: 'negative-text nowrap' },
           { key: 'exit_display', label: '实际卖出 / 持仓价', className: 'nowrap' },
           { key: 'return_display', label: '净收益 / 浮盈亏', className: (row) => `nowrap ${valueClass(row.status === 'evaluated' ? row.net_return_pct : row.unrealized_return_pct)}` },
           { key: 'reason_display', label: '卖出或未成交原因' },
@@ -2731,7 +2917,6 @@
 
       async function loadPortfolioValidation(options = {}) {
         if (Number.isFinite(Number(options.page))) portfolioValidationState.page = Math.max(1, Number(options.page));
-        if (portfolioValidationState.loading) return portfolioValidationState.payload;
         portfolioValidationState.loading = true;
         const serial = ++portfolioValidationState.requestSerial;
         try {
@@ -2740,12 +2925,148 @@
             scope: document.getElementById('portfolioScope').value || selectedScope(),
             page: String(portfolioValidationState.page),
             page_size: String(portfolioValidationState.pageSize),
+            selection_source: portfolioValidationState.tradeFilters.source,
+            status: portfolioValidationState.tradeFilters.status,
+            asset_type: portfolioValidationState.tradeFilters.assetType,
+            search: portfolioValidationState.tradeFilters.search,
           });
           const data = await api(`/api/portfolio-validation?${query.toString()}`);
           if (serial === portfolioValidationState.requestSerial) renderPortfolioValidation(data);
           return data;
         } finally {
-          portfolioValidationState.loading = false;
+          if (serial === portfolioValidationState.requestSerial) portfolioValidationState.loading = false;
+        }
+      }
+
+      function renderPortfolioTradeChart(candles, markers = {}) {
+        const el = document.getElementById('portfolioTradeChart');
+        if (!candles?.length) {
+          el.innerHTML = '<div class="backtest-chart-empty">这只标的暂无可用日线，暂时不能绘制 K 线。</div>';
+          return;
+        }
+        const normalizedMarkers = {
+          ...markers,
+          actual_buy: markers.actual_buy || markers.buy || null,
+          actual_sell: markers.actual_sell || markers.sell || null,
+        };
+        const levelDefinitions = [
+          { key: 'recommended_buy', label: '推荐买入', color: '#1769aa', side: 'left' },
+          { key: 'recommended_sell', label: '推荐卖出', color: '#7b3fb2', side: 'left' },
+          { key: 'actual_buy', label: '实际买入', color: '#11845b', side: 'right' },
+          { key: 'actual_sell', label: '实际卖出', color: '#c03221', side: 'right' },
+        ];
+        const width = 1040, height = 410, left = 64, right = 22, top = 28, bottom = 48;
+        const plotWidth = width - left - right, plotHeight = height - top - bottom;
+        const prices = candles.flatMap((row) => [Number(row.low), Number(row.high)]).filter(Number.isFinite);
+        for (const definition of levelDefinitions) {
+          const markerPrice = Number(normalizedMarkers[definition.key]?.price);
+          if (Number.isFinite(markerPrice)) prices.push(markerPrice);
+        }
+        let minPrice = Math.min(...prices), maxPrice = Math.max(...prices);
+        const padding = Math.max(maxPrice * 0.01, (maxPrice - minPrice || 1) * 0.08);
+        minPrice -= padding; maxPrice += padding;
+        const step = plotWidth / candles.length;
+        const bodyWidth = Math.max(2, Math.min(8, step * 0.62));
+        const x = (index) => left + step * (index + 0.5);
+        const y = (price) => top + (maxPrice - Number(price)) / (maxPrice - minPrice) * plotHeight;
+        const ticks = Array.from({ length: 5 }, (_, index) => maxPrice - index * (maxPrice - minPrice) / 4);
+        const grid = ticks.map((tick) => `<line class="trend-grid-line" x1="${left}" y1="${y(tick)}" x2="${width-right}" y2="${y(tick)}"></line><text class="trend-axis-label" x="${left-8}" y="${y(tick)+4}" text-anchor="end">${escapeHtml(formatNumber(tick, 2))}</text>`).join('');
+        const candleSvg = candles.map((row, index) => {
+          const rising = Number(row.close) >= Number(row.open);
+          const color = rising ? '#b42318' : '#11845b';
+          const bodyTop = Math.min(y(row.open), y(row.close));
+          const bodyHeight = Math.max(1.5, Math.abs(y(row.open) - y(row.close)));
+          const candleLabel = `${row.date}，收盘 ¥${formatNumber(row.close, 3)}，涨跌幅 ${formatPct(row.change_pct, 2, true)}`;
+          return `<g class="trade-candle"><line x1="${x(index)}" y1="${y(row.high)}" x2="${x(index)}" y2="${y(row.low)}" stroke="${color}" stroke-width="1"></line><rect x="${x(index)-bodyWidth/2}" y="${bodyTop}" width="${bodyWidth}" height="${bodyHeight}" fill="${rising ? color : '#fff'}" stroke="${color}"></rect><rect class="trade-candle-hit" data-candle-index="${index}" x="${left + step * index}" y="${top}" width="${step}" height="${plotHeight}" tabindex="0" role="button" aria-label="${escapeHtml(candleLabel)}"><title>${escapeHtml(candleLabel)}</title></rect></g>`;
+        }).join('');
+        const levelSvg = levelDefinitions.map((definition) => {
+          const marker = normalizedMarkers[definition.key];
+          const price = Number(marker?.price);
+          if (!Number.isFinite(price)) return '';
+          const py = y(price);
+          const textX = definition.side === 'left' ? left + 7 : width - right - 7;
+          const textAnchor = definition.side === 'left' ? 'start' : 'end';
+          const dateIndex = marker?.date ? candles.findIndex((row) => row.date === marker.date) : -1;
+          const eventMarker = definition.key.startsWith('actual_') && dateIndex >= 0
+            ? `<line x1="${x(dateIndex)}" y1="${top}" x2="${x(dateIndex)}" y2="${height-bottom}" stroke="${definition.color}" stroke-width="1" stroke-dasharray="3 5" opacity="0.7"></line><circle cx="${x(dateIndex)}" cy="${py}" r="5" fill="${definition.color}" stroke="#fff" stroke-width="2"></circle>`
+            : '';
+          return `<g data-trade-level="${definition.key}"><line x1="${left}" y1="${py}" x2="${width-right}" y2="${py}" stroke="${definition.color}" stroke-width="1.8" stroke-dasharray="8 6"></line>${eventMarker}<text x="${textX}" y="${Math.max(top + 13, py - 5)}" text-anchor="${textAnchor}" fill="${definition.color}" font-size="12" font-weight="700" paint-order="stroke" stroke="#fff" stroke-width="3">${escapeHtml(definition.label)} ¥${escapeHtml(formatNumber(price, 3))}</text></g>`;
+        }).join('');
+        const labelIndexes = [...new Set([0, Math.floor((candles.length - 1) / 2), candles.length - 1])];
+        const labels = labelIndexes.map((index) => `<text class="trend-axis-label" x="${x(index)}" y="${height-16}" text-anchor="middle">${escapeHtml(candles[index].date)}</text>`).join('');
+        const controls = levelDefinitions.map((definition) => {
+          const available = Number.isFinite(Number(normalizedMarkers[definition.key]?.price));
+          return `<label class="trade-chart-legend" style="color:${definition.color}"><input type="checkbox" data-trade-level-toggle="${definition.key}" ${available ? 'checked' : 'disabled'}><span class="trade-chart-swatch"></span><span>${escapeHtml(definition.label)}</span></label>`;
+        }).join('');
+        el.innerHTML = `<div class="trade-chart-toolbar">${controls}<div class="trade-candle-readout muted" id="portfolioTradeCandleReadout">点击任意一天的 K 线柱，查看收盘价和当日涨跌幅。</div></div><svg class="trade-candle-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="真实日 K 线及推荐、实际买卖价格线">${grid}${levelSvg}${candleSvg}${labels}</svg>`;
+
+        const selectCandle = (index) => {
+          const row = candles[index];
+          if (!row) return;
+          el.querySelectorAll('.trade-candle-hit.selected').forEach((node) => node.classList.remove('selected'));
+          const target = el.querySelector(`.trade-candle-hit[data-candle-index="${index}"]`);
+          if (target) target.classList.add('selected');
+          const readout = el.querySelector('#portfolioTradeCandleReadout');
+          if (readout) {
+            readout.className = `trade-candle-readout ${valueClass(row.change_pct)}`;
+            readout.textContent = `${row.date} · 收盘 ¥${formatNumber(row.close, 3)} · 当日涨跌 ${formatPct(row.change_pct, 2, true)} · 开/高/低 ¥${formatNumber(row.open, 3)} / ¥${formatNumber(row.high, 3)} / ¥${formatNumber(row.low, 3)}`;
+          }
+        };
+        el.querySelectorAll('.trade-candle-hit').forEach((node) => {
+          node.addEventListener('click', () => selectCandle(Number(node.dataset.candleIndex)));
+          node.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              selectCandle(Number(node.dataset.candleIndex));
+            }
+          });
+        });
+        el.querySelectorAll('[data-trade-level-toggle]').forEach((input) => {
+          input.addEventListener('change', () => {
+            el.querySelectorAll(`[data-trade-level="${input.dataset.tradeLevelToggle}"]`).forEach((layer) => {
+              layer.style.display = input.checked ? '' : 'none';
+            });
+          });
+        });
+      }
+
+      async function openPortfolioTradeDetail(tradeId) {
+        const modal = document.getElementById('portfolioTradeModal');
+        modal.classList.add('open');
+        document.getElementById('portfolioTradeTitle').textContent = '模拟成交详情';
+        document.getElementById('portfolioTradeStatus').textContent = '正在读取真实行情。';
+        document.getElementById('portfolioTradeFacts').innerHTML = '';
+        document.getElementById('portfolioTradeExecutions').innerHTML = '';
+        document.getElementById('portfolioTradeChart').innerHTML = '<div class="backtest-chart-empty">正在绘制 K 线。</div>';
+        try {
+          const data = await api(`/api/portfolio-validation/trade?trade_id=${encodeURIComponent(tradeId)}`);
+          const trade = data.trade || {};
+          document.getElementById('portfolioTradeTitle').textContent = `${trade.symbol || '-'} ${trade.name || ''}`.trim();
+          document.getElementById('portfolioTradeStatus').textContent = `${trade.algorithm_label || trade.algorithm_key || '-'} · ${trade.status_label || '-'} · 推荐日 ${trade.recommendation_date || '-'}`;
+          const quote = data.quote || {};
+          const quoteValue = quote.current_price == null
+            ? '-'
+            : `¥${formatNumber(quote.current_price, 3)} / ${formatPct(quote.change_pct, 2, true)}`;
+          const facts = [
+            ['交易状态', trade.status_label || '-', ''],
+            ['当前价格 / 当日涨跌', quoteValue, valueClass(quote.change_pct)],
+            ['行情日期', `${quote.quote_date || '-'}${quote.updated_at ? ` ${String(quote.updated_at).slice(11, 19)}` : ''}`, ''],
+            ['计划买入窗口', `${trade.buy_start || '-'} 至 ${trade.buy_end || '-'}`, ''],
+            ['计划卖出窗口', `${trade.sell_start || '-'} 至 ${trade.sell_end || '-'}`, ''],
+            ['推荐买入价', trade.recommended_entry_price == null ? '-' : `¥${formatNumber(trade.recommended_entry_price, 3)}`, ''],
+          ];
+          document.getElementById('portfolioTradeFacts').innerHTML = `<div class="trade-facts">${facts.map(([label, value, className]) => `<div class="trade-fact"><div class="trade-fact-label">${escapeHtml(label)}</div><div class="trade-fact-value ${escapeHtml(className)}">${escapeHtml(value)}</div></div>`).join('')}</div>`;
+          const buyText = trade.actual_entry_date
+            ? `${trade.actual_entry_date}，以 ¥${formatNumber(trade.actual_entry_price, 3)} 买入`
+            : `尚未买入${trade.unfilled_reason ? `：${trade.unfilled_reason}` : ''}`;
+          const sellText = trade.actual_exit_date
+            ? `${trade.actual_exit_date}，以 ¥${formatNumber(trade.actual_exit_price, 3)} 卖出`
+            : trade.mark_date ? `仍在持仓；${trade.mark_date} 收盘价 ¥${formatNumber(trade.mark_price, 3)}` : '尚未卖出';
+          document.getElementById('portfolioTradeExecutions').innerHTML = `<div class="trade-execution-line positive-text">实际买入：${escapeHtml(buyText)}</div><div class="trade-execution-line ${trade.actual_exit_date ? 'negative-text' : ''}">实际卖出：${escapeHtml(sellText)}</div>`;
+          renderPortfolioTradeChart(data.candles || [], data.markers || {});
+        } catch (error) {
+          document.getElementById('portfolioTradeStatus').textContent = `读取失败：${String(error)}`;
+          document.getElementById('portfolioTradeChart').innerHTML = '<div class="backtest-chart-empty">无法读取这笔交易详情。</div>';
         }
       }
 
@@ -3461,6 +3782,203 @@
         renderReportGenerationSelection();
         if (options.refreshReport) loadReport(currentReport);
         return data;
+      }
+
+      function currentAlgorithmGuideItem() {
+        return algorithmGuideState.algorithms.find((item) => item.key === algorithmGuideState.selectedAlgorithm) || null;
+      }
+
+      function currentAlgorithmGuideDocument() {
+        const item = currentAlgorithmGuideItem();
+        return item?.guides?.[algorithmGuideState.selectedPeriod] || null;
+      }
+
+      function setAlgorithmGuideStatus(message, options = {}) {
+        document.getElementById('algorithmGuideSaveStatus').textContent = message || '-';
+        if (options.main) document.getElementById('algorithmGuideStatus').textContent = message || '-';
+      }
+
+      function setAlgorithmGuideDirty(dirty) {
+        algorithmGuideState.dirty = Boolean(dirty);
+        document.getElementById('algorithmGuideEditor').classList.toggle('dirty', algorithmGuideState.dirty);
+        if (algorithmGuideState.dirty) setAlgorithmGuideStatus('有未保存修改');
+      }
+
+      function confirmDiscardAlgorithmGuideChanges() {
+        if (!algorithmGuideState.dirty) return true;
+        if (!confirm('当前算法说明有未保存修改，确定放弃这些修改吗？')) return false;
+        const documentData = currentAlgorithmGuideDocument();
+        document.getElementById('algorithmGuideEditor').value = documentData?.content || '';
+        setAlgorithmGuideDirty(false);
+        setAlgorithmGuideStatus('未保存修改已放弃');
+        return true;
+      }
+
+      function renderAlgorithmGuideList() {
+        const container = document.getElementById('helpAlgorithmList');
+        if (!algorithmGuideState.algorithms.length) {
+          container.innerHTML = '<div class="muted" style="padding:12px;">暂无可用算法</div>';
+          return;
+        }
+        container.innerHTML = algorithmGuideState.algorithms.map((item) => `
+          <button type="button" class="help-algorithm-item ${item.key === algorithmGuideState.selectedAlgorithm ? 'active' : ''}" data-guide-algorithm="${escapeHtml(item.key)}">
+            <span class="help-algorithm-name">${escapeHtml(item.label || item.key)}</span>
+            <span class="help-algorithm-meta">${escapeHtml(item.key)} · v${escapeHtml(item.version || '-')}<br>${escapeHtml(item.production_ready ? '生产门禁通过' : '研究/质量门禁状态见说明')}</span>
+          </button>
+        `).join('');
+        container.querySelectorAll('[data-guide-algorithm]').forEach((button) => {
+          button.addEventListener('click', () => {
+            const next = button.dataset.guideAlgorithm;
+            if (!next || next === algorithmGuideState.selectedAlgorithm) return;
+            if (!confirmDiscardAlgorithmGuideChanges()) return;
+            algorithmGuideState.selectedAlgorithm = next;
+            setAlgorithmGuideDirty(false);
+            renderAlgorithmGuideWorkspace();
+          });
+        });
+      }
+
+      function renderAlgorithmGuidePeriods() {
+        const container = document.getElementById('helpPeriodTabs');
+        container.innerHTML = algorithmGuideState.periods.map((period) => `
+          <button type="button" class="help-period-tab ${period.key === algorithmGuideState.selectedPeriod ? 'active' : ''}" data-guide-period="${escapeHtml(period.key)}" role="tab" aria-selected="${period.key === algorithmGuideState.selectedPeriod ? 'true' : 'false'}">
+            ${escapeHtml(period.label)}
+          </button>
+        `).join('');
+        container.querySelectorAll('[data-guide-period]').forEach((button) => {
+          button.addEventListener('click', () => {
+            const next = button.dataset.guidePeriod;
+            if (!next || next === algorithmGuideState.selectedPeriod) return;
+            if (!confirmDiscardAlgorithmGuideChanges()) return;
+            algorithmGuideState.selectedPeriod = next;
+            setAlgorithmGuideDirty(false);
+            renderAlgorithmGuideWorkspace();
+          });
+        });
+      }
+
+      function renderAlgorithmGuideWorkspace() {
+        renderAlgorithmGuideList();
+        renderAlgorithmGuidePeriods();
+        const item = currentAlgorithmGuideItem();
+        const documentData = currentAlgorithmGuideDocument();
+        const editor = document.getElementById('algorithmGuideEditor');
+        const saveButton = document.getElementById('algorithmGuideSaveBtn');
+        const reloadButton = document.getElementById('algorithmGuideReloadBtn');
+        if (!item || !documentData) {
+          document.getElementById('algorithmGuideTitle').textContent = '请选择算法和报告周期';
+          document.getElementById('algorithmGuideMeta').textContent = '-';
+          editor.value = '';
+          editor.disabled = true;
+          saveButton.disabled = true;
+          reloadButton.disabled = true;
+          setAlgorithmGuideStatus('暂无可编辑内容');
+          return;
+        }
+        const periodLabel = reportLabels[algorithmGuideState.selectedPeriod] || algorithmGuideState.selectedPeriod;
+        document.getElementById('algorithmGuideTitle').textContent = `${item.label || item.key} · ${periodLabel}`;
+        document.getElementById('algorithmGuideMeta').textContent = `${documentData.path} · ${documentData.updated_at} · ${formatCount(documentData.size)} 字节`;
+        editor.value = documentData.content || '';
+        editor.disabled = false;
+        saveButton.disabled = false;
+        reloadButton.disabled = false;
+        setAlgorithmGuideDirty(false);
+        setAlgorithmGuideStatus('内容来自本地 Markdown，可直接修改后确认保存');
+      }
+
+      async function loadAlgorithmGuides(options = {}) {
+        if (algorithmGuideState.loading) return;
+        if (algorithmGuideState.loaded && !options.force) {
+          renderAlgorithmGuideWorkspace();
+          return;
+        }
+        if (options.force && !confirmDiscardAlgorithmGuideChanges()) return;
+        algorithmGuideState.loading = true;
+        document.getElementById('algorithmGuideEditor').disabled = true;
+        document.getElementById('algorithmGuideSaveBtn').disabled = true;
+        document.getElementById('algorithmGuideReloadBtn').disabled = true;
+        setAlgorithmGuideStatus('正在读取本地算法说明 Markdown…', { main: true });
+        try {
+          const previousAlgorithm = algorithmGuideState.selectedAlgorithm;
+          const data = await api('/api/algorithm-guides');
+          algorithmGuideState.algorithms = data.algorithms || [];
+          algorithmGuideState.periods = data.periods || [
+            { key: 'daily', label: '日报' },
+            { key: 'weekly', label: '周报' },
+            { key: 'monthly', label: '月报' },
+          ];
+          algorithmGuideState.selectedAlgorithm = algorithmGuideState.algorithms.some((item) => item.key === previousAlgorithm)
+            ? previousAlgorithm
+            : (algorithmGuideState.algorithms[0]?.key || '');
+          if (!algorithmGuideState.periods.some((item) => item.key === algorithmGuideState.selectedPeriod)) {
+            algorithmGuideState.selectedPeriod = algorithmGuideState.periods[0]?.key || 'daily';
+          }
+          algorithmGuideState.loaded = true;
+          setAlgorithmGuideDirty(false);
+          document.getElementById('algorithmGuideStatus').textContent = `本地目录：${data.directory || 'docs/algorithm_guides'}；每个算法分别保存日报、周报、月报说明。`;
+          renderAlgorithmGuideWorkspace();
+        } catch (err) {
+          setAlgorithmGuideStatus(`读取失败：${String(err)}`, { main: true });
+          failOperation('读取算法说明', err);
+        } finally {
+          algorithmGuideState.loading = false;
+        }
+      }
+
+      async function saveAlgorithmGuide() {
+        const item = currentAlgorithmGuideItem();
+        const documentData = currentAlgorithmGuideDocument();
+        if (!item || !documentData) return;
+        const button = document.getElementById('algorithmGuideSaveBtn');
+        const content = document.getElementById('algorithmGuideEditor').value;
+        button.disabled = true;
+        beginOperation('保存算法说明', `${item.label || item.key} · ${reportLabels[algorithmGuideState.selectedPeriod] || algorithmGuideState.selectedPeriod}`);
+        try {
+          const result = await api('/api/algorithm-guides/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              algorithm: item.key,
+              period: algorithmGuideState.selectedPeriod,
+              content,
+            }),
+          });
+          documentData.content = content;
+          documentData.path = result.path || documentData.path;
+          documentData.updated_at = result.updated_at || documentData.updated_at;
+          documentData.size = result.size ?? documentData.size;
+          document.getElementById('algorithmGuideMeta').textContent = `${documentData.path} · ${documentData.updated_at} · ${formatCount(documentData.size)} 字节`;
+          setAlgorithmGuideDirty(false);
+          setAlgorithmGuideStatus('已确认保存到本地 Markdown');
+          completeOperation('保存算法说明', `${result.path} 已保存`);
+          loadMarkdownList().catch(() => {});
+        } catch (err) {
+          setAlgorithmGuideStatus(`保存失败：${String(err)}`);
+          failOperation('保存算法说明', err);
+        } finally {
+          button.disabled = false;
+        }
+      }
+
+      async function setHelpTab(tab) {
+        const next = tab === 'algorithms' ? 'algorithms' : 'usage';
+        if (next !== algorithmGuideState.activeHelpTab && !confirmDiscardAlgorithmGuideChanges()) return;
+        algorithmGuideState.activeHelpTab = next;
+        document.querySelectorAll('[data-help-tab]').forEach((button) => {
+          const active = button.dataset.helpTab === next;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        document.getElementById('helpUsagePanel').hidden = next !== 'usage';
+        document.getElementById('helpAlgorithmsPanel').hidden = next !== 'algorithms';
+        document.getElementById('helpTitle').textContent = next === 'algorithms' ? '算法说明' : '使用说明';
+        if (next === 'algorithms') await loadAlgorithmGuides();
+      }
+
+      function closeHelpModal() {
+        if (!confirmDiscardAlgorithmGuideChanges()) return;
+        document.getElementById('helpModal').classList.remove('open');
+        setAlgorithmGuideDirty(false);
       }
 
       function renderAlgorithmRunsTable() {
@@ -5457,10 +5975,38 @@
         portfolioValidationState.pageSize = Number(event.target.value || 20);
         loadPortfolioValidation({ page: 1 }).catch(() => {});
       });
+      document.getElementById('portfolioValidationTradesTable').addEventListener('change', (event) => {
+        if (event.target.id === 'portfolioValidationSourceFilter') portfolioValidationState.tradeFilters.source = event.target.value;
+        if (event.target.id === 'portfolioValidationStatusFilter') portfolioValidationState.tradeFilters.status = event.target.value;
+        if (event.target.id === 'portfolioValidationAssetFilter') portfolioValidationState.tradeFilters.assetType = event.target.value;
+        if (['portfolioValidationSourceFilter', 'portfolioValidationStatusFilter', 'portfolioValidationAssetFilter'].includes(event.target.id)) {
+          loadPortfolioValidation({ page: 1 }).catch(() => {});
+        }
+      });
+      let portfolioValidationSearchTimer = null;
+      document.getElementById('portfolioValidationTradesTable').addEventListener('input', (event) => {
+        if (event.target.id !== 'portfolioValidationTradeSearch') return;
+        portfolioValidationState.tradeFilters.search = event.target.value || '';
+        clearTimeout(portfolioValidationSearchTimer);
+        portfolioValidationSearchTimer = setTimeout(() => loadPortfolioValidation({ page: 1 }).catch(() => {}), 250);
+      });
+      document.getElementById('portfolioValidationAnalyticsBtn').addEventListener('click', () => document.getElementById('portfolioValidationAnalyticsModal').classList.add('open'));
+      document.getElementById('closePortfolioValidationAnalyticsBtn').addEventListener('click', () => document.getElementById('portfolioValidationAnalyticsModal').classList.remove('open'));
+      document.getElementById('portfolioValidationAnalyticsModal').addEventListener('click', (event) => {
+        if (event.target.id === 'portfolioValidationAnalyticsModal') document.getElementById('portfolioValidationAnalyticsModal').classList.remove('open');
+      });
       document.getElementById('portfolioValidationPager').addEventListener('click', (event) => {
         const button = event.target.closest('button[data-validation-page]');
         if (!button || button.disabled) return;
         loadPortfolioValidation({ page: Number(button.dataset.validationPage) }).catch(() => {});
+      });
+      document.getElementById('portfolioValidationTradesTable').addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-trade-id]');
+        if (button) openPortfolioTradeDetail(button.dataset.tradeId);
+      });
+      document.getElementById('closePortfolioTradeBtn').addEventListener('click', () => document.getElementById('portfolioTradeModal').classList.remove('open'));
+      document.getElementById('portfolioTradeModal').addEventListener('click', (event) => {
+        if (event.target.id === 'portfolioTradeModal') document.getElementById('portfolioTradeModal').classList.remove('open');
       });
       document.getElementById('holdingActionsTable').addEventListener('click', (event) => {
         const button = event.target.closest('button[data-holding-delete]');
@@ -5632,9 +6178,20 @@
         if (event.target.id === 'algorithmDeleteModal') closeAlgorithmDelete();
       });
       document.getElementById('helpBtn').addEventListener('click', () => document.getElementById('helpModal').classList.add('open'));
-      document.getElementById('closeHelpBtn').addEventListener('click', () => document.getElementById('helpModal').classList.remove('open'));
+      document.querySelectorAll('[data-help-tab]').forEach((button) => {
+        button.addEventListener('click', () => setHelpTab(button.dataset.helpTab).catch((err) => failOperation('切换帮助内容', err)));
+      });
+      document.getElementById('algorithmGuideEditor').addEventListener('input', () => setAlgorithmGuideDirty(true));
+      document.getElementById('algorithmGuideReloadBtn').addEventListener('click', () => loadAlgorithmGuides({ force: true }));
+      document.getElementById('algorithmGuideSaveBtn').addEventListener('click', saveAlgorithmGuide);
+      document.getElementById('closeHelpBtn').addEventListener('click', closeHelpModal);
       document.getElementById('helpModal').addEventListener('click', (event) => {
-        if (event.target.id === 'helpModal') document.getElementById('helpModal').classList.remove('open');
+        if (event.target.id === 'helpModal') closeHelpModal();
+      });
+      window.addEventListener('beforeunload', (event) => {
+        if (!algorithmGuideState.dirty) return;
+        event.preventDefault();
+        event.returnValue = '';
       });
       document.querySelectorAll('.tab').forEach((btn) => {
         btn.addEventListener('click', () => {

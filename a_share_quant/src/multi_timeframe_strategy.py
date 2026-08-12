@@ -9,7 +9,7 @@ import pandas as pd
 
 
 ALGORITHM_KEY = "multi_timeframe_rotation"
-ENGINE_VERSION = "multi_timeframe_rotation_v4"
+ENGINE_VERSION = "multi_timeframe_rotation_v5"
 
 STOCK_STRATEGIES = {
     "daily": "mtf_stock_daily_setup",
@@ -30,7 +30,8 @@ DEFAULT_CONFIG = {
         "weekly_target_size": 15,
         "weekly_keep_rank": 30,
         "weekly_exit_rank": 40,
-        "maximum_position": 0.08,
+        "minimum_total_position": 0.10,
+        "maximum_position": 0.10,
         "maximum_industry_weight": 0.25,
         "stop_loss_pct": 0.07,
         "stop_loss_pct_by_period": {"daily": 0.05, "weekly": 0.07, "monthly": 0.07},

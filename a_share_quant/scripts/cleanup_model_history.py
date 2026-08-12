@@ -20,7 +20,7 @@ from src.ml_engine import _training_report
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "data" / "quant_data.sqlite"
 KEEP_ML_MODELS = {"random_forest", "extra_trees"}
-REMOVE_ALGORITHMS = {"ml_ensemble", "ml_gradient_boosting", "ml_xgboost"}
+REMOVE_ALGORITHMS = {"ml_ensemble", "ml_gradient_boosting", "ml_xgboost", "ml_random_forest"}
 
 
 def _read_json(path: Path) -> dict:
@@ -111,7 +111,7 @@ def cleanup(apply: bool = False) -> dict:
     report = {
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "applied": bool(apply),
-        "kept_ml_recommendation_algorithms": ["ml_random_forest", "ml_extra_trees"],
+        "kept_ml_recommendation_algorithms": ["ml_extra_trees"],
         "removed_ml_recommendation_algorithms": sorted(REMOVE_ALGORITHMS),
         "active_ml_training_run": active_ml_run,
         "active_cycle_training_runs": sorted(active_cycle_runs),

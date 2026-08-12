@@ -33,11 +33,19 @@ BENCHMARKS = {
 }
 
 STATUS_LABELS = {
-    "pending": "等待成交",
+    "pending": "计划买入",
     "open": "持仓中",
-    "evaluated": "已完成",
-    "not_filled": "未成交",
+    "evaluated": "已卖出",
+    "not_filled": "未买入",
     "no_data": "缺少行情",
+}
+
+STATUS_PRIORITY = {
+    "evaluated": 5,
+    "open": 4,
+    "pending": 3,
+    "not_filled": 2,
+    "no_data": 1,
 }
 
 
@@ -54,6 +62,140 @@ def _date(value: Any) -> dt.date | None:
         return dt.date.fromisoformat(str(value)[:10])
     except (TypeError, ValueError):
         return None
+
+
+def _trade_cycle_key(values: dict) -> str:
+    identity = "|".join(str(values.get(key) or "") for key in (
+        "algorithm_key", "scope", "symbol", "buy_start", "buy_end", "sell_start", "sell_end",
+    ))
+    return "cycle_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+
+
+def _archive_duplicate_trade_cycles(conn: sqlite3.Connection) -> None:
+    """保留历史行，但每个算法、标的和目标交易周期只暴露一笔交易。"""
+    cursor = conn.execute(
+        "SELECT * FROM portfolio_simulated_trades WHERE COALESCE(is_superseded, 0) = 0"
+    )
+    columns = [str(item[0]) for item in cursor.description]
+    rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    for row in rows:
+        calculated = str(row.get("cycle_key") or _trade_cycle_key(row))
+        row["_cycle_key_changed"] = row.get("cycle_key") != calculated
+        row["cycle_key"] = calculated
+
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(str(row["cycle_key"]), []).append(row)
+    archived_ids: set[str] = set()
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        keep = max(group, key=lambda row: (
+            STATUS_PRIORITY.get(str(row.get("status") or ""), 0),
+            sum(row.get(key) is not None for key in (
+                "actual_entry_date", "actual_entry_price", "actual_exit_date", "actual_exit_price",
+                "mark_date", "mark_price", "net_return_pct",
+            )),
+            str(row.get("updated_at") or row.get("created_at") or ""),
+            str(row.get("trade_id") or ""),
+        ))
+        for row in group:
+            if row["trade_id"] == keep["trade_id"]:
+                continue
+            conn.execute("""
+                UPDATE portfolio_simulated_trades
+                SET is_superseded = 1, superseded_by_trade_id = ?
+                WHERE trade_id = ?
+            """, (keep["trade_id"], row["trade_id"]))
+            archived_ids.add(str(row["trade_id"]))
+
+    active_groups: dict[tuple[str, str, str], list[dict]] = {}
+    for row in rows:
+        if str(row["trade_id"]) in archived_ids or row.get("status") not in {"pending", "open"}:
+            continue
+        key = (str(row.get("algorithm_key") or ""), str(row.get("scope") or ""), str(row.get("symbol") or ""))
+        active_groups.setdefault(key, []).append(row)
+    for group in active_groups.values():
+        ordered = sorted(group, key=lambda row: (
+            str(row.get("buy_start") or row.get("recommendation_date") or ""),
+            str(row.get("sell_end") or row.get("valid_until") or row.get("buy_end") or ""),
+        ))
+        clusters: list[list[dict]] = []
+        cluster_end = ""
+        for row in ordered:
+            start = str(row.get("buy_start") or row.get("recommendation_date") or "")
+            end = str(row.get("sell_end") or row.get("valid_until") or row.get("buy_end") or start)
+            if not clusters or (cluster_end and start > cluster_end):
+                clusters.append([row])
+                cluster_end = end
+            else:
+                clusters[-1].append(row)
+                cluster_end = max(cluster_end, end)
+        for cluster in clusters:
+            if len(cluster) < 2:
+                continue
+            keep = min(cluster, key=lambda row: (
+                0 if row.get("status") == "open" else 1,
+                0 if row.get("actual_entry_date") else 1,
+                str(row.get("actual_entry_date") or row.get("buy_start") or "9999-12-31"),
+                str(row.get("created_at") or ""),
+                str(row.get("trade_id") or ""),
+            ))
+            for row in cluster:
+                if row["trade_id"] == keep["trade_id"]:
+                    continue
+                conn.execute("""
+                    UPDATE portfolio_simulated_trades
+                    SET is_superseded = 1, superseded_by_trade_id = ?
+                    WHERE trade_id = ?
+                """, (keep["trade_id"], row["trade_id"]))
+                archived_ids.add(str(row["trade_id"]))
+
+    completed_groups: dict[tuple[str, str, str], list[dict]] = {}
+    for row in rows:
+        if str(row["trade_id"]) in archived_ids or row.get("status") != "evaluated":
+            continue
+        if not row.get("actual_entry_date") or not row.get("actual_exit_date"):
+            continue
+        key = (str(row.get("algorithm_key") or ""), str(row.get("scope") or ""), str(row.get("symbol") or ""))
+        completed_groups.setdefault(key, []).append(row)
+    for group in completed_groups.values():
+        ordered = sorted(group, key=lambda row: (
+            str(row.get("actual_entry_date") or ""), str(row.get("actual_exit_date") or ""),
+        ))
+        clusters: list[list[dict]] = []
+        cluster_end = ""
+        for row in ordered:
+            start = str(row["actual_entry_date"])
+            end = str(row["actual_exit_date"])
+            if not clusters or (cluster_end and start > cluster_end):
+                clusters.append([row])
+                cluster_end = end
+            else:
+                clusters[-1].append(row)
+                cluster_end = max(cluster_end, end)
+        for cluster in clusters:
+            if len(cluster) < 2:
+                continue
+            keep = min(cluster, key=lambda row: (
+                str(row.get("actual_entry_date") or ""), str(row.get("created_at") or ""),
+            ))
+            for row in cluster:
+                if row["trade_id"] == keep["trade_id"]:
+                    continue
+                conn.execute("""
+                    UPDATE portfolio_simulated_trades
+                    SET is_superseded = 1, superseded_by_trade_id = ?
+                    WHERE trade_id = ?
+                """, (keep["trade_id"], row["trade_id"]))
+                archived_ids.add(str(row["trade_id"]))
+    for row in rows:
+        if not row.get("_cycle_key_changed"):
+            continue
+        conn.execute(
+            "UPDATE portfolio_simulated_trades SET cycle_key = ? WHERE trade_id = ?",
+            (row["cycle_key"], row["trade_id"]),
+        )
 
 
 def ensure_portfolio_validation_schema(conn: sqlite3.Connection) -> None:
@@ -97,10 +239,16 @@ def ensure_portfolio_validation_schema(conn: sqlite3.Connection) -> None:
             max_drawdown_pct REAL,
             holding_trade_days INTEGER,
             data_through TEXT,
+            recommendation_score REAL,
+            recommendation_rating INTEGER,
             benchmark_hs300_pct REAL,
             benchmark_csi500_pct REAL,
             benchmark_csi1000_pct REAL,
             updated_at TEXT,
+            cycle_key TEXT,
+            selection_source TEXT,
+            is_superseded INTEGER NOT NULL DEFAULT 0,
+            superseded_by_trade_id TEXT,
             FOREIGN KEY (decision_id) REFERENCES executable_portfolio_runs(decision_id)
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_portfolio_trade_decision_symbol
@@ -118,6 +266,98 @@ def ensure_portfolio_validation_schema(conn: sqlite3.Connection) -> None:
             status TEXT NOT NULL
         );
     """)
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(portfolio_simulated_trades)")}
+    migrations = {
+        "cycle_key": "TEXT",
+        "selection_source": "TEXT",
+        "recommendation_score": "REAL",
+        "recommendation_rating": "INTEGER",
+        "is_superseded": "INTEGER NOT NULL DEFAULT 0",
+        "superseded_by_trade_id": "TEXT",
+    }
+    for column, declaration in migrations.items():
+        if column not in columns:
+            conn.execute(f"ALTER TABLE portfolio_simulated_trades ADD COLUMN {column} {declaration}")
+    # 老模拟交易沿用其生成组合时的裁决分数；旧组合明细未固化分数时，
+    # 再回溯当期推荐记录，避免页面长期显示为空。
+    tables = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if {"executable_portfolio_runs", "recommendation_items"}.issubset(tables):
+        conn.execute("""
+            UPDATE portfolio_simulated_trades
+            SET recommendation_score = COALESCE(
+                recommendation_score,
+                (
+                    SELECT MAX(COALESCE(ri.algorithm_score, ri.base_score))
+                    FROM executable_portfolio_runs epr
+                    JOIN recommendation_items ri
+                      ON ri.run_id IN (
+                          json_extract(epr.source_run_ids, '$.daily'),
+                          json_extract(epr.source_run_ids, '$.weekly'),
+                          json_extract(epr.source_run_ids, '$.monthly')
+                      )
+                    WHERE epr.decision_id = portfolio_simulated_trades.decision_id
+                      AND ri.symbol = portfolio_simulated_trades.symbol
+                )
+            )
+            WHERE recommendation_score IS NULL
+        """)
+    if {"executable_portfolio_runs", "recommendation_runs"}.issubset(tables):
+        conn.execute("""
+            UPDATE portfolio_simulated_trades
+            SET selection_source = COALESCE(
+                (
+                    SELECT CASE
+                        WHEN time(rr.created_at) >= '12:00:00' AND time(rr.created_at) < '15:40:00' THEN '午报'
+                        WHEN time(rr.created_at) >= '15:40:00' THEN '晚报'
+                        ELSE '未知来源'
+                    END
+                    FROM executable_portfolio_runs epr
+                    JOIN recommendation_runs rr
+                      ON rr.run_id = json_extract(epr.source_run_ids, '$.daily')
+                    WHERE epr.decision_id = portfolio_simulated_trades.decision_id
+                    LIMIT 1
+                ),
+                '未知来源'
+            )
+            WHERE selection_source IS NULL OR selection_source = '' OR selection_source = '未知来源'
+        """)
+    if "system_task_runs" in tables:
+        conn.execute("""
+            UPDATE portfolio_simulated_trades
+            SET selection_source = COALESCE(
+                (
+                    SELECT CASE
+                        WHEN time(str.started_at) >= '12:00:00' AND time(str.started_at) < '15:40:00' THEN '午报'
+                        WHEN time(str.started_at) >= '15:40:00' THEN '晚报'
+                        ELSE '未知来源'
+                    END
+                    FROM system_task_runs str
+                    WHERE str.label IN ('一键生成所有报告', '生成日报')
+                      AND str.status = 'complete'
+                      AND date(str.started_at) = portfolio_simulated_trades.recommendation_date
+                    ORDER BY str.started_at DESC
+                    LIMIT 1
+                ),
+                '未知来源'
+            )
+            WHERE selection_source IS NULL OR selection_source = '' OR selection_source = '未知来源'
+        """)
+    conn.execute("""
+        UPDATE portfolio_simulated_trades
+        SET recommendation_score = MIN(100.0, MAX(1.0, recommendation_score))
+        WHERE recommendation_score IS NOT NULL
+    """)
+    conn.execute("""
+        UPDATE portfolio_simulated_trades
+        SET recommendation_rating = MIN(5, MAX(1, CAST((recommendation_score - 50.0) / 10.0 AS INTEGER) + 1))
+        WHERE recommendation_score IS NOT NULL
+    """)
+    _archive_duplicate_trade_cycles(conn)
+    conn.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_portfolio_trade_active_cycle
+        ON portfolio_simulated_trades(cycle_key)
+        WHERE is_superseded = 0 AND cycle_key IS NOT NULL
+    """)
 
 
 def register_portfolio_trades(conn: sqlite3.Connection, payload: dict, decision_id: str) -> int:
@@ -126,16 +366,50 @@ def register_portfolio_trades(conn: sqlite3.Connection, payload: dict, decision_
     now = dt.datetime.now().isoformat(timespec="seconds")
     inserted = 0
     for item in payload.get("selected_items", []):
-        identity = f"{decision_id}|{item.get('symbol', '')}"
-        trade_id = "sim_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
+        cycle_values = {
+            "algorithm_key": payload.get("algorithm_key"),
+            "scope": payload.get("scope"),
+            "symbol": item.get("symbol"),
+            "buy_start": item.get("buy_start"),
+            "buy_end": item.get("buy_end"),
+            "sell_start": item.get("sell_start"),
+            "sell_end": item.get("sell_end"),
+        }
+        cycle_key = _trade_cycle_key(cycle_values)
+        existing = conn.execute("""
+            SELECT trade_id FROM portfolio_simulated_trades
+            WHERE cycle_key = ? AND COALESCE(is_superseded, 0) = 0
+            LIMIT 1
+        """, (cycle_key,)).fetchone()
+        if existing:
+            continue
+
+        cycle_start = str(item.get("buy_start") or payload.get("as_of_date") or "")
+        cycle_end = str(item.get("sell_end") or item.get("valid_until") or item.get("buy_end") or cycle_start)
+        overlapping = conn.execute("""
+            SELECT trade_id FROM portfolio_simulated_trades
+            WHERE algorithm_key = ? AND scope = ? AND symbol = ?
+              AND status IN ('pending', 'open') AND COALESCE(is_superseded, 0) = 0
+              AND COALESCE(buy_start, recommendation_date) <= ?
+              AND COALESCE(sell_end, valid_until, buy_end, recommendation_date) >= ?
+            ORDER BY created_at DESC LIMIT 1
+        """, (
+            payload.get("algorithm_key"), payload.get("scope"), item.get("symbol"),
+            cycle_end, cycle_start,
+        )).fetchone()
+        if overlapping:
+            continue
+
+        trade_id = "sim_" + hashlib.sha256(cycle_key.encode("utf-8")).hexdigest()[:20]
         cursor = conn.execute("""
             INSERT OR IGNORE INTO portfolio_simulated_trades (
                 trade_id, decision_id, created_at, recommendation_date, scope,
                 algorithm_key, algorithm_label, symbol, name, asset_type, industry,
                 target_weight_pct, recommended_entry_price, stop_loss, invalid_price,
                 predicted_sell_price, buy_start, buy_end, sell_start, sell_end,
-                valid_until, status, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                valid_until, status, updated_at, cycle_key, selection_source,
+                recommendation_score, recommendation_rating
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
         """, (
             trade_id, decision_id, now, payload.get("as_of_date"), payload.get("scope"),
             payload.get("algorithm_key"), payload.get("algorithm_label"), item.get("symbol"),
@@ -143,7 +417,8 @@ def register_portfolio_trades(conn: sqlite3.Connection, payload: dict, decision_
             item.get("target_weight_pct") or 0.0, item.get("entry_price"), item.get("stop_loss"),
             item.get("invalid_price"), item.get("predicted_sell_price"), item.get("buy_start"),
             item.get("buy_end"), item.get("sell_start"), item.get("sell_end"),
-            item.get("valid_until"), now,
+            item.get("valid_until"), now, cycle_key, item.get("selection_source") or "未知来源",
+            item.get("recommendation_score"), item.get("recommendation_rating"),
         ))
         inserted += max(0, cursor.rowcount)
     return inserted
@@ -197,7 +472,8 @@ def update_portfolio_validation(
         conn.row_factory = sqlite3.Row
         ensure_portfolio_validation_schema(conn)
         trades = [dict(row) for row in conn.execute(
-            "SELECT * FROM portfolio_simulated_trades ORDER BY recommendation_date, trade_id"
+            "SELECT * FROM portfolio_simulated_trades WHERE COALESCE(is_superseded, 0) = 0 "
+            "ORDER BY recommendation_date, trade_id"
         ).fetchall()]
         history_cache: dict[tuple[str, str], pd.DataFrame] = {}
         benchmark_cache = {
@@ -308,6 +584,29 @@ def _max_losing_streak(values: list[float]) -> int:
     return longest
 
 
+def _max_consecutive_loss_days(rows: list[dict]) -> int:
+    """按退出日汇总组合已实现收益，计算连续出现净亏损的天数。"""
+    by_day: dict[dt.date, float] = {}
+    for row in rows:
+        exit_date = _date(row.get("actual_exit_date"))
+        value = _float(row.get("net_return_pct"))
+        if not exit_date or value is None:
+            continue
+        by_day[exit_date] = by_day.get(exit_date, 0.0) + value * (_float(row.get("target_weight_pct"), 0.0) or 0.0)
+    return _max_losing_streak([by_day[day] for day in sorted(by_day)])
+
+
+def _daily_portfolio_returns(rows: list[dict]) -> list[float]:
+    by_day: dict[dt.date, float] = {}
+    for row in rows:
+        exit_date = _date(row.get("actual_exit_date"))
+        value = _float(row.get("net_return_pct"))
+        if not exit_date or value is None:
+            continue
+        by_day[exit_date] = by_day.get(exit_date, 0.0) + value * (_float(row.get("target_weight_pct"), 0.0) or 0.0)
+    return [by_day[day] for day in sorted(by_day)]
+
+
 def _metrics(values: list[float], seed_key: str) -> dict:
     clean = [float(value) for value in values if value is not None and math.isfinite(float(value))]
     count = len(clean)
@@ -316,10 +615,15 @@ def _metrics(values: list[float], seed_key: str) -> dict:
             "completed_count": 0, "average_return_pct": None, "ci95_low_pct": None,
             "ci95_high_pct": None, "median_return_pct": None, "worst_10pct_return_pct": None,
             "max_consecutive_losses": 0, "win_rate": None, "compounded_return_pct": None,
+            "profit_loss_ratio": None, "sharpe_ratio": None,
         }
     low, high = _confidence_interval(clean, seed_key)
     tail_size = max(1, int(math.ceil(count * 0.10)))
     compounded = (float(np.prod(1.0 + np.asarray(clean) / 100.0)) - 1.0) * 100.0
+    profits = [value for value in clean if value > 0]
+    losses = [-value for value in clean if value < 0]
+    profit_loss_ratio = (float(np.mean(profits)) / float(np.mean(losses))) if profits and losses else None
+    sharpe_ratio = (float(np.mean(clean)) / float(np.std(clean, ddof=1)) * math.sqrt(count)) if count > 1 and np.std(clean, ddof=1) > 0 else None
     return {
         "completed_count": count,
         "average_return_pct": round(float(np.mean(clean)), 4),
@@ -330,6 +634,8 @@ def _metrics(values: list[float], seed_key: str) -> dict:
         "max_consecutive_losses": _max_losing_streak(clean),
         "win_rate": round(100.0 * sum(value > 0 for value in clean) / count, 2),
         "compounded_return_pct": round(compounded, 4),
+        "profit_loss_ratio": round(profit_loss_ratio, 4) if profit_loss_ratio is not None else None,
+        "sharpe_ratio": round(sharpe_ratio, 4) if sharpe_ratio is not None else None,
     }
 
 
@@ -381,20 +687,37 @@ def portfolio_validation_payload(
     scope: str = "",
     page: int = 1,
     page_size: int = 20,
+    selection_source: str = "",
+    status: str = "",
+    asset_type: str = "",
+    search: str = "",
 ) -> dict:
     safe_page = max(1, int(page or 1))
     safe_size = max(10, min(100, int(page_size or 20)))
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
         ensure_portfolio_validation_schema(conn)
-        conditions, params = [], []
+        conditions, params = ["COALESCE(is_superseded, 0) = 0"], []
         if algorithm:
             conditions.append("algorithm_key = ?")
             params.append(str(algorithm))
         if scope:
             conditions.append("scope = ?")
             params.append(str(scope))
-        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        if selection_source:
+            conditions.append("COALESCE(NULLIF(selection_source, ''), '未知来源') = ?")
+            params.append(str(selection_source))
+        if status:
+            conditions.append("status = ?")
+            params.append(str(status))
+        if asset_type:
+            conditions.append("asset_type = ?")
+            params.append(str(asset_type))
+        if search:
+            conditions.append("(symbol LIKE ? OR COALESCE(name, '') LIKE ?)")
+            pattern = f"%{str(search).strip()}%"
+            params.extend([pattern, pattern])
+        where = " WHERE " + " AND ".join(conditions)
         all_rows = [dict(row) for row in conn.execute(
             f"SELECT * FROM portfolio_simulated_trades{where} ORDER BY recommendation_date, trade_id", params
         ).fetchall()]
@@ -404,6 +727,38 @@ def portfolio_validation_payload(
     completed = [row for row in all_rows if row.get("status") == "evaluated" and _float(row.get("net_return_pct")) is not None]
     completed.sort(key=lambda row: (str(row.get("actual_exit_date") or ""), str(row.get("trade_id") or "")))
     strategy_values = [float(row["net_return_pct"]) for row in completed]
+    open_rows = [row for row in all_rows if row.get("status") == "open"]
+    open_values = [
+        float(value)
+        for row in open_rows
+        if (value := _float(row.get("unrealized_return_pct"))) is not None
+    ]
+    sold_metrics = _metrics(strategy_values, f"summary:{algorithm}:{scope}")
+    including_open_metrics = _metrics(
+        strategy_values + open_values,
+        f"summary-including-open:{algorithm}:{scope}",
+    )
+    daily_portfolio_metrics = _metrics(_daily_portfolio_returns(completed), f"daily-portfolio:{algorithm}:{scope}")
+    current_total_position_pct = round(
+        100.0 * sum(max(0.0, _float(row.get("target_weight_pct"), 0.0) or 0.0) for row in open_rows),
+        2,
+    )
+    sold_direct_return_pct = round(sum(strategy_values), 4) if strategy_values else None
+    sold_weighted_return_pct = round(
+        sum(float(row.get("net_return_pct") or 0.0) * float(row.get("target_weight_pct") or 0.0) for row in completed), 4
+    ) if completed else None
+    open_direct_values = open_values
+    including_direct_return_pct = round(sum(strategy_values + open_direct_values), 4) if strategy_values or open_direct_values else None
+    including_weighted_values = [
+        float(row.get("net_return_pct") or row.get("unrealized_return_pct") or 0.0) * float(row.get("target_weight_pct") or 0.0)
+        for row in completed + open_rows
+    ]
+    including_weighted_return_pct = round(sum(including_weighted_values), 4) if including_weighted_values else None
+    def _avg_days(rows: list[dict], asset: str | None = None) -> float | None:
+        values = [float(row["holding_trade_days"]) for row in rows if (not asset or row.get("asset_type") == asset) and _float(row.get("holding_trade_days")) is not None]
+        return round(float(np.mean(values)), 2) if values else None
+    sold_positive_count = sum(value > 0 for value in strategy_values)
+    including_positive_count = sum(value > 0 for value in strategy_values + open_values)
     comparison = [{"key": "strategy", "label": "风控可执行组合", **_metrics(strategy_values, f"strategy:{algorithm}:{scope}")}]
     comparison.append({"key": "equal_weight", "label": "同批标的等权组合", **_metrics(strategy_values, f"equal:{algorithm}:{scope}")})
     for key, meta in BENCHMARKS.items():
@@ -423,7 +778,14 @@ def portfolio_validation_payload(
     assessment = _sample_assessment(len(completed))
     return {
         "ok": True,
-        "filters": {"algorithm": algorithm, "scope": scope},
+        "filters": {
+            "algorithm": algorithm,
+            "scope": scope,
+            "selection_source": selection_source,
+            "status": status,
+            "asset_type": asset_type,
+            "search": search,
+        },
         "summary": {
             "trade_count": total,
             "completed_count": counts.get("evaluated", 0),
@@ -431,7 +793,23 @@ def portfolio_validation_payload(
             "pending_count": counts.get("pending", 0),
             "not_filled_count": counts.get("not_filled", 0),
             "no_data_count": counts.get("no_data", 0),
-            **_metrics(strategy_values, f"summary:{algorithm}:{scope}"),
+            **sold_metrics,
+            "current_total_position_pct": current_total_position_pct,
+            "sold_win_rate_pct": sold_metrics.get("win_rate"),
+            "including_open_win_rate_pct": including_open_metrics.get("win_rate"),
+            "sold_total_return_pct": sold_metrics.get("compounded_return_pct"),
+            "including_open_total_return_pct": including_open_metrics.get("compounded_return_pct"),
+            "sold_total_return_direct_pct": sold_direct_return_pct,
+            "sold_total_return_weighted_pct": sold_weighted_return_pct,
+            "including_open_total_return_direct_pct": including_direct_return_pct,
+            "including_open_total_return_weighted_pct": including_weighted_return_pct,
+            "sold_profitable_count_pct": round(100.0 * sold_positive_count / len(strategy_values), 2) if strategy_values else None,
+            "including_open_profitable_count_pct": round(100.0 * including_positive_count / len(strategy_values + open_values), 2) if strategy_values or open_values else None,
+            "stock_average_holding_days": _avg_days(completed + open_rows, "stock"),
+            "etf_average_holding_days": _avg_days(completed + open_rows, "etf"),
+            "profit_loss_ratio": sold_metrics.get("profit_loss_ratio"),
+            "max_consecutive_loss_days": _max_consecutive_loss_days(completed),
+            "sharpe_ratio": daily_portfolio_metrics.get("sharpe_ratio"),
         },
         "assessment": assessment,
         "comparison": comparison,
@@ -444,5 +822,130 @@ def portfolio_validation_payload(
             "worst_10pct": "将完成交易按净收益升序排列，取最差 10% 的平均净收益。",
             "equity_curve": "按实际退出日结算，风控组合按目标仓位加权，等权组合对同批标的等权复利。",
             "benchmark": "基准使用真实可交易 ETF 代理，并与每笔交易使用相同的成交和退出日期。",
+            "position_and_profit": "当前持仓总和按仍在持仓中的模拟交易目标仓位相加；盈利单数占比按收益大于0的交易笔数计算；总盈利收益率斜杠前为逐笔收益率直接加和，斜杠后为逐笔收益率乘目标仓位后的加权加和，‘含持仓’口径会把当前未实现收益一并计入。",
+        },
+    }
+
+
+def portfolio_trade_detail_payload(root: Path, db_path: Path, trade_id: str) -> dict:
+    safe_trade_id = str(trade_id or "").strip()
+    if not safe_trade_id:
+        return {"ok": False, "status": 400, "error": "缺少模拟交易编号"}
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        ensure_portfolio_validation_schema(conn)
+        found = conn.execute(
+            "SELECT * FROM portfolio_simulated_trades WHERE trade_id = ?",
+            (safe_trade_id,),
+        ).fetchone()
+        if found is None:
+            return {"ok": False, "status": 404, "error": "未找到这笔模拟交易"}
+        trade = dict(found)
+        history = _load_history(
+            conn, root, str(trade.get("asset_type") or "stock"), str(trade.get("symbol") or ""),
+        )
+        code = str(trade.get("symbol") or "").split(".")[0]
+        spot_quote = None
+        try:
+            if str(trade.get("asset_type") or "stock").lower() == "etf":
+                spot_quote = conn.execute("""
+                    SELECT "最新价" AS current_price, "涨跌幅" AS change_pct,
+                           "数据日期" AS quote_date, "更新时间" AS updated_at
+                    FROM etf_spot
+                    WHERE printf('%06d', CAST("代码" AS INTEGER)) = ?
+                    LIMIT 1
+                """, (code,)).fetchone()
+            else:
+                spot_quote = conn.execute("""
+                    SELECT COALESCE("最新价", zxj) AS current_price,
+                           COALESCE("涨跌幅", zdf) AS change_pct,
+                           NULL AS quote_date, NULL AS updated_at
+                    FROM stock_spot
+                    WHERE substr(code, -6) = ?
+                       OR printf('%06d', CAST("代码" AS INTEGER)) = ?
+                    LIMIT 1
+                """, (code, code)).fetchone()
+        except sqlite3.Error:
+            spot_quote = None
+
+    trade["status_label"] = STATUS_LABELS.get(str(trade.get("status") or ""), str(trade.get("status") or ""))
+    trade["exit_reason_label"] = EXIT_REASON_LABELS.get(
+        str(trade.get("exit_reason") or ""), str(trade.get("exit_reason") or ""),
+    )
+    candles: list[dict] = []
+    if not history.empty:
+        history = history.copy()
+        history["change_pct"] = pd.to_numeric(history["close"], errors="coerce").pct_change() * 100.0
+        focus = _date(trade.get("buy_start")) or _date(trade.get("recommendation_date"))
+        visible = history
+        if focus:
+            indexes = history.index[history["trade_date"] >= focus].tolist()
+            start_index = max(0, (indexes[0] if indexes else len(history) - 1) - 60)
+            visible = history.iloc[start_index:]
+        visible = visible.tail(120)
+        for _, row in visible.iterrows():
+            close = float(row["close"])
+            change_pct = _float(row.get("change_pct"))
+            candles.append({
+                "date": row["trade_date"].isoformat(),
+                "open": round(float(row["open"]), 4),
+                "high": round(float(row["high"]), 4),
+                "low": round(float(row["low"]), 4),
+                "close": round(close, 4),
+                "change_pct": round(change_pct, 4) if change_pct is not None else None,
+            })
+    quote = None
+    if spot_quote is not None and _float(spot_quote["current_price"]) is not None:
+        latest_history_date = history.iloc[-1]["trade_date"].isoformat() if not history.empty else None
+        updated_at = str(spot_quote["updated_at"] or "")
+        quote = {
+            "current_price": round(float(spot_quote["current_price"]), 4),
+            "change_pct": round(float(_float(spot_quote["change_pct"], 0.0) or 0.0), 4),
+            "quote_date": str(spot_quote["quote_date"] or updated_at[:10] or latest_history_date or ""),
+            "updated_at": updated_at or None,
+            "source": "实时行情",
+        }
+    elif not history.empty:
+        current_price = float(history.iloc[-1]["close"])
+        previous_price = float(history.iloc[-2]["close"]) if len(history) > 1 else None
+        change_pct = (current_price / previous_price - 1.0) * 100.0 if previous_price and previous_price > 0 else None
+        quote = {
+            "current_price": round(current_price, 4),
+            "change_pct": round(change_pct, 4) if change_pct is not None else None,
+            "quote_date": history.iloc[-1]["trade_date"].isoformat(),
+            "updated_at": None,
+            "source": "最新日线",
+        }
+    return {
+        "ok": True,
+        "trade": trade,
+        "candles": candles,
+        "quote": quote,
+        "markers": {
+            "recommended_buy": {
+                "date": trade.get("buy_start") or trade.get("recommendation_date"),
+                "price": trade.get("recommended_entry_price"),
+            } if trade.get("recommended_entry_price") is not None else None,
+            "recommended_sell": {
+                "date": trade.get("sell_start") or trade.get("sell_end"),
+                "price": trade.get("predicted_sell_price"),
+            } if trade.get("predicted_sell_price") is not None else None,
+            "actual_buy": {
+                "date": trade.get("actual_entry_date"),
+                "price": trade.get("actual_entry_price"),
+            } if trade.get("actual_entry_date") else None,
+            "actual_sell": {
+                "date": trade.get("actual_exit_date"),
+                "price": trade.get("actual_exit_price"),
+            } if trade.get("actual_exit_date") else None,
+            # 兼容旧前端/测试，同时提供语义更明确的四类标记。
+            "buy": {
+                "date": trade.get("actual_entry_date"),
+                "price": trade.get("actual_entry_price"),
+            } if trade.get("actual_entry_date") else None,
+            "sell": {
+                "date": trade.get("actual_exit_date"),
+                "price": trade.get("actual_exit_price"),
+            } if trade.get("actual_exit_date") else None,
         },
     }

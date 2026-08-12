@@ -140,6 +140,14 @@ def main() -> None:
                 for row in conn.execute(f"SELECT artifact_path FROM cycle_model_registry WHERE model_key IN ({placeholders})", sorted(cycle_models)):
                     if row["artifact_path"]:
                         candidates.add((root / row["artifact_path"]).resolve())
+            if algorithms:
+                placeholders = ",".join("?" for _ in algorithms)
+                for row in conn.execute(
+                    f"SELECT DISTINCT report_path FROM recommendation_runs WHERE algorithm_key IN ({placeholders})",
+                    sorted(algorithms),
+                ):
+                    if row["report_path"]:
+                        candidates.add((root / row["report_path"]).resolve())
 
     for key in ml_models:
         candidates.update(path.resolve() for path in (root / "data" / "ml_models").glob(f"**/*_{key}.joblib"))
@@ -147,6 +155,8 @@ def main() -> None:
         candidates.update(path.resolve() for path in (root / "data" / "ml_models").glob(f"**/{period}_*.joblib"))
     for key in cycle_models:
         candidates.update(path.resolve() for path in (root / "data" / "cycle_models").glob(f"**/*_{key}.joblib"))
+    for key in algorithms:
+        candidates.update(path.resolve() for path in (root / "data" / "reports").glob(f"**/*_{key}.md"))
     if args.prune_unreferenced_artifacts:
         candidates.update(path.resolve() for path in (root / "data" / "ml_models").glob("**/*.joblib"))
         candidates.update(path.resolve() for path in (root / "data" / "cycle_models").glob("**/*.joblib"))
@@ -173,7 +183,15 @@ def main() -> None:
             result["removed_bytes"] += path.stat().st_size
             path.unlink()
         with sqlite3.connect(db_path) as conn:
+            def table_exists(table: str) -> bool:
+                return conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    (table,),
+                ).fetchone() is not None
+
             def delete(table: str, where: str, values: list[str]) -> None:
+                if not table_exists(table):
+                    return
                 before = conn.total_changes
                 conn.execute(f"DELETE FROM {table} WHERE {where}", values)
                 result["database_rows_removed"][table] = result["database_rows_removed"].get(table, 0) + conn.total_changes - before
@@ -189,14 +207,32 @@ def main() -> None:
                 delete("cycle_model_registry", f"model_key IN ({placeholders})", sorted(cycle_models))
             if algorithms:
                 placeholders = ",".join("?" for _ in algorithms)
-                run_ids = [row[0] for row in conn.execute(
-                    f"SELECT run_id FROM recommendation_runs WHERE algorithm_key IN ({placeholders})", sorted(algorithms)
-                )]
+                run_rows = list(conn.execute(
+                    f"SELECT run_id, report_path FROM recommendation_runs WHERE algorithm_key IN ({placeholders})",
+                    sorted(algorithms),
+                )) if table_exists("recommendation_runs") else []
+                run_ids = [row[0] for row in run_rows]
+                report_paths = sorted({str(row[1] or "") for row in run_rows if str(row[1] or "")})
                 if run_ids:
                     run_placeholders = ",".join("?" for _ in run_ids)
                     delete("ml_prediction_log", f"recommendation_run_id IN ({run_placeholders})", run_ids)
+                    delete("ml_shadow_predictions", f"recommendation_run_id IN ({run_placeholders})", run_ids)
                     delete("recommendation_items", f"run_id IN ({run_placeholders})", run_ids)
+                    delete("report_sync_state", f"run_id IN ({run_placeholders})", run_ids)
                     delete("recommendation_runs", f"run_id IN ({run_placeholders})", run_ids)
+                if report_paths:
+                    report_placeholders = ",".join("?" for _ in report_paths)
+                    delete("report_sync_state", f"report_path IN ({report_placeholders})", report_paths)
+                decision_ids = [row[0] for row in conn.execute(
+                    f"SELECT decision_id FROM executable_portfolio_runs WHERE algorithm_key IN ({placeholders})",
+                    sorted(algorithms),
+                )] if table_exists("executable_portfolio_runs") else []
+                if decision_ids:
+                    decision_placeholders = ",".join("?" for _ in decision_ids)
+                    delete("executable_portfolio_items", f"decision_id IN ({decision_placeholders})", decision_ids)
+                    delete("portfolio_simulated_trades", f"decision_id IN ({decision_placeholders})", decision_ids)
+                delete("portfolio_simulated_trades", f"algorithm_key IN ({placeholders})", sorted(algorithms))
+                delete("executable_portfolio_runs", f"algorithm_key IN ({placeholders})", sorted(algorithms))
                 delete("backtest_algorithm_snapshots", f"algorithm_key IN ({placeholders})", sorted(algorithms))
 
             for table in ["ml_model_registry", "cycle_model_registry"]:

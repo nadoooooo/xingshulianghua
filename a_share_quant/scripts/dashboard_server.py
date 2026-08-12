@@ -30,6 +30,7 @@ from src.backtest_engine import (
     update_backtest_results,
 )
 from src.cycle_engine import (
+    CYCLE_FEATURE_COLUMNS,
     active_cycle_manifest,
     cycle_status_payload as cycle_engine_status_payload,
     load_cycle_config,
@@ -45,6 +46,7 @@ from src.historical_experiment import (
     validate_historical_experiment_config,
 )
 from src.ml_engine import (
+    FEATURE_COLUMNS,
     active_ml_manifest,
     load_ml_config,
     ml_status_payload as ml_engine_status_payload,
@@ -60,6 +62,7 @@ from src.portfolio_engine import (
     upsert_portfolio_holding,
 )
 from src.portfolio_validation import (
+    portfolio_trade_detail_payload,
     portfolio_validation_payload,
     update_portfolio_validation,
 )
@@ -180,6 +183,12 @@ REPORT_SCOPE_LABELS = {
 }
 REPORT_PERIOD_LABELS = {"daily": "日报", "weekly": "周报", "monthly": "月报"}
 REPORT_PERIODS = tuple(REPORT_PERIOD_LABELS)
+ALGORITHM_GUIDE_DIR = Path("docs") / "algorithm_guides"
+ALGORITHM_GUIDE_LOCK = threading.Lock()
+EXPLICIT_REPORT_PERIODS = {
+    "balanced": frozenset(REPORT_PERIODS),
+    "multi_timeframe_rotation": frozenset({"daily"}),
+}
 MARKDOWN_CATEGORIES = (
     ("all", "全部文档"),
     ("training", "训练报告"),
@@ -1661,10 +1670,8 @@ def algorithm_catalog_payload(root: Path | None = None) -> dict:
         version = str(item.get("version") or profile.get("version") or "")
         period_availability = {}
         for period in REPORT_PERIODS:
-            force_enabled = (
-                (str(item.get("key") or ""), period)
-                in {("balanced", "weekly"), ("multi_timeframe_rotation", "daily")}
-            )
+            algorithm_key = str(item.get("key") or "")
+            force_enabled = period in EXPLICIT_REPORT_PERIODS.get(algorithm_key, frozenset())
             if profile.get("cycle_required"):
                 gate = _cycle_period_gate(period, cycle_manifest)
             elif profile.get("ml_required"):
@@ -1702,13 +1709,516 @@ def algorithm_period_gate(algorithm: str, period: str, root: Path | None = None)
     return None
 
 
-def all_report_jobs(root: Path | None = None, scopes: tuple[str, ...] = BATCH_REPORT_SCOPES) -> tuple[list[dict], list[dict]]:
+def _algorithm_guide_config(root: Path, name: str) -> dict:
+    candidates = [root / "configs" / name]
+    default_path = ROOT / "configs" / name
+    if default_path.resolve() != candidates[0].resolve():
+        candidates.append(default_path)
+    for path in candidates:
+        if not path.exists():
+            continue
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            continue
+        if isinstance(loaded, dict):
+            return loaded
+    return {}
+
+
+def _algorithm_guide_value(value) -> str:
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    if isinstance(value, float):
+        return f"{value:.6g}"
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    if value is None:
+        return "-"
+    return str(value)
+
+
+def _algorithm_guide_table(headers: list[str], rows: list[list[object]]) -> str:
+    def clean(value: object) -> str:
+        return _algorithm_guide_value(value).replace("|", "\\|").replace("\n", "<br>")
+
+    lines = [
+        "| " + " | ".join(clean(header) for header in headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    lines.extend("| " + " | ".join(clean(value) for value in row) + " |" for row in rows)
+    return "\n".join(lines)
+
+
+def _algorithm_guide_feature_description(name: str) -> tuple[str, str]:
+    exact = {
+        "rsi_14": ("动量位置", "衡量14日超买超卖位置，帮助区分趋势延续与过热/超卖。"),
+        "atr_pct": ("风险", "ATR占价格比例，衡量真实波动和止损距离。"),
+        "intraday_range_pct": ("日内风险", "衡量当日高低振幅，识别异常波动。"),
+        "gap_open_pct": ("跳空", "识别高开追价或低开风险。"),
+        "price_volume_corr_10": ("价量关系", "衡量10日价格与成交量共振或背离。"),
+        "turnover_rate": ("交易活跃度", "衡量换手强度，辅助识别拥挤与流动性。"),
+        "asset_is_etf": ("资产类型", "区分个股与ETF的波动、成本和行为差异。"),
+        "momentum_acceleration_5_20": ("周期加速度", "比较5日与20日动量，识别短周期加速或衰减。"),
+        "momentum_acceleration_20_60": ("周期加速度", "比较20日与60日动量，识别中周期拐点。"),
+        "volatility_ratio_5_20": ("波动结构", "比较5日与20日波动，识别波动突然扩张或收敛。"),
+        "volatility_ratio_20_60": ("波动结构", "比较20日与60日波动，识别中期风险切换。"),
+        "range_position_20": ("区间位置", "衡量价格在20日高低区间的位置。"),
+        "range_position_60": ("区间位置", "衡量价格在60日高低区间的位置。"),
+        "price_volume_divergence": ("价量背离", "比较短期收益与量能趋势，识别价涨量弱或价跌量衰。"),
+    }
+    if name in exact:
+        return exact[name]
+    if name.startswith("ret_"):
+        return "多周期收益", "衡量对应窗口的价格动量，帮助判断方向与持续性。"
+    if "ma" in name and name.endswith("_gap"):
+        return "均线结构", "衡量价格或均线之间的偏离，帮助识别趋势层级与追价风险。"
+    if name.startswith("volatility_"):
+        return "波动率", "衡量对应窗口的收益波动，帮助控制高波动候选。"
+    if name.startswith("drawdown_"):
+        return "回撤", "衡量对应窗口从高点的回撤，帮助识别风险和潜在修复空间。"
+    if name.startswith("distance_high_"):
+        return "高点距离", "衡量距离阶段高点的位置，帮助识别突破、顶部和上方空间。"
+    if name.startswith("distance_low_"):
+        return "低点距离", "衡量距离阶段低点的位置，帮助识别底部和下方风险。"
+    if name.startswith("volume_"):
+        return "成交量", "衡量量能变化、量比或量能趋势，帮助确认价格信号。"
+    if name.startswith("amount_"):
+        return "成交额", "衡量资金活跃度和流动性变化，帮助过滤弱成交信号。"
+    return "技术特征", "作为模型输入描述当前价格、风险或交易结构。"
+
+
+def _algorithm_guide_ml_factor_table(feature_names: list[str]) -> str:
+    rows = []
+    for name in feature_names:
+        group, help_text = _algorithm_guide_feature_description(name)
+        rows.append([name, group, help_text, "模型训练学习，无固定手工权重", "影响大小以当前模型特征重要性和样本状态为准"])
+    return _algorithm_guide_table(["因子", "类别", "作用", "权重", "帮助大小"], rows)
+
+
+def _algorithm_guide_effective_profile(profile: dict, period: str) -> dict:
+    effective = dict(profile or {})
+    overrides = profile.get("period_overrides") if isinstance(profile, dict) else None
+    if isinstance(overrides, dict) and isinstance(overrides.get(period), dict):
+        effective.update(overrides[period])
+    return effective
+
+
+def _algorithm_guide_profile_table(profile: dict, period: str) -> str:
+    effective = _algorithm_guide_effective_profile(profile, period)
+    keys = [
+        "min_algorithm_score", "min_base_score", "max_stop_risk_pct", "min_reward_risk",
+        "risk_penalty", "reward_risk_bonus", "observation_weight", "asset_weights",
+        "strategy_weights", "included_strategies", "excluded_strategies", "ml_enabled",
+        "ml_required", "ml_model_key", "ml_blend_weight", "ml_score_weight",
+        "ml_min_probability", "ml_min_expected_return_pct", "ml_min_quality",
+        "ml_adjust_sell_target", "ml_adjust_stop_loss", "ml_scale_position",
+        "automatic_report_update", "direct_market_sizing", "production_gate",
+    ]
+    explanations = {
+        "min_algorithm_score": "最终算法分下限",
+        "min_base_score": "基础规则分下限",
+        "max_stop_risk_pct": "买入价到止损价的最大距离",
+        "min_reward_risk": "最低预期盈亏比",
+        "risk_penalty": "止损风险对最终分的扣分系数",
+        "reward_risk_bonus": "盈亏比对最终分的加分系数",
+        "observation_weight": "观察类信号的评分保留比例",
+        "asset_weights": "个股/ETF最终评分乘数",
+        "strategy_weights": "各基础信号最终评分乘数",
+        "included_strategies": "当前周期允许进入的基础信号",
+        "excluded_strategies": "明确排除的基础信号",
+        "ml_enabled": "是否允许机器学习覆盖层",
+        "ml_required": "是否必须有可用模型输出才推荐",
+        "ml_model_key": "指定模型或模型集成",
+        "ml_blend_weight": "规则点位与模型点位的基础融合比例",
+        "ml_score_weight": "模型边际对最终评分的放大系数",
+        "ml_min_probability": "模型上涨概率最低门槛",
+        "ml_min_expected_return_pct": "模型预期收益最低门槛，单位百分点",
+        "ml_min_quality": "现役模型最低质量门槛",
+        "ml_adjust_sell_target": "是否允许模型调整预测卖出点",
+        "ml_adjust_stop_loss": "是否允许模型收紧止损",
+        "ml_scale_position": "是否按模型置信度缩减仓位",
+        "automatic_report_update": "是否参与定时自动报告更新",
+        "direct_market_sizing": "是否直接使用算法自己的市场仓位开关",
+        "production_gate": "生产可用性验收条件",
+    }
+    rows = [[key, effective[key], explanations[key]] for key in keys if key in effective]
+    return _algorithm_guide_table(["参数", "当前值", "作用"], rows)
+
+
+def _algorithm_guide_balanced(period: str, strategy_cfg: dict, risk_cfg: dict, profile: dict) -> str:
+    rules = dict((strategy_cfg.get("period_rules") or {}).get(period) or {})
+    period_text = {
+        "daily": (
+            "读取最新日线后，为个股计算MA5/20/60、近5日收益、20日高点、ATR和量价状态；"
+            "仅保留站上MA20、MA20不弱于MA60、短线动量未破坏且触发价距离现价不超过5%的 daily_trigger。"
+            "ETF要求站上MA20且近5日收益不低于-1%。",
+            "个股基础分=55+近5日动量项（上限20）+接近20日高点10分+量能调整；"
+            "ETF基础分=50+近5日动量项（上限20）+近20日动量项（上限15）+量能调整。",
+            "1至3日不能站稳触发价则放弃；持仓后放量跌破MA5或MA20减仓。",
+        ),
+        "weekly": (
+            "读取约20至60日趋势结构；个股要求收盘同时高于MA20和MA60、20日收益为正，"
+            "ETF也要求MA20/MA60多头和20日正收益。",
+            "个股基础分=50+20日动量项（上限25）+60日动量项（上限15）+量能调整；"
+            "ETF基础分=55+20日动量项（上限25）+60日动量项（上限15）-20日波动惩罚（最多12）+量能调整。",
+            "个股跌破MA20且不能收回或相对排名转弱时退出；ETF排名跌出前6或收盘跌破MA20时调出。",
+        ),
+        "monthly": (
+            "读取60至120日趋势和回撤；个股要求站上MA60/MA120、60日收益为正且60日回撤不低于-16%；"
+            "当前综合平衡月报只允许 monthly_core_allocation，不输出月度ETF旧信号。",
+            "个股基础分=50+60日动量项（上限25）+MA60高于MA120奖励10分+回撤结构项（上限10）+量能调整。",
+            "月末复核60日趋势、回撤和相对强弱；跌破MA60则退出核心池。",
+        ),
+    }[period]
+    ml_cfg = strategy_cfg.get("machine_learning") or {}
+    return f"""## 完整分析流程
+
+1. 数据截止：只读取报告日及以前已落地的个股/ETF日线、成交量、成交额和换手率，不使用未来数据。
+2. 基础特征：{period_text[0]}
+3. 基础打分：{period_text[1]}
+4. 算法过滤：先检查基础分、止损距离、预期盈亏比，再按资产权重、策略权重、市场状态和模型调整计算最终分。
+5. 机器学习融合：当前基础融合权重为 {profile.get('ml_blend_weight', 0.35)}，评分影响系数为 {profile.get('ml_score_weight', 0.75)}。当前训练周期配置为 {_algorithm_guide_value(ml_cfg.get('periods', []))}；没有通过门槛的对应周期能力时自动使用规则结果。
+6. 点位与仓位：预测卖出位取最小目标收益、风险收益目标和附近技术压力位中的较高者，再受周期涨幅上限约束；模型只能收紧止损和缩减仓位，不能放宽规则风险边界。
+7. 报告输出：按最终算法分排序，写入推荐价、失效价、止损价、预测卖出价、卖出规则、最大仓位和原因。
+
+## 基础因子与评分贡献
+
+规则层直接使用价格趋势、收益动量、均线、ATR、回撤、波动率和量价关系。机器学习覆盖层共有 {len(FEATURE_COLUMNS)} 个输入特征；这些特征没有人工固定权重，权重由训练样本学习，模型对最终结果的总影响由 `ml_blend_weight` 和 `ml_score_weight` 限制。
+
+{_algorithm_guide_ml_factor_table(FEATURE_COLUMNS)}
+
+## 当前周期规则参数
+
+{_algorithm_guide_table(["参数", "当前值", "作用"], [[key, value, "基础信号生成和风险边界"] for key, value in rules.items()])}
+
+## 止盈、止损与仓位
+
+- 止盈/退出：{period_text[2]}
+- 数字目标价：日报最低目标3%、风险收益倍数1.5；周报最低目标6%、倍数2.0；月报最低目标10%、倍数2.5，并受个股/ETF周期涨幅上限约束。
+- 止损：先用均线、ATR或结构失效位生成规则止损，再受本周期最大止损风险和算法最大风险双重限制；机器学习只能把止损抬高，不能降低止损扩大亏损。
+- 单票仓位基础上限：个股 {risk_cfg.get('max_stock_position_pct', 0.12):.1%}，ETF {risk_cfg.get('max_etf_position_pct', 0.30):.1%}；最终还要经过市场状态、模型置信度和组合风控缩减。
+"""
+
+
+def _algorithm_guide_cycle(period: str, strategy_cfg: dict, profile: dict) -> str:
+    cfg = strategy_cfg.get("cycle_turning") or {}
+    cycle_key = {"daily": "short", "weekly": "medium", "monthly": "long"}[period]
+    cycle_label = {"short": "短线", "medium": "中线周周期", "long": "长线"}[cycle_key]
+    horizon = cfg.get(f"{cycle_key}_horizon")
+    lookback = cfg.get(f"{cycle_key}_lookback")
+    threshold = cfg.get(f"{cycle_key}_move_threshold_pct")
+    tolerance = cfg.get(f"{cycle_key}_local_tolerance_pct")
+    strategy_weight = (profile.get("strategy_weights") or {}).get(f"cycle_{cycle_key}_bottom", 1.0)
+    top_weight = (profile.get("strategy_weights") or {}).get(f"cycle_{cycle_key}_top", 1.0)
+    return f"""## 完整分析流程
+
+1. 周期映射：本{REPORT_PERIOD_LABELS[period]}固定使用 `{cycle_key}` {cycle_label}模型，预测未来 {horizon} 个交易日，局部位置回看 {lookback} 个交易日，避免不同持有周期混用标签。
+2. 标签生成：当前价距离过去区间低点不超过 {tolerance}% 且未来最大上涨至少 {threshold}% 时标记底部样本；靠近区间高点且未来最大下跌至少 {threshold}% 时标记顶部样本。ETF阈值乘 {cfg.get('etf_threshold_scale', 0.72)}。
+3. 特征生成：使用 {len(CYCLE_FEATURE_COLUMNS)} 个特征，其中 {len(FEATURE_COLUMNS)} 个通用技术/量价特征，另加7个动量加速度、波动率比、区间位置和价量背离特征。
+4. 时序训练：训练集日期严格早于验证集；顶部与底部各自训练分类器，并分别检查AUC和平衡准确率。未通过门槛的方向回退到规则概率。
+5. 概率融合：已通过验证的模型概率占 {cfg.get('ml_blend_weight', 0.70):.0%}，规则概率占 {1-float(cfg.get('ml_blend_weight', 0.70)):.0%}。底部/顶部概率至少达到 {cfg.get('signal_bottom_probability', 0.80):.0%}/{cfg.get('signal_top_probability', 0.80):.0%}，且两者差至少 {cfg.get('signal_probability_margin', 0.04):.0%} 才输出。
+6. 信号性质：底部是建仓机会；顶部是减仓/风险预警，不按买入信号处理。底部策略评分乘数 {strategy_weight}，顶部策略评分乘数 {top_weight}。
+7. 价格与风险：止损距离取ATR倍数与固定风险距离的较大者；短/中/长周期ATR倍数分别为1.5/1.8/2.2。预测卖出位再结合20/60/120日高点和周期风险收益目标。
+8. 报告输出：写入顶/底概率、规则概率、模型、质量分、置信度、推荐/风险动作、点位和解释。
+
+## 因子、权重与帮助大小
+
+机器学习特征没有固定人工权重，由各周期现役模型学习。规则回退概率有明确人工贡献：RSI 24%、区间高低位置25%、回撤20%、近期涨跌17%（顶部为近期上涨20%并配合8%的非回撤项）、量能耗竭10%，常数底座4%。这些百分比表示规则概率公式的最大理论贡献，不代表收益率提升。
+
+{_algorithm_guide_ml_factor_table(CYCLE_FEATURE_COLUMNS)}
+
+## 训练与信号参数
+
+{_algorithm_guide_table(["参数", "当前值", "作用"], [
+    [f"{cycle_key}_horizon", horizon, "预测未来交易日数"],
+    [f"{cycle_key}_lookback", lookback, "局部顶底回看窗口"],
+    [f"{cycle_key}_move_threshold_pct", threshold, "个股未来涨跌标签阈值"],
+    [f"{cycle_key}_local_tolerance_pct", tolerance, "靠近历史高低点的容忍度"],
+    ["etf_threshold_scale", cfg.get("etf_threshold_scale", 0.72), "ETF标签阈值缩放"],
+    ["promotion_min_auc", cfg.get("promotion_min_auc", 0.515), "样本外AUC门槛"],
+    ["promotion_min_balanced_accuracy", cfg.get("promotion_min_balanced_accuracy", 0.52), "平衡准确率门槛"],
+    ["validation_folds", cfg.get("validation_folds", 2), "清除式时序验证折数"],
+    ["random_seed", cfg.get("random_seed"), "保证抽样与训练可复现"],
+])}
+
+## 止盈、止损与仓位
+
+- 底部止盈：底部概率回落至50%以下、触及预测卖出位，或周期方向转为顶部风险时退出。
+- 底部止损：短周期固定风险距离约个股5.5%/ETF3.5%，中周期约7.5%/5.0%，长周期约10%/6.5%；同时使用ATR距离，取更宽者形成结构容错，但最终仍受算法最大止损风险 {profile.get('max_stop_risk_pct', 0.20):.0%} 限制。
+- 顶部信号：直接作为风险预警或减仓依据，不设置建仓止盈。
+- 基础最大仓位：短/中/长周期个股约7%/8%/9%，ETF约9%/10%/11%，再经过组合风险约束。
+"""
+
+
+def _algorithm_guide_multi_timeframe(period: str, strategy_cfg: dict, risk_cfg: dict) -> str:
+    cfg = strategy_cfg.get("multi_timeframe_rotation") or {}
+    stock = cfg.get("stock") or {}
+    etf = cfg.get("etf") or {}
+    stock_rows = [
+        ["ROE", "质量", "35% × 质量30% = 10.5%", "衡量股东资本盈利效率"],
+        ["每股经营现金流", "质量", "20% × 30% = 6.0%", "验证利润含金量"],
+        ["毛利率", "质量", "15% × 30% = 4.5%", "衡量产品与竞争力"],
+        ["营收增长", "质量", "15% × 30% = 4.5%", "衡量业务扩张"],
+        ["利润增长", "质量", "15% × 30% = 4.5%", "衡量盈利增长"],
+        ["20日动量（跳过近5日）", "动量", "25% × 动量内75% × 35% = 6.56%", "降低短线反转污染"],
+        ["60日动量（跳过近5日）", "动量", "45% × 75% × 35% = 11.81%", "主导中期趋势"],
+        ["120日动量（跳过近5日）", "动量", "30% × 75% × 35% = 7.88%", "确认长期方向"],
+        ["25日趋势斜率", "趋势质量", "25% × 25% × 35% = 2.19%", "确认短中期趋势"],
+        ["60日趋势斜率", "趋势质量", "45% × 25% × 35% = 3.94%", "确认主趋势稳定度"],
+        ["120日趋势斜率", "趋势质量", "30% × 25% × 35% = 2.63%", "确认长期趋势"],
+        ["20日波动率", "低风险", "40% × 20% = 8.0%", "偏好短期低波动"],
+        ["60日波动率", "低风险", "30% × 20% = 6.0%", "偏好中期低波动"],
+        ["120日回撤", "低风险", "30% × 20% = 6.0%", "回避深回撤结构"],
+        ["PE TTM", "价值", "60% × 15% = 9.0%", "正估值中偏好较低PE"],
+        ["PB", "价值", "40% × 15% = 6.0%", "正估值中偏好较低PB"],
+    ]
+    etf_rows = [
+        ["120日收益", "月度40%", "最终16%", "确认中长期收益方向"],
+        ["250日收益", "月度30%", "最终12%", "确认长期趋势"],
+        ["120日趋势", "月度20%+周度20%", "最终20%", "确认长期趋势质量"],
+        ["低波动", "月/周各10%", "最终10%", "偏好波动更低的ETF"],
+        ["25日趋势", "周度35%", "最终21%", "捕捉近期轮动"],
+        ["60日趋势", "周度35%", "最终21%", "确认中期轮动持续性"],
+    ]
+    period_flow = {
+        "daily": "从月度核心池和周度目标池中寻找当日可执行点；个股必须出现回调企稳或1.2至2.5倍量比的温和突破，且距离MA20不超过2ATR；ETF检查长趋势、近5日不过热、波动率、综合分和QDII溢价。",
+        "weekly": "在月度合格池内按综合分轮动；个股目标前15，旧持仓前30保留、跌出前40退出；ETF最多2只，旧持仓前4保留、跌出前5退出，并检查相关性和替换分差。",
+        "monthly": "先做价格、流动性、MA120和60日正趋势过滤，再建立前50只质量趋势核心股池；ETF用MA200、120日收益和趋势斜率确定进攻、防守或货币方向。",
+    }[period]
+    return f"""## 完整分析流程
+
+1. 数据准备：读取报告日以前的日线、成交量/额、行业、已公告财务快照、PE/PB和ETF溢价；财务数据按公告日防止未来函数。
+2. 个股预筛：价格不低于 {stock.get('minimum_price', 5.0)} 元，20日日均成交额至少 {float(stock.get('minimum_average_amount', 100000000))/100000000:.1f} 亿元，收盘站上MA120、60日收益和斜率为正。
+3. 个股评分：16个原子评分输入形成质量30%、动量35%、低风险20%、价值15%的100分综合分；缺失财务/估值项按中性分处理。
+4. ETF评分：6个唯一评分输入形成月度分和周度分，再按月度40%、周度60%合成综合分。
+5. 本周期处理：{period_flow}
+6. 仓位：个股按逆波动率分配，并受单票、行业和市场总仓位约束；ETF按逆波动率分配，受最多2只、单只上限和相关性约束。
+7. 市场仓位为0时：只有“全部信号裁决”实际选出建仓标的才按原有风控约束分配一定仓位；没有建仓标的时仍保持0仓位。不会用固定10%强行覆盖裁决结果。
+8. 报告输出：写入排名、四类分数、买入形态、目标仓位、推荐/止损/卖出点、持仓天数和退出原因。
+
+## 个股因子、权重与帮助大小（16个原子输入）
+
+权重表示对100分综合分的最大理论贡献，实际得分由全市场与行业混合百分位决定，不代表收益率提升。
+
+{_algorithm_guide_table(["因子", "分组", "最终权重", "作用"], stock_rows)}
+
+## ETF因子、权重与帮助大小（6个唯一输入）
+
+{_algorithm_guide_table(["因子", "所在子分", "最终权重", "作用"], etf_rows)}
+
+## 关键参数
+
+{_algorithm_guide_table(["参数", "当前值", "作用"], [
+    ["monthly_pool_size", stock.get("monthly_pool_size", 50), "月度核心股池数量"],
+    ["weekly_target_size", stock.get("weekly_target_size", 15), "周度目标个股数量"],
+    ["weekly_keep_rank / weekly_exit_rank", f"{stock.get('weekly_keep_rank', 30)} / {stock.get('weekly_exit_rank', 40)}", "控制换手和退出"],
+    ["maximum_position", stock.get("maximum_position", 0.10), "单只个股目标上限"],
+    ["maximum_industry_weight", stock.get("maximum_industry_weight", 0.25), "单行业上限"],
+    ["stop_loss_pct_by_period", stock.get("stop_loss_pct_by_period", {}), "个股分周期保护止损"],
+    ["profit_target_pct", stock.get("profit_target_pct", {}), "个股分周期目标收益"],
+    ["ETF maximum_assets", etf.get("maximum_assets", 2), "ETF最多同时持有数量"],
+    ["ETF maximum_position", etf.get("maximum_position", 0.60), "单只ETF目标上限"],
+    ["ETF maximum_correlation", etf.get("maximum_correlation", 0.85), "两只ETF 60日相关系数上限"],
+    ["premium_buy / exit", f"{etf.get('premium_buy_limit_pct', 1.5)}% / {etf.get('premium_exit_limit_pct', 3.0)}%", "QDII买入与退出溢价线"],
+    ["portfolio_risk_per_trade_pct", risk_cfg.get("portfolio_risk_per_trade_pct", 0.006), "组合单笔计划亏损预算"],
+])}
+
+## 止盈、止损与退出
+
+- 个股目标收益：日报 {float((stock.get('profit_target_pct') or {}).get('daily', 0.03)):.0%}、周报 {float((stock.get('profit_target_pct') or {}).get('weekly', 0.05)):.0%}、月报 {float((stock.get('profit_target_pct') or {}).get('monthly', 0.03)):.0%}；持仓满 {stock.get('minimum_hold_days', 8)} 日后启用 {stock.get('trailing_atr_multiple', 3.0)} ATR跟踪止损。
+- 个股保护止损：日报/周报/月报分别为 {float((stock.get('stop_loss_pct_by_period') or {}).get('daily', 0.05)):.0%}/{float((stock.get('stop_loss_pct_by_period') or {}).get('weekly', 0.07)):.0%}/{float((stock.get('stop_loss_pct_by_period') or {}).get('monthly', 0.07)):.0%}，同时检查MA60、排名和真实持仓成本。
+- ETF退出：持仓最高价回撤 {float(etf.get('trailing_stop_pct', 0.08)):.0%}、趋势资格失效、排名跌出前 {etf.get('weekly_exit_rank', 5)} 或溢价超过 {etf.get('premium_exit_limit_pct', 3.0)}%时退出；组合回撤 {float(etf.get('portfolio_reduce_drawdown_pct', 0.06)):.0%} 减半，{float(etf.get('portfolio_cash_drawdown_pct', 0.10)):.0%} 转货币ETF。
+"""
+
+
+def _algorithm_guide_extra_trees(period: str, strategy_cfg: dict, profile: dict) -> str:
+    ml_cfg = strategy_cfg.get("machine_learning") or {}
+    period_enabled = period in {str(value) for value in ml_cfg.get("periods", [])}
+    availability_note = (
+        "当前训练配置包含本周期，人工训练且模型通过质量门槛后可输出推荐。"
+        if period_enabled else
+        "当前训练配置不包含本周期；由于本算法要求必须有模型输出，本周期不会产生推荐，除非人工把该周期加入训练配置并完成验证。"
+    )
+    return f"""## 完整分析流程
+
+1. 基础候选：先运行与综合平衡相同的{REPORT_PERIOD_LABELS[period]}规则引擎，生成趋势/轮动候选、规则推荐价、规则止损和规则目标价。
+2. 特征：为每个候选计算 {len(FEATURE_COLUMNS)} 个日线、均线、动量、波动、回撤、量价、换手和资产类型特征；至少半数特征有效才进入预测。
+3. 人工训练：极端随机树只在人工点击训练/更新或人工生成报告时使用，`automatic_report_update=false`，不会随定时数据任务自动更新本算法报告。
+4. 时序验证：训练日期严格早于验证日期；收益排序需Rank IC达到 {ml_cfg.get('promotion_min_rank_ic', 0.02)}，方向分类需AUC达到 {ml_cfg.get('promotion_min_auc', 0.515)} 且准确率达到 {ml_cfg.get('promotion_min_directional_accuracy', 0.51)}。
+5. 模型门禁：模型质量至少 {profile.get('ml_min_quality', 0.30):.0%}，上涨概率至少 {profile.get('ml_min_probability', 0.50):.0%}，预期净收益不低于 {profile.get('ml_min_expected_return_pct', -0.25)} 个百分点；不确定性过高或Meta-label拒绝时不推荐。
+6. 点位融合：规则目标价与模型目标价按基础权重 {profile.get('ml_blend_weight', 0.75):.0%} 再乘置信度融合；模型止损只能高于规则止损，不能放宽；仓位只按置信度缩减。
+7. 评分：最终分=基础分×资产/策略权重-风险扣分+盈亏比加分+模型调整+市场状态调整。模型调整系数为 {profile.get('ml_score_weight', 2.0)}。
+8. 报告输出：只保留最终分不低于 {profile.get('min_algorithm_score', 25)}、止损风险不高于 {profile.get('max_stop_risk_pct', 0.18):.0%}、盈亏比不低于 {profile.get('min_reward_risk', 0.6)} 的候选。
+
+> 当前周期状态：{availability_note}
+
+## 因子、权重与帮助大小（{len(FEATURE_COLUMNS)}个）
+
+极端随机树通过大量随机切分学习非线性关系，各因子没有固定手工权重；“帮助大小”由当前训练版本的特征重要性、样本覆盖和市场状态共同决定。算法级可控影响是：点位融合上限 {profile.get('ml_blend_weight', 0.75):.0%}、评分影响系数 {profile.get('ml_score_weight', 2.0)}、仓位只能缩减不能放大。
+
+{_algorithm_guide_ml_factor_table(FEATURE_COLUMNS)}
+
+## 训练与晋级参数
+
+{_algorithm_guide_table(["参数", "当前值", "作用"], [[key, ml_cfg.get(key), "机器学习训练、验证或晋级约束"] for key in [
+    "periods", "validation_folds", "validation_fraction", "max_training_rows",
+    "max_validation_rows", "min_training_rows", "min_outcome_samples", "random_seed",
+    "promotion_min_rank_ic", "promotion_min_auc", "promotion_min_directional_accuracy",
+    "promotion_min_long_short_spread_pct", "promotion_max_mae_ratio",
+    "promotion_min_top_quantile_return_pct", "promotion_min_quality_improvement",
+] if key in ml_cfg])}
+
+## 止盈、止损与仓位
+
+- 止盈：保留规则引擎的周期退出条件，同时将模型预期收益和预期上行空间折算成目标价；日报/周报/月报目标涨幅分别受12%至18%/25%至35%/40%至60%的ETF/个股上限约束。
+- 止损：从规则均线/ATR止损出发，结合模型预期回撤和不确定性；模型只能收紧止损，最终风险不得超过 {profile.get('max_stop_risk_pct', 0.18):.0%}。
+- 仓位：基础仓位乘20%至100%的模型置信乘数；ETF评分再乘 {float((profile.get('asset_weights') or {}).get('etf', 1.05)):.2f}，但仍受组合单票、行业、相关性和总仓位硬限制。
+"""
+
+
+def default_algorithm_guide(item: dict, period: str, root: Path | None = None) -> str:
+    if period not in REPORT_PERIODS:
+        raise ValueError("报告周期只支持 daily、weekly、monthly")
+    selected_root = Path(root or ROOT).resolve()
+    strategy_cfg = _algorithm_guide_config(selected_root, "strategy.yaml")
+    risk_cfg = _algorithm_guide_config(selected_root, "risk.yaml")
+    algorithm = str(item.get("key") or "")
+    profile = dict(item.get("parameters") or {})
+    availability = dict((item.get("period_availability") or {}).get(period) or {})
+    availability_text = "可生成" if availability.get("enabled") else "当前不可生成"
+    header = f"""# {item.get('label') or algorithm} · {REPORT_PERIOD_LABELS[period]}算法说明
+
+> 算法ID：`{algorithm}`<br>
+> 算法版本：`{item.get('version') or profile.get('version') or '-'}`<br>
+> 信号引擎：`{item.get('signal_engine_version') or profile.get('signal_engine') or '-'}`<br>
+> 当前状态：{availability_text}；{availability.get('reason') or '未提供质量门禁说明'}<br>
+> 本文件由系统首次创建，之后人工编辑内容会原样保存在本地，不会自动覆盖。
+
+## 算法定位
+
+{item.get('description') or '使用当前策略和风险配置生成推荐。'}
+
+## 当前算法参数
+
+{_algorithm_guide_profile_table(profile, period)}
+
+"""
+    if algorithm == "balanced":
+        body = _algorithm_guide_balanced(period, strategy_cfg, risk_cfg, profile)
+    elif algorithm == "cycle_turning":
+        body = _algorithm_guide_cycle(period, strategy_cfg, profile)
+    elif algorithm == "multi_timeframe_rotation":
+        body = _algorithm_guide_multi_timeframe(period, strategy_cfg, risk_cfg)
+    elif algorithm == "ml_extra_trees":
+        body = _algorithm_guide_extra_trees(period, strategy_cfg, profile)
+    else:
+        body = f"""## 完整分析流程
+
+1. 读取报告日及以前的数据。
+2. 根据算法参数生成基础候选、评分、推荐价、止损价和目标价。
+3. 经过风险、仓位和质量门禁后写入报告。
+
+## 因子、止盈与止损
+
+当前算法未配置专用说明模板，请在本地编辑补充因子、权重、止盈、止损和完整流程。
+"""
+    return header + body.strip() + "\n"
+
+
+def _algorithm_guide_path(algorithm: str, period: str, root: Path) -> Path:
+    if not re.fullmatch(r"[a-z0-9_]+", algorithm) or period not in REPORT_PERIODS:
+        raise ValueError("算法或报告周期不合法")
+    guide_dir = (root / ALGORITHM_GUIDE_DIR).resolve()
+    path = (guide_dir / f"{algorithm}_{period}.md").resolve()
+    try:
+        path.relative_to(guide_dir)
+    except ValueError as exc:
+        raise ValueError("算法说明路径不合法") from exc
+    return path
+
+
+def algorithm_guides_payload(root: Path | None = None) -> dict:
+    selected_root = Path(root or ROOT).resolve()
+    catalog = algorithm_catalog_payload(selected_root)
+    algorithms = []
+    with ALGORITHM_GUIDE_LOCK:
+        for raw in catalog.get("algorithms", []):
+            item = dict(raw)
+            algorithm = str(item.get("key") or "")
+            guides = {}
+            for period in REPORT_PERIODS:
+                path = _algorithm_guide_path(algorithm, period, selected_root)
+                if not path.exists():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(default_algorithm_guide(item, period, selected_root), encoding="utf-8")
+                stat = path.stat()
+                guides[period] = {
+                    "period": period,
+                    "period_label": REPORT_PERIOD_LABELS[period],
+                    "path": path.relative_to(selected_root).as_posix(),
+                    "content": path.read_text(encoding="utf-8"),
+                    "updated_at": pd.Timestamp.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                    "size": stat.st_size,
+                }
+            item["guides"] = guides
+            algorithms.append(item)
+    return {
+        "ok": True,
+        "directory": ALGORITHM_GUIDE_DIR.as_posix(),
+        "periods": [{"key": key, "label": REPORT_PERIOD_LABELS[key]} for key in REPORT_PERIODS],
+        "algorithms": algorithms,
+    }
+
+
+def save_algorithm_guide(algorithm: str, period: str, content: str, root: Path | None = None) -> dict:
+    selected_root = Path(root or ROOT).resolve()
+    algorithm_key = str(algorithm or "").strip()
+    period_key = str(period or "").strip().lower()
+    available = {str(item.get("key") or "") for item in algorithm_catalog_payload(selected_root).get("algorithms", [])}
+    if algorithm_key not in available:
+        raise ValueError("算法不存在或已被停用")
+    if period_key not in REPORT_PERIODS:
+        raise ValueError("报告周期只支持 daily、weekly、monthly")
+    if not isinstance(content, str):
+        raise ValueError("算法说明内容必须是文本")
+    if len(content.encode("utf-8")) > 2_000_000:
+        raise ValueError("算法说明不能超过2MB")
+    path = _algorithm_guide_path(algorithm_key, period_key, selected_root)
+    with ALGORITHM_GUIDE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            temporary.write_text(content, encoding="utf-8")
+            os.replace(temporary, path)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+        stat = path.stat()
+    return {
+        "ok": True,
+        "algorithm": algorithm_key,
+        "period": period_key,
+        "path": path.relative_to(selected_root).as_posix(),
+        "updated_at": pd.Timestamp.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+        "size": stat.st_size,
+        "message": f"{REPORT_PERIOD_LABELS[period_key]}算法说明已保存到本地 Markdown",
+    }
+
+
+def all_report_jobs(
+    root: Path | None = None,
+    scopes: tuple[str, ...] = BATCH_REPORT_SCOPES,
+    source: str = "web",
+) -> tuple[list[dict], list[dict]]:
     catalog = algorithm_catalog_payload(root)
+    normalized_source = str(source or "web").strip().lower()
     jobs: list[dict] = []
     skipped: list[dict] = []
     for item in catalog.get("algorithms", []):
         algorithm_key = str(item.get("key") or "").strip()
         algorithm_label = str(item.get("label") or algorithm_key)
+        profile = dict(item.get("parameters") or {})
         if not algorithm_key:
             continue
         availability = item.get("period_availability") or {}
@@ -1721,6 +2231,15 @@ def all_report_jobs(root: Path | None = None, scopes: tuple[str, ...] = BATCH_RE
                     "period": period,
                     "period_label": REPORT_PERIOD_LABELS.get(period, period),
                     "reason": gate.get("reason") or "当前算法不支持该报告周期",
+                })
+                continue
+            if normalized_source == "scheduler" and profile.get("automatic_report_update") is False:
+                skipped.append({
+                    "algorithm": algorithm_key,
+                    "algorithm_label": algorithm_label,
+                    "period": period,
+                    "period_label": REPORT_PERIOD_LABELS.get(period, period),
+                    "reason": "该算法已设置为仅人工更新，定时自动任务不运行",
                 })
                 continue
             for scope in scopes:
@@ -1742,7 +2261,7 @@ def generate_all_reports(
     scopes: tuple[str, ...] = BATCH_REPORT_SCOPES,
 ) -> dict:
     history_task_id = str(task_id or "").strip() or f"reports-all-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
-    jobs, skipped = all_report_jobs(ROOT, scopes)
+    jobs, skipped = all_report_jobs(ROOT, scopes, source=source)
     if not REPORT_BATCH_LOCK.acquire(blocking=False):
         return {
             "ok": False,
@@ -4003,6 +4522,72 @@ def _next_scheduled_data_update(config: dict, now: dt.datetime | None = None) ->
     return None
 
 
+def _latest_scheduled_data_update(config: dict, now: dt.datetime | None = None) -> dict | None:
+    """返回当前时刻之前最近一个应执行的批次，跨日时自动回看上一个工作日。"""
+    if not config.get("enabled") or not config.get("times"):
+        return None
+    timezone = config["timezone"]
+    if now is None:
+        current = dt.datetime.now(timezone)
+    elif now.tzinfo is None:
+        current = now.replace(tzinfo=timezone)
+    else:
+        current = now.astimezone(timezone)
+    for day_offset in range(0, 15):
+        candidate_date = current.date() - dt.timedelta(days=day_offset)
+        if config.get("weekdays_only") and candidate_date.weekday() >= 5:
+            continue
+        for value in reversed(config["times"]):
+            hour, minute = (int(part) for part in value.split(":"))
+            scheduled_at = dt.datetime.combine(
+                candidate_date, dt.time(hour, minute), tzinfo=timezone,
+            )
+            if scheduled_at <= current:
+                return {
+                    "time": value,
+                    "scheduled_at": scheduled_at,
+                    "schedule_key": f"{candidate_date.isoformat()}@{value}",
+                }
+    return None
+
+
+def _startup_catchup_batch(
+    config: dict,
+    db_path: Path | None = None,
+    now: dt.datetime | None = None,
+) -> dict | None:
+    """启动时仅补最近一批；同批或更晚的成功全量更新都视为已经完成。"""
+    if not config.get("run_missed_after_start"):
+        return None
+    batch = _latest_scheduled_data_update(config, now)
+    if not batch:
+        return None
+    selected_db = db_path or DB_PATH
+    ensure_data_update_schema(selected_db)
+    scheduled_at = batch["scheduled_at"].replace(tzinfo=None).isoformat(timespec="seconds")
+    with sqlite3.connect(selected_db, timeout=30) as conn:
+        conn.row_factory = sqlite3.Row
+        keyed = conn.execute(
+            "SELECT run_id, status, completed_at FROM data_update_runs WHERE schedule_key = ? LIMIT 1",
+            (batch["schedule_key"],),
+        ).fetchone()
+        later_success = conn.execute("""
+            SELECT run_id, trigger, status, started_at, completed_at
+            FROM data_update_runs
+            WHERE command = 'update_all_data' AND status IN ('queued', 'running', 'complete')
+              AND COALESCE(started_at, requested_at) >= ?
+            ORDER BY COALESCE(started_at, requested_at) DESC LIMIT 1
+        """, (scheduled_at,)).fetchone()
+    if later_success is not None:
+        return None
+    if keyed is not None and str(keyed["status"] or "") in {"queued", "running", "complete"}:
+        return None
+    return {
+        **batch,
+        "retry_failed_schedule": bool(keyed is not None and str(keyed["status"] or "") == "failed"),
+    }
+
+
 def execute_data_update(
     command: str = "update_all_data",
     trigger: str = "manual",
@@ -4011,6 +4596,7 @@ def execute_data_update(
     db_path: Path | None = None,
     root: Path | None = None,
     runner=None,
+    retry_failed_schedule: bool = False,
 ) -> dict:
     """串行执行数据更新；每个手工请求都会排队后独立执行一次。"""
     if command not in {"update_all_data", "update_history_cache"}:
@@ -4023,6 +4609,13 @@ def execute_data_update(
     run_id = f"data-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
     history_task_id = str(task_id or "").strip() or f"data-update:{run_id}"
     normalized_schedule_key = str(schedule_key or "").strip() or None
+    if normalized_schedule_key and retry_failed_schedule:
+        with sqlite3.connect(selected_db, timeout=30) as conn:
+            conn.execute("""
+                UPDATE data_update_runs
+                SET schedule_key = NULL
+                WHERE schedule_key = ? AND status = 'failed'
+            """, (normalized_schedule_key,))
     try:
         with sqlite3.connect(selected_db, timeout=30) as conn:
             conn.execute("""
@@ -4222,25 +4815,34 @@ def _data_update_scheduler_loop(root: Path | None = None, db_path: Path | None =
             config = _data_update_config(selected_root)
             now = dt.datetime.now(config["timezone"])
             eligible_day = not config["weekdays_only"] or now.weekday() < 5
-            due_times: list[str] = []
+            due_batches: list[dict] = []
             if config["enabled"] and eligible_day:
                 current_time = now.strftime("%H:%M")
                 if current_time in config["times"]:
-                    due_times.append(current_time)
-                elif first_cycle and config["run_missed_after_start"]:
-                    missed = [value for value in config["times"] if value < current_time]
-                    if missed:
-                        due_times.append(missed[-1])
-            for scheduled_time in due_times:
-                schedule_key = f"{now.date().isoformat()}@{scheduled_time}"
+                    due_batches.append({
+                        "time": current_time,
+                        "schedule_key": f"{now.date().isoformat()}@{current_time}",
+                        "trigger": f"scheduled@{current_time}",
+                        "retry_failed_schedule": False,
+                    })
+            if first_cycle and config["enabled"] and config["run_missed_after_start"] and not due_batches:
+                catchup = _startup_catchup_batch(config, selected_db, now)
+                if catchup:
+                    due_batches.append({
+                        **catchup,
+                        "trigger": f"scheduled@{catchup['time']}/startup-catchup",
+                    })
+            for batch in due_batches:
+                scheduled_time = batch["time"]
                 thread = threading.Thread(
                     target=execute_data_update,
                     kwargs={
                         "command": "update_all_data",
-                        "trigger": f"scheduled@{scheduled_time}",
-                        "schedule_key": schedule_key,
+                        "trigger": batch["trigger"],
+                        "schedule_key": batch["schedule_key"],
                         "db_path": selected_db,
                         "root": selected_root,
+                        "retry_failed_schedule": bool(batch.get("retry_failed_schedule")),
                     },
                     name=f"scheduled-data-update-{scheduled_time.replace(':', '')}",
                     daemon=True,
@@ -4603,6 +5205,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/algorithms":
             self.send_json(algorithm_catalog_payload())
             return
+        if path == "/api/algorithm-guides":
+            try:
+                self.send_json(algorithm_guides_payload())
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
         if path == "/api/ml/status":
             try:
                 self.send_json(ml_training_status_payload())
@@ -4760,7 +5368,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(portfolio_validation_payload(
                     ROOT, DB_PATH, algorithm=algorithm, scope=scope,
                     page=page, page_size=page_size,
+                    selection_source=str(query.get("selection_source", [""])[0]).strip(),
+                    status=str(query.get("status", [""])[0]).strip(),
+                    asset_type=str(query.get("asset_type", [""])[0]).strip().lower(),
+                    search=str(query.get("search", [""])[0]).strip(),
                 ))
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+        if path == "/api/portfolio-validation/trade":
+            try:
+                result = portfolio_trade_detail_payload(
+                    ROOT, DB_PATH, str(query.get("trade_id", [""])[0]),
+                )
+                self.send_json(result, status=200 if result.get("ok") else int(result.get("status") or 400))
             except Exception as exc:
                 self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
             return
@@ -4865,6 +5486,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/task-history/event":
             try:
                 self.send_json(record_task_event(payload))
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/algorithm-guides/save":
+            try:
+                result = save_algorithm_guide(
+                    payload.get("algorithm", "") if isinstance(payload, dict) else "",
+                    payload.get("period", "") if isinstance(payload, dict) else "",
+                    payload.get("content", "") if isinstance(payload, dict) else "",
+                )
+                self.send_json(result)
             except ValueError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, status=400)
             except Exception as exc:

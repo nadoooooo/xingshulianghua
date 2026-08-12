@@ -371,7 +371,11 @@ def _latest_runs_and_items(conn: sqlite3.Connection, scope: str, algorithm: str)
         item_rows = conn.execute(
             "SELECT * FROM recommendation_items WHERE run_id = ? ORDER BY rank", (run["run_id"],)
         ).fetchall()
-        items[period] = [dict(item) for item in item_rows]
+        session = _report_session(run.get("created_at"))
+        items[period] = [
+            {**dict(item), "report_session": session, "report_created_at": run.get("created_at")}
+            for item in item_rows
+        ]
     return runs, items
 
 
@@ -390,6 +394,20 @@ def _period_summary(runs: dict) -> list[dict]:
             "recommendation_count": int((run or {}).get("recommendation_count") or 0),
         })
     return result
+
+
+def _report_session(value: Any) -> str:
+    """将报告生成时间标记为午报或晚报。"""
+    try:
+        clock = dt.datetime.fromisoformat(str(value or "").replace("Z", "+00:00")).time()
+    except (TypeError, ValueError):
+        return "未知来源"
+    minutes = clock.hour * 60 + clock.minute
+    if 12 * 60 <= minutes < 15 * 60 + 40:
+        return "午报"
+    if minutes >= 15 * 60 + 40:
+        return "晚报"
+    return "未知来源"
 
 
 def _aggregate_signals(items_by_period: dict, meta: dict, as_of: dt.date, min_confirmations: int) -> list[dict]:
@@ -479,6 +497,9 @@ def _aggregate_signals(items_by_period: dict, meta: dict, as_of: dt.date, min_co
             "negative_periods": negative_periods,
             "consensus_count": len(positive_periods),
             "average_score": round(sum(score_values) / max(1, len(score_values)), 2),
+            "recommendation_score": round(
+                max(1.0, min(100.0, sum(score_values) / max(1, len(score_values))))
+            ),
             "arbitration_status": status,
             "arbitration_reason": reason,
             "entry_price": _float((daily or sample).get("entry_price")),
@@ -507,6 +528,10 @@ def _aggregate_signals(items_by_period: dict, meta: dict, as_of: dt.date, min_co
             "sell_end": str((daily or sample).get("sell_end") or ""),
             "valid_until": str((daily or sample).get("valid_until") or ""),
             "period_run_ids": {period: str(item.get("run_id") or "") for period, item in period_items.items()},
+            "period_report_sessions": {
+                period: str(item.get("report_session") or "未知来源")
+                for period, item in period_items.items()
+            },
         })
     return sorted(results, key=lambda row: (row["consensus_count"], row["average_score"], row["symbol"]), reverse=True)
 
@@ -538,8 +563,11 @@ def _allocate_candidates(
     signals: list[dict],
     cfg: dict,
     total_cap: float,
+    zero_cap_stock_override: bool = False,
 ) -> tuple[list[dict], list[str]]:
     candidates = [row for row in signals if row["arbitration_status"] == "候选可执行"]
+    if zero_cap_stock_override:
+        candidates = [row for row in candidates if row.get("asset_type") == "stock"]
     returns = {
         row["symbol"]: _history_returns(conn, root, row["asset_type"], row["symbol"])
         for row in candidates
@@ -589,9 +617,12 @@ def _allocate_candidates(
         asset_cap = float(cfg["max_etf_position_pct"] if row["asset_type"] == "etf" else cfg["max_stock_position_pct"])
         if row["asset_type"] == "stock":
             asset_cap = min(asset_cap, float(cfg["max_single_stock_position_pct"]))
-        reported_cap = _float(row.get("max_position_pct"), asset_cap) or asset_cap
+        reported_cap = _float(row.get("max_position_pct"), asset_cap)
+        # 多周期市场仓位为 0 时，信号层会把单票目标缩放为 0；这里仅对
+        # 已通过全部信号裁决的个股解除这个市场缩放，恢复原有风控上限。
+        if reported_cap is None or (zero_cap_stock_override and row.get("asset_type") == "stock" and reported_cap <= 0):
+            reported_cap = asset_cap
         target = min(risk_weight, asset_cap, reported_cap)
-
         industry_key = row["industry"] if row["industry"] not in {"", "未分类"} else f"未分类:{row['symbol']}"
         industry_remaining = float(cfg["portfolio_max_industry_pct"]) - industry_weight.get(industry_key, 0.0)
         total_remaining = total_cap - total_weight
@@ -642,6 +673,18 @@ def _allocate_candidates(
                 f"{row['arbitration_reason']} 按单笔亏损预算 {float(cfg['portfolio_risk_per_trade_pct']):.2%} "
                 f"与止损距离 {stop_risk:.2%} 计算目标仓位；组合效用 {optimizer_utility:.2f}，"
                 f"已计入预期收益、波动、不确定性、相关性和约 {estimated_cost:.2f}% 往返成本。"
+            ),
+            "selection_source": (
+                row.get("period_report_sessions", {}).get("daily")
+                or next(iter(row.get("period_report_sessions", {}).values()), "未知来源")
+            ),
+            "recommendation_score": round(
+                max(1.0, min(100.0, _float(row.get("recommendation_score"), row.get("average_score", 0.0)) or 1.0)),
+                2,
+            ),
+            "recommendation_rating": min(
+                5,
+                max(1, int((max(1.0, min(100.0, _float(row.get("recommendation_score"), row.get("average_score", 0.0)) or 1.0)) - 50.0) // 10.0) + 1),
             ),
         }
         selected.append(selected_row)
@@ -789,7 +832,18 @@ def build_executable_portfolio(
             items_by_period, meta, as_of, int(cfg["portfolio_min_confirming_periods"])
         )
         total_cap, cap_reason = _total_position_cap(runs)
-        selected, rejected = _allocate_candidates(conn, root, signals, cfg, total_cap)
+        zero_cap_stock_override = algorithm == "multi_timeframe_rotation" and total_cap <= 0 and any(
+            row.get("arbitration_status") == "候选可执行" and row.get("asset_type") == "stock"
+            for row in signals
+        )
+        # 市场总仓位为 0 只表示市场层不提供组合上限；只要全部信号裁决
+        # 已选出个股，仍按原有单票、风险预算、行业和相关性约束分配仓位。
+        # ETF 在该特殊场景下仍不强行买入。总组合最多使用 100% 资金。
+        allocation_cap = 1.0 if zero_cap_stock_override else total_cap
+        selected, rejected = _allocate_candidates(
+            conn, root, signals, cfg, allocation_cap,
+            zero_cap_stock_override=zero_cap_stock_override,
+        )
         holding_actions = _holding_actions(conn, root, holdings, signals, selected, cfg)
         target_total = round(sum(float(row["target_weight_pct"]) for row in selected), 6)
         if selected:
@@ -813,6 +867,7 @@ def build_executable_portfolio(
             "conclusion_reason": conclusion_reason,
             "total_position_cap_pct": round(total_cap, 6),
             "total_position_cap_reason": cap_reason,
+            "zero_cap_stock_override": zero_cap_stock_override,
             "target_total_weight_pct": target_total,
             "cash_weight_pct": round(max(0.0, 1.0 - target_total), 6),
             "selected_items": selected,

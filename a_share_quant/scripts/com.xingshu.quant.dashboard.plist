@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.xingshu.quant.dashboard</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/zmd/Desktop/量化系统方案/a_share_quant/.venv/bin/python</string>
+    <string>-u</string>
+    <string>-B</string>
+    <string>/Users/zmd/Desktop/量化系统方案/a_share_quant/scripts/dashboard_server.py</string>
+    <string>8770</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/zmd/Desktop/量化系统方案/a_share_quant</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/zmd/Desktop/量化系统方案/a_share_quant/data/logs/dashboard_service.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/zmd/Desktop/量化系统方案/a_share_quant/data/logs/dashboard_service.error.log</string>
+</dict>
+</plist>

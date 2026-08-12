@@ -321,7 +321,7 @@ DEFAULT_RECOMMENDATION_ALGORITHMS = {
     },
     MULTI_TIMEFRAME_ALGORITHM_KEY: {
         "label": "多周期质量趋势轮动",
-        "version": "1.3",
+        "version": "1.4",
         "description": "月度建立未过热的质量趋势核心池，周度完成轮动排名，日度只执行稳定趋势与低波动ETF的买点。",
         "signal_engine": MULTI_TIMEFRAME_ENGINE_VERSION,
         "provisional_report_enabled": True,
@@ -3011,7 +3011,7 @@ class QuantApp:
             "stock_position": 0.0,
             "force_defensive_etf": True,
             "conditions_passed": passed,
-            "reason": f"市场条件仅满足{passed}项，暂停新增个股，ETF只选择黄金、国债或货币类防守资产。{conditions}。",
+            "reason": f"市场条件仅满足{passed}项，市场层个股总仓位判断为0；若全部信号裁决仍给出建仓标的，则由组合风控按原有约束分配仓位。ETF只选择黄金、国债或货币类防守资产。{conditions}。",
         }
 
     def _multi_timeframe_market_regime(self, period: str, scope: str = "all") -> dict:
@@ -3329,20 +3329,27 @@ class QuantApp:
         return filter_new_entries(selected)
 
     @staticmethod
-    def _stock_target_weights(frame: pd.DataFrame, config: dict) -> dict[str, float]:
-        if frame.empty:
+    def _stock_target_weights(frame: pd.DataFrame, config: dict, total_position: float = 1.0) -> dict[str, float]:
+        target_total = float(np.clip(_to_float(total_position), 0.0, 1.0))
+        if frame.empty or target_total <= 0:
             return {}
-        maximum_position = float(config.get("maximum_position", 0.08))
+        maximum_position = float(config.get("maximum_position", 0.10))
         maximum_industry = float(config.get("maximum_industry_weight", 0.25))
-        weights = inverse_volatility_weights(frame, maximum_position)
+        sleeve_maximum_position = min(1.0, maximum_position / target_total)
+        sleeve_maximum_industry = min(1.0, maximum_industry / target_total)
+        weights = inverse_volatility_weights(frame, sleeve_maximum_position)
         industry_used: dict[str, float] = {}
         adjusted = {}
         for _, row in frame.sort_values(["composite_score", "symbol"], ascending=[False, True]).iterrows():
             industry = str(row.get("industry") or "未分类")
-            remaining = max(0.0, maximum_industry - industry_used.get(industry, 0.0))
-            weight = min(maximum_position, weights.get(str(row["symbol"]), maximum_position), remaining)
-            adjusted[str(row["symbol"])] = weight
-            industry_used[industry] = industry_used.get(industry, 0.0) + weight
+            remaining = max(0.0, sleeve_maximum_industry - industry_used.get(industry, 0.0))
+            sleeve_weight = min(
+                sleeve_maximum_position,
+                weights.get(str(row["symbol"]), sleeve_maximum_position),
+                remaining,
+            )
+            adjusted[str(row["symbol"])] = sleeve_weight * target_total
+            industry_used[industry] = industry_used.get(industry, 0.0) + sleeve_weight
         return adjusted
 
     def _multi_timeframe_exit_signal(
@@ -3460,8 +3467,10 @@ class QuantApp:
                     signals.append(exit_signal)
                     exit_codes.add(code)
 
-        if float(market.get("stock_position", 0.0)) <= 0:
-            return signals
+        market_stock_position = _to_float(market.get("stock_position", 0.0))
+        if not np.isfinite(market_stock_position):
+            market_stock_position = 0.0
+        market_weight_scale = float(np.clip(market_stock_position, 0.0, 1.0))
         targets = self._ranked_stock_targets(bundle["stock_ranked"], period, config, held)
         if exit_codes and not targets.empty:
             targets = targets[
@@ -3469,17 +3478,12 @@ class QuantApp:
             ].copy()
         if targets.empty:
             return signals
-        weights = self._stock_target_weights(targets, config)
-        market_weight_scale = float(np.clip(_to_float(market.get("stock_position", 1.0)), 0.0, 1.0))
-        for _, row in targets.iterrows():
-            close = _to_float(row.get("close"))
-            atr = _to_float(row.get("atr14"))
-            ma20 = _to_float(row.get("ma20"))
-            ma60 = _to_float(row.get("ma60"))
-            if not np.isfinite(close) or close <= 0:
-                continue
-            setup = ""
-            if period == "daily":
+        daily_setups: dict[str, str] = {}
+        if period == "daily":
+            executable_indexes = []
+            for index, row in targets.iterrows():
+                close = _to_float(row.get("close"))
+                ma20 = _to_float(row.get("ma20"))
                 pullback = bool(
                     float(config.get("daily_pullback_return_min", -0.05))
                     <= _to_float(row.get("ret5"))
@@ -3494,9 +3498,22 @@ class QuantApp:
                     <= float(config.get("breakout_volume_ratio_max", 2.5))
                 )
                 not_extended = _to_float(row.get("ma20_atr")) <= float(config.get("daily_max_ma20_atr", 2.0))
-                if row.get("limit_blocked") or not not_extended or not (pullback or breakout):
-                    continue
-                setup = "回调企稳" if pullback else "温和突破"
+                if not row.get("limit_blocked") and not_extended and (pullback or breakout):
+                    executable_indexes.append(index)
+                    daily_setups[str(row["symbol"])] = "回调企稳" if pullback else "温和突破"
+            if executable_indexes:
+                targets = targets.loc[executable_indexes].copy()
+            else:
+                return signals
+        weights = self._stock_target_weights(targets, config, market_weight_scale)
+        for _, row in targets.iterrows():
+            close = _to_float(row.get("close"))
+            atr = _to_float(row.get("atr14"))
+            ma20 = _to_float(row.get("ma20"))
+            ma60 = _to_float(row.get("ma60"))
+            if not np.isfinite(close) or close <= 0:
+                continue
+            setup = daily_setups.get(str(row["symbol"]), "")
             stop_floor = close * (1.0 - stop_loss_pct)
             technical_stop = min(ma60, close - 2.0 * atr) if np.isfinite(ma60) and np.isfinite(atr) else stop_floor
             stop = min(close * 0.995, max(stop_floor, technical_stop))
@@ -3542,7 +3559,7 @@ class QuantApp:
                     technical_target=_to_float(row.get("prior_high20")) + 3 * atr if np.isfinite(atr) else None,
                 )
             )
-            target_weight = float(weights.get(str(row["symbol"]), config.get("maximum_position", 0.08))) * market_weight_scale
+            target_weight = float(weights.get(str(row["symbol"]), min(market_weight_scale, config.get("maximum_position", 0.10))))
             current_weight = _to_float(holding_state.get("current_weight_pct"))
             if not np.isfinite(current_weight):
                 current_weight = 0.0
@@ -4423,7 +4440,7 @@ class QuantApp:
             lines.append("")
             lines.append("## 多周期执行规则")
             lines.append("- 月报负责核心池和长期资产方向；周报负责排名、相关性和目标持仓；日报只在回调企稳或温和突破后给出执行信号。")
-            lines.append("- 个股市场开关满足3项时可满额运行，满足2项时总风险仓位上限60%，不超过1项时暂停新增个股并切换ETF防守池。")
+            lines.append("- 个股市场开关满足3项时可满额运行，满足2项时总风险仓位上限60%，不超过1项时市场层个股总仓位判断为0；若全部信号裁决仍给出建仓标的，组合层按原有风控约束分配仓位，同时切换ETF防守池。")
             lines.append("- ETF的QDII溢价不超过1.5%才允许新买，超过3%生成退出动作；排名跌出前5、趋势失效或持仓高水位回撤8%同样退出。")
             lines.append("- ETF换仓在无硬性退出时执行最短10个交易日和0.15个横截面标准差的分数差门槛；真实持仓高水位加权回撤6%减半，10%转货币ETF并冷静10个交易日。")
             lines.append("- 持仓退出和组合回撤需要先在首页录入真实持仓、买入日期和持仓最高价；未录入时系统不会虚构持仓动作。")

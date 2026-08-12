@@ -33,9 +33,10 @@ report_prepare_workers: 12      # 一键生成所有报告时，并发预读本�
 scheduled_full_update:          # 控制台内置的“一键更新全部数据”定时任务；修改保存后无需改代码。
   enabled: true                 # true=启用每日自动全量更新；人工点击仍会额外再执行一次，不会与自动任务去重。
   times:                        # 每天触发时间，24 小时制；可按相同格式增加多个时间。
+    - "12:30"                  # 午间收盘后抓取 11:30 实时行情，更新数据并生成全部报告。
     - "15:40"                  # 默认收盘后更新当日量价、历史日线、辅助数据和数据库。
   weekdays_only: true           # true=仅周一至周五触发；法定节假日若无新数据会保留已有缓存。
-  run_missed_after_start: false # false=服务启动时不补跑已经错过的时间，避免意外重复全量下载。
+  run_missed_after_start: true  # true=服务启动时检查最近应执行批次；缺少成功记录时自动补跑最新一批。
   timezone: Asia/Shanghai       # 调度时区；A股使用中国标准时间。
 
 # ---------- 数据刷新开关 ----------
