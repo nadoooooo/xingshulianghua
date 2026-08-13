@@ -458,6 +458,105 @@ def _trade_evaluation_row(trade: dict) -> dict:
     }
 
 
+def _spot_bar(
+    conn: sqlite3.Connection,
+    root: Path,
+    asset_type: str,
+    symbol: str,
+    as_of_date: dt.date,
+) -> pd.DataFrame:
+    """把当日实时行情转换为临时日K，仅在本地日线尚未落地当天数据时使用。"""
+    asset = str(asset_type or "stock").lower()
+    code = str(symbol or "").split(".")[0].zfill(6)
+    table = "etf_spot" if asset == "etf" else "stock_spot"
+    try:
+        if asset == "etf":
+            row = conn.execute(
+                """
+                SELECT "数据日期" AS quote_date, "更新时间" AS updated_at,
+                       "开盘价" AS open_price, "最高价" AS high_price,
+                       "最低价" AS low_price, "最新价" AS close_price,
+                       "昨收" AS previous_close, "涨跌幅" AS change_pct
+                FROM etf_spot
+                WHERE printf('%06d', CAST("代码" AS INTEGER)) = ?
+                LIMIT 1
+                """,
+                (code,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT zxj AS close_price, zdf AS change_pct
+                FROM stock_spot
+                WHERE substr(code, -6) = ?
+                   OR printf('%06d', CAST("代码" AS INTEGER)) = ?
+                LIMIT 1
+                """,
+                (code, code),
+            ).fetchone()
+    except sqlite3.Error:
+        row = None
+    if row is None:
+        return pd.DataFrame()
+
+    values = dict(row)
+    close = _float(values.get("close_price"))
+    if close is None or close <= 0:
+        return pd.DataFrame()
+    if asset == "etf":
+        quote_date = _date(values.get("quote_date"))
+        open_price = _float(values.get("open_price"), close)
+        high_price = _float(values.get("high_price"), max(open_price or close, close))
+        low_price = _float(values.get("low_price"), min(open_price or close, close))
+        previous_close = _float(values.get("previous_close"))
+        if quote_date is None:
+            updated = pd.to_datetime(values.get("updated_at"), errors="coerce")
+            quote_date = updated.date() if not pd.isna(updated) else None
+    else:
+        # 个股实时接口没有统一提供开高低和行情日期；文件更新时间可确认它属于哪一天。
+        quote_date = None
+        spot_path = root / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv"
+        if spot_path.exists():
+            quote_date = dt.datetime.fromtimestamp(spot_path.stat().st_mtime).date()
+        if quote_date is None:
+            quote_date = as_of_date
+        change_pct = _float(values.get("change_pct"), 0.0) or 0.0
+        previous_close = close / (1.0 + change_pct / 100.0) if change_pct > -100 else close
+        open_price = previous_close
+        high_price = max(previous_close, close)
+        low_price = min(previous_close, close)
+
+    if quote_date is None or quote_date > as_of_date:
+        return pd.DataFrame()
+    return pd.DataFrame([{
+        "trade_date": quote_date,
+        "open": open_price if open_price and open_price > 0 else close,
+        "high": max(high_price or close, close),
+        "low": min(low_price or close, close),
+        "close": close,
+    }])
+
+
+def _load_validation_history(
+    conn: sqlite3.Connection,
+    root: Path,
+    asset_type: str,
+    symbol: str,
+    as_of_date: dt.date,
+) -> pd.DataFrame:
+    history = _load_history(conn, root, asset_type, symbol)
+    intraday = _spot_bar(conn, root, asset_type, symbol, as_of_date)
+    if intraday.empty:
+        return history
+    # 正式收盘日线优先；只有历史数据仍停在前一交易日时，才临时补入今天这一根。
+    latest_history_date = history["trade_date"].max() if not history.empty else None
+    if latest_history_date is not None and latest_history_date >= intraday.iloc[0]["trade_date"]:
+        return history
+    return pd.concat([history, intraday], ignore_index=True).drop_duplicates(
+        "trade_date", keep="last"
+    ).sort_values("trade_date").reset_index(drop=True)
+
+
 def update_portfolio_validation(
     root: Path,
     db_path: Path,
@@ -477,7 +576,7 @@ def update_portfolio_validation(
         ).fetchall()]
         history_cache: dict[tuple[str, str], pd.DataFrame] = {}
         benchmark_cache = {
-            key: _load_history(conn, root, meta["asset_type"], meta["symbol"])
+            key: _load_validation_history(conn, root, meta["asset_type"], meta["symbol"], as_of)
             for key, meta in BENCHMARKS.items()
         }
         processed = changed = newly_completed = 0
@@ -485,7 +584,7 @@ def update_portfolio_validation(
         for trade in trades:
             key = (str(trade.get("asset_type") or "stock"), str(trade.get("symbol") or ""))
             if key not in history_cache:
-                history_cache[key] = _load_history(conn, root, *key)
+                history_cache[key] = _load_validation_history(conn, root, *key, as_of)
             result = evaluate_recommendation(_trade_evaluation_row(trade), history_cache[key], as_of, cfg)
             status = str(result.get("outcome_status") or "pending")
             unfilled_reason = ""
@@ -841,8 +940,8 @@ def portfolio_trade_detail_payload(root: Path, db_path: Path, trade_id: str) -> 
         if found is None:
             return {"ok": False, "status": 404, "error": "未找到这笔模拟交易"}
         trade = dict(found)
-        history = _load_history(
-            conn, root, str(trade.get("asset_type") or "stock"), str(trade.get("symbol") or ""),
+        history = _load_validation_history(
+            conn, root, str(trade.get("asset_type") or "stock"), str(trade.get("symbol") or ""), dt.date.today(),
         )
         code = str(trade.get("symbol") or "").split(".")[0]
         spot_quote = None
@@ -930,6 +1029,10 @@ def portfolio_trade_detail_payload(root: Path, db_path: Path, trade_id: str) -> 
                 "date": trade.get("sell_start") or trade.get("sell_end"),
                 "price": trade.get("predicted_sell_price"),
             } if trade.get("predicted_sell_price") is not None else None,
+            "stop_loss": {
+                "date": trade.get("buy_start") or trade.get("recommendation_date"),
+                "price": trade.get("stop_loss"),
+            } if trade.get("stop_loss") is not None else None,
             "actual_buy": {
                 "date": trade.get("actual_entry_date"),
                 "price": trade.get("actual_entry_price"),

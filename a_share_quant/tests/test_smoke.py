@@ -66,6 +66,7 @@ from src.portfolio_validation import (
     portfolio_trade_detail_payload,
     portfolio_validation_payload,
     register_portfolio_trades,
+    update_portfolio_validation,
 )
 from src.quant_app import (
     DATABASE_DISPLAY_NAME,
@@ -2155,23 +2156,52 @@ def test_startup_catchup_retries_a_failed_schedule_key(tmp_path):
 def test_scheduled_full_update_triggers_all_available_reports(monkeypatch, tmp_path):
     db_path = tmp_path / "quant.sqlite"
     report_calls = []
+    calls = []
 
     monkeypatch.setattr(dashboard_server, "ROOT", tmp_path)
     monkeypatch.setattr(dashboard_server, "DB_PATH", db_path)
     monkeypatch.setattr(
         dashboard_server.subprocess,
         "run",
-        lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout="scheduled update complete"),
+        lambda *_args, **_kwargs: calls.append("data") or SimpleNamespace(returncode=0, stdout="scheduled update complete"),
+    )
+    monkeypatch.setattr(
+        dashboard_server,
+        "algorithm_catalog_payload",
+        lambda *_args, **_kwargs: {"algorithms": [
+            {"key": "balanced", "label": "综合平衡"},
+            {"key": "cycle_turning", "label": "周期顶底轮回"},
+        ]},
+    )
+    monkeypatch.setattr(
+        dashboard_server,
+        "build_executable_portfolio",
+        lambda _root, _db, _scope, algorithm: calls.append(f"portfolio:{algorithm}") or {
+            "algorithm_label": algorithm,
+            "decision_id": f"decision-{algorithm}",
+            "conclusion": "执行组合",
+            "selected_items": [{"symbol": "600001.SH"}],
+        },
     )
     monkeypatch.setattr(
         dashboard_server,
         "update_portfolio_validation",
-        lambda *_args, **_kwargs: {"ok": True},
+        lambda *_args, **_kwargs: calls.append("validation") or {
+            "processed_trades": 1, "changed_trades": 1, "newly_completed": 0, "data_through": "2026-08-08",
+        },
     )
 
     def fake_generate_all_reports(**kwargs):
+        calls.append("reports")
         report_calls.append(kwargs)
-        return {"ok": True, "generated": 2, "failed": 0, "skipped": 1}
+        return {
+            "ok": True, "generated": 3, "failed": 0, "skipped": 1,
+            "reports": [
+                {"algorithm": "balanced", "period": "daily", "scope": "all"},
+                {"algorithm": "balanced", "period": "weekly", "scope": "all"},
+                {"algorithm": "cycle_turning", "period": "daily", "scope": "all"},
+            ],
+        }
 
     monkeypatch.setattr(dashboard_server, "generate_all_reports", fake_generate_all_reports)
 
@@ -2182,10 +2212,20 @@ def test_scheduled_full_update_triggers_all_available_reports(monkeypatch, tmp_p
     )
 
     assert result["ok"] is True
-    assert result["auto_reports"]["generated"] == 2
+    assert result["auto_reports"]["generated"] == 3
+    assert result["portfolio_refresh"]["algorithm_count"] == 2
+    assert result["portfolio_validation"]["changed_trades"] == 1
     assert len(report_calls) == 1
     assert report_calls[0]["source"] == "scheduler"
     assert report_calls[0]["detail_prefix"] == "一键更新全部数据完成后自动执行"
+    assert calls == ["data", "reports", "portfolio:balanced", "portfolio:cycle_turning", "validation"]
+
+    with sqlite3.connect(db_path) as conn:
+        completed_at = conn.execute(
+            "SELECT completed_at FROM data_update_runs WHERE run_id = ?", (result["run_id"],)
+        ).fetchone()[0]
+    assert completed_at == result["completed_at"]
+    assert completed_at >= result["portfolio_refresh"]["created_at"]
 
 
 def test_daily_snapshot_rejects_legacy_signal_engine(tmp_path):
@@ -3633,6 +3673,10 @@ def test_portfolio_validation_frontend_has_metrics_benchmarks_and_trade_details(
     assert "计划买入价格" in html
     assert "当前价格 / 当日涨跌" in html
     assert "actual_entry_price ?? row.recommended_entry_price" in html
+    assert "function pollDashboardStatus()" in html
+    assert "function refreshOpenPortfolioTradeDetail()" in html
+    assert "loadPortfolioTradeDetail(portfolioTradeState.tradeId" in html
+    assert "setInterval(() => pollDashboardStatus()" in html
 
 
 def test_portfolio_validation_archives_duplicate_cycles_and_blocks_overlapping_active_trade(tmp_path):
@@ -3705,12 +3749,12 @@ def test_portfolio_trade_detail_returns_real_candles_and_execution_markers(tmp_p
                 trade_id, decision_id, created_at, recommendation_date, scope, algorithm_key,
                 symbol, name, asset_type, target_weight_pct, buy_start, buy_end, sell_start,
                 sell_end, status, actual_entry_date, actual_entry_price, actual_exit_date,
-                actual_exit_price, recommended_entry_price, predicted_sell_price
+                actual_exit_price, recommended_entry_price, predicted_sell_price, stop_loss
             ) VALUES (
                 'detail-1', 'decision-1', '2026-08-03T10:00:00', '2026-08-03', 'all',
                 'balanced', '600001.SH', '测试股票', 'stock', 0.05, '2026-08-03',
                 '2026-08-04', '2026-08-05', '2026-08-05', 'evaluated', '2026-08-04',
-                10.1, '2026-08-05', 11.0, 10.0, 11.2
+                10.1, '2026-08-05', 11.0, 10.0, 11.2, 9.5
             )
         """)
 
@@ -3721,6 +3765,7 @@ def test_portfolio_trade_detail_returns_real_candles_and_execution_markers(tmp_p
     assert detail["markers"]["sell"] == {"date": "2026-08-05", "price": 11.0}
     assert detail["markers"]["recommended_buy"] == {"date": "2026-08-03", "price": 10.0}
     assert detail["markers"]["recommended_sell"] == {"date": "2026-08-05", "price": 11.2}
+    assert detail["markers"]["stop_loss"] == {"date": "2026-08-03", "price": 9.5}
     assert detail["markers"]["actual_buy"] == {"date": "2026-08-04", "price": 10.1}
     assert detail["markers"]["actual_sell"] == {"date": "2026-08-05", "price": 11.0}
     assert detail["candles"][1]["change_pct"] == 6.0
@@ -3728,7 +3773,49 @@ def test_portfolio_trade_detail_returns_real_candles_and_execution_markers(tmp_p
     assert detail["trade"]["status_label"] == "已卖出"
     assert detail["quote"]["current_price"] == 11.0
     assert detail["quote"]["change_pct"] == 3.7736
-    assert detail["quote"]["quote_date"] == "2026-08-05"
+
+
+def test_portfolio_validation_uses_intraday_spot_as_temporary_today_bar(tmp_path):
+    root = tmp_path / "project"
+    db_path = root / "data" / "quant.sqlite"
+    (root / "data" / "cache" / "spot").mkdir(parents=True)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as conn:
+        ensure_portfolio_validation_schema(conn)
+        conn.execute("CREATE TABLE stock_hist (symbol TEXT, trade_date TEXT, open REAL, high REAL, low REAL, close REAL)")
+        conn.execute("INSERT INTO stock_hist VALUES ('600001.SH', '2026-08-12', 10, 10.2, 9.8, 10)")
+        conn.execute("""
+            CREATE TABLE stock_spot (
+                code TEXT, zxj REAL, zdf REAL, "代码" INTEGER
+            )
+        """)
+        conn.execute("INSERT INTO stock_spot VALUES ('sh600001', 10.8, 8.0, 600001)")
+        conn.execute("""
+            INSERT INTO portfolio_simulated_trades (
+                trade_id, decision_id, created_at, recommendation_date, scope,
+                algorithm_key, symbol, name, asset_type, target_weight_pct,
+                recommended_entry_price, stop_loss, predicted_sell_price,
+                buy_start, buy_end, sell_start, sell_end, status
+            ) VALUES ('intraday-1', 'decision-1', '2026-08-13T12:00:00', '2026-08-13',
+                      'all', 'balanced', '600001.SH', '测试股票', 'stock', 0.05,
+                      10.5, 9.5, 11.5, '2026-08-13', '2026-08-13', '2026-08-14', '2026-08-18', 'pending')
+        """)
+    spot_path = root / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv"
+    spot_path.write_text("code,zxj,zdf\nsh600001,10.8,8.0\n", encoding="utf-8")
+    import os
+    os.utime(spot_path, (pd.Timestamp("2026-08-13 12:30").timestamp(),) * 2)
+
+    update = update_portfolio_validation(root, db_path, dt.date(2026, 8, 13))
+    assert update["data_through"] == "2026-08-13"
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT mark_date, mark_price, data_through FROM portfolio_simulated_trades WHERE trade_id='intraday-1'"
+        ).fetchone()
+    assert row == ("2026-08-13", 10.8, "2026-08-13")
+
+    detail = portfolio_trade_detail_payload(root, db_path, "intraday-1")
+    assert detail["candles"][-1]["date"] == "2026-08-13"
+    assert detail["quote"]["quote_date"] == "2026-08-13"
 
 
 def test_portfolio_trade_chart_supports_candle_details_and_toggleable_price_levels():
@@ -3736,7 +3823,7 @@ def test_portfolio_trade_chart_supports_candle_details_and_toggleable_price_leve
     assert "data-trade-level-toggle" in html
     assert "portfolioTradeCandleReadout" in html
     assert "点击任意一天的 K 线柱" in html
-    for label in ["推荐买入", "推荐卖出", "实际买入", "实际卖出"]:
+    for label in ["推荐买入", "推荐卖出", "止损", "实际买入", "实际卖出"]:
         assert label in html
 
 

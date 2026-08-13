@@ -1923,6 +1923,10 @@
       const dashboardModuleState = { active: 'overview' };
       const portfolioState = { payload: null, loading: false, requestSerial: 0 };
       const portfolioValidationState = { payload: null, loading: false, requestSerial: 0, page: 1, pageSize: 20, tradeFilters: { source: '', status: '', assetType: '', search: '' } };
+      const portfolioTradeState = { tradeId: '', requestSerial: 0 };
+      let lastBackgroundRefreshKey = '';
+      let backgroundRefreshInitialized = false;
+      let backgroundRefreshRunning = false;
       const taskHistoryState = { page: 1, pageSize: 20, total: 0, totalPages: 1, selected: new Set() };
       const algorithmRunsState = {
         page: 1,
@@ -2952,6 +2956,7 @@
         const levelDefinitions = [
           { key: 'recommended_buy', label: '推荐买入', color: '#1769aa', side: 'left' },
           { key: 'recommended_sell', label: '推荐卖出', color: '#7b3fb2', side: 'left' },
+          { key: 'stop_loss', label: '止损', color: '#d97706', side: 'left' },
           { key: 'actual_buy', label: '实际买入', color: '#11845b', side: 'right' },
           { key: 'actual_sell', label: '实际卖出', color: '#c03221', side: 'right' },
         ];
@@ -2998,7 +3003,7 @@
           const available = Number.isFinite(Number(normalizedMarkers[definition.key]?.price));
           return `<label class="trade-chart-legend" style="color:${definition.color}"><input type="checkbox" data-trade-level-toggle="${definition.key}" ${available ? 'checked' : 'disabled'}><span class="trade-chart-swatch"></span><span>${escapeHtml(definition.label)}</span></label>`;
         }).join('');
-        el.innerHTML = `<div class="trade-chart-toolbar">${controls}<div class="trade-candle-readout muted" id="portfolioTradeCandleReadout">点击任意一天的 K 线柱，查看收盘价和当日涨跌幅。</div></div><svg class="trade-candle-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="真实日 K 线及推荐、实际买卖价格线">${grid}${levelSvg}${candleSvg}${labels}</svg>`;
+        el.innerHTML = `<div class="trade-chart-toolbar">${controls}<div class="trade-candle-readout muted" id="portfolioTradeCandleReadout">点击任意一天的 K 线柱，查看收盘价和当日涨跌幅。</div></div><svg class="trade-candle-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="真实日 K 线及推荐、止损、实际买卖价格线">${grid}${levelSvg}${candleSvg}${labels}</svg>`;
 
         const selectCandle = (index) => {
           const row = candles[index];
@@ -3030,16 +3035,23 @@
         });
       }
 
-      async function openPortfolioTradeDetail(tradeId) {
+      async function loadPortfolioTradeDetail(tradeId, options = {}) {
+        const normalizedTradeId = String(tradeId || '').trim();
+        if (!normalizedTradeId) return null;
+        portfolioTradeState.tradeId = normalizedTradeId;
+        const serial = ++portfolioTradeState.requestSerial;
         const modal = document.getElementById('portfolioTradeModal');
-        modal.classList.add('open');
-        document.getElementById('portfolioTradeTitle').textContent = '模拟成交详情';
-        document.getElementById('portfolioTradeStatus').textContent = '正在读取真实行情。';
-        document.getElementById('portfolioTradeFacts').innerHTML = '';
-        document.getElementById('portfolioTradeExecutions').innerHTML = '';
-        document.getElementById('portfolioTradeChart').innerHTML = '<div class="backtest-chart-empty">正在绘制 K 线。</div>';
+        if (options.open !== false) modal.classList.add('open');
+        if (options.reset !== false) {
+          document.getElementById('portfolioTradeTitle').textContent = '模拟成交详情';
+          document.getElementById('portfolioTradeStatus').textContent = options.refresh ? '正在刷新成交状态和真实行情。' : '正在读取真实行情。';
+          document.getElementById('portfolioTradeFacts').innerHTML = '';
+          document.getElementById('portfolioTradeExecutions').innerHTML = '';
+          document.getElementById('portfolioTradeChart').innerHTML = '<div class="backtest-chart-empty">正在绘制 K 线。</div>';
+        }
         try {
-          const data = await api(`/api/portfolio-validation/trade?trade_id=${encodeURIComponent(tradeId)}`);
+          const data = await api(`/api/portfolio-validation/trade?trade_id=${encodeURIComponent(normalizedTradeId)}`);
+          if (serial !== portfolioTradeState.requestSerial) return data;
           const trade = data.trade || {};
           document.getElementById('portfolioTradeTitle').textContent = `${trade.symbol || '-'} ${trade.name || ''}`.trim();
           document.getElementById('portfolioTradeStatus').textContent = `${trade.algorithm_label || trade.algorithm_key || '-'} · ${trade.status_label || '-'} · 推荐日 ${trade.recommendation_date || '-'}`;
@@ -3064,10 +3076,23 @@
             : trade.mark_date ? `仍在持仓；${trade.mark_date} 收盘价 ¥${formatNumber(trade.mark_price, 3)}` : '尚未卖出';
           document.getElementById('portfolioTradeExecutions').innerHTML = `<div class="trade-execution-line positive-text">实际买入：${escapeHtml(buyText)}</div><div class="trade-execution-line ${trade.actual_exit_date ? 'negative-text' : ''}">实际卖出：${escapeHtml(sellText)}</div>`;
           renderPortfolioTradeChart(data.candles || [], data.markers || {});
+          return data;
         } catch (error) {
+          if (serial !== portfolioTradeState.requestSerial) return null;
           document.getElementById('portfolioTradeStatus').textContent = `读取失败：${String(error)}`;
           document.getElementById('portfolioTradeChart').innerHTML = '<div class="backtest-chart-empty">无法读取这笔交易详情。</div>';
+          return null;
         }
+      }
+
+      async function openPortfolioTradeDetail(tradeId) {
+        return loadPortfolioTradeDetail(tradeId, { open: true, reset: true });
+      }
+
+      async function refreshOpenPortfolioTradeDetail() {
+        const modal = document.getElementById('portfolioTradeModal');
+        if (!portfolioTradeState.tradeId || !modal.classList.contains('open')) return;
+        await loadPortfolioTradeDetail(portfolioTradeState.tradeId, { open: false, reset: false, refresh: true });
       }
 
       async function updatePortfolioValidation() {
@@ -5451,13 +5476,14 @@
           : '自动更新：已关闭';
         const next = update.next_scheduled_at ? `下次 ${update.next_scheduled_at.replace('T', ' ')}` : '暂无下次任务';
         const last = update.last_success_at ? `最近成功 ${update.last_success_at.replace('T', ' ')}` : '尚无成功记录';
+        const portfolio = update.portfolio_refresh_at ? `模拟成交已刷新 ${String(update.portfolio_refresh_at).replace('T', ' ').slice(0, 19)}` : '模拟成交尚未刷新';
         if (update.running) {
           const trigger = String(update.trigger || '').startsWith('scheduled@') ? '自动任务' : '人工任务';
           const queue = Number(update.waiting_manual || 0) > 0 ? `，另有 ${formatCount(update.waiting_manual)} 个人工任务排队` : '';
           el.textContent = `数据更新正在运行：${trigger} · ${update.started_at || '-'}${queue}。人工点击会排队并在当前任务结束后再完整拉取一次。`;
           return;
         }
-        el.textContent = `${schedule} · ${next} · ${last}。人工点击“一键更新全部数据”始终强制再拉取一次。`;
+        el.textContent = `${schedule} · ${next} · ${last} · ${portfolio}。人工点击“一键更新全部数据”始终强制再拉取一次。`;
       }
 
       async function loadStatus(options = {}) {
@@ -5523,6 +5549,35 @@
         } finally {
           statusLoading = false;
         }
+      }
+
+      function backgroundPortfolioRefreshKey(data) {
+        const update = data?.data_update || {};
+        return `${String(update.last_success_at || '')}|${String(update.portfolio_refresh_at || '')}`;
+      }
+
+      async function pollDashboardStatus() {
+        const data = await loadStatus({ refreshReport: false });
+        const refreshKey = backgroundPortfolioRefreshKey(data);
+        if (!backgroundRefreshInitialized) {
+          lastBackgroundRefreshKey = refreshKey;
+          backgroundRefreshInitialized = true;
+          return data;
+        }
+        if (!refreshKey || refreshKey === lastBackgroundRefreshKey || backgroundRefreshRunning) return data;
+        lastBackgroundRefreshKey = refreshKey;
+        backgroundRefreshRunning = true;
+        try {
+          await Promise.all([
+            loadReport(currentReport),
+            loadAlgorithmRuns(),
+            loadExecutablePortfolio(),
+          ]);
+          await refreshOpenPortfolioTradeDetail();
+        } finally {
+          backgroundRefreshRunning = false;
+        }
+        return data;
       }
 
       async function loadReport(kind) {
@@ -6218,13 +6273,15 @@
           loadConfigs(),
           loadExecutablePortfolio(),
         ]);
+        lastBackgroundRefreshKey = backgroundPortfolioRefreshKey(latestStatus);
+        backgroundRefreshInitialized = true;
       }
       initializeDashboard().catch((err) => {
         failOperation('页面初始化', err);
         setConfigStatus('参数加载失败');
         document.getElementById('configDebugOutput').textContent = String(err);
       });
-      setInterval(() => loadStatus({ refreshReport: false }).catch(() => {}), 10000);
+      setInterval(() => pollDashboardStatus().catch(() => {}), 10000);
     </script>
   </body>
 </html>

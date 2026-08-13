@@ -4588,6 +4588,142 @@ def _startup_catchup_batch(
     }
 
 
+def _portfolio_simulated_trade_count(db_path: Path) -> int:
+    if not db_path.exists():
+        return 0
+    with sqlite3.connect(db_path, timeout=30) as conn:
+        table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'portfolio_simulated_trades'"
+        ).fetchone()
+        if not table:
+            return 0
+        columns = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(portfolio_simulated_trades)").fetchall()
+        }
+        where = " WHERE COALESCE(is_superseded, 0) = 0" if "is_superseded" in columns else ""
+        return int(conn.execute(f"SELECT COUNT(*) FROM portfolio_simulated_trades{where}").fetchone()[0])
+
+
+def refresh_portfolio_validation_after_reports(
+    root: Path | None = None,
+    db_path: Path | None = None,
+    report_result: dict | None = None,
+    algorithms: list[str] | tuple[str, ...] | None = None,
+    scope: str = "all",
+    task_id: str = "",
+    source: str = "scheduler",
+) -> dict:
+    """报告落库后重算组合、登记模拟委托，再用最新行情更新成交结果。"""
+    selected_root = Path(root or ROOT)
+    selected_db = Path(db_path or DB_PATH)
+    history_task_id = str(task_id or "").strip() or (
+        f"portfolio-refresh-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    )
+    if algorithms is None:
+        algorithms = [
+            str(row.get("algorithm") or "").strip()
+            for row in (report_result or {}).get("reports", [])
+            if str(row.get("scope") or "all").strip().lower() == scope
+        ]
+    algorithm_keys = list(dict.fromkeys(key for key in algorithms if key))
+    catalog = {
+        str(item.get("key") or ""): item
+        for item in algorithm_catalog_payload(selected_root).get("algorithms", [])
+    }
+    before_count = _portfolio_simulated_trade_count(selected_db)
+    decisions: list[dict] = []
+    failures: list[dict] = []
+    validation_update = None
+    validation_error = ""
+    started = dt.datetime.now()
+    record_task_event({
+        "action": "begin",
+        "task_id": history_task_id,
+        "label": "更新今日组合与模拟成交",
+        "category": "portfolio",
+        "source": source,
+        "detail": f"准备重算 {len(algorithm_keys)} 个最新算法组合，并更新全部模拟成交状态。",
+        "current_step": "读取最新报告并重新执行全部信号裁决",
+    }, selected_db)
+    for index, algorithm in enumerate(algorithm_keys, start=1):
+        label = str((catalog.get(algorithm) or {}).get("label") or algorithm)
+        record_task_event({
+            "action": "step",
+            "task_id": history_task_id,
+            "label": "更新今日组合与模拟成交",
+            "category": "portfolio",
+            "current_step": f"{index}/{len(algorithm_keys)} 重新裁决 {label}",
+        }, selected_db)
+        try:
+            decision = build_executable_portfolio(selected_root, selected_db, scope, algorithm)
+            decisions.append({
+                "algorithm": algorithm,
+                "algorithm_label": decision.get("algorithm_label") or label,
+                "decision_id": decision.get("decision_id") or "",
+                "conclusion": decision.get("conclusion") or "",
+                "selected_count": len(decision.get("selected_items") or []),
+            })
+        except Exception as exc:
+            failures.append({
+                "algorithm": algorithm,
+                "algorithm_label": label,
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+    record_task_event({
+        "action": "step",
+        "task_id": history_task_id,
+        "label": "更新今日组合与模拟成交",
+        "category": "portfolio",
+        "current_step": "按最新日线更新计划买入、持仓、卖出和收益状态",
+    }, selected_db)
+    try:
+        validation_update = update_portfolio_validation(selected_root, selected_db)
+    except Exception as exc:
+        validation_error = f"{type(exc).__name__}: {exc}"
+    after_count = _portfolio_simulated_trade_count(selected_db)
+    inserted_count = max(0, after_count - before_count)
+    output_lines = [
+        f"已重算 {len(decisions)} 个算法组合，新增 {inserted_count} 笔模拟委托。",
+    ]
+    if validation_update:
+        output_lines.append(
+            f"已处理 {validation_update.get('processed_trades', 0)} 笔模拟成交，"
+            f"改变 {validation_update.get('changed_trades', 0)} 笔，新完成 {validation_update.get('newly_completed', 0)} 笔；"
+            f"行情截至 {validation_update.get('data_through') or '暂无可用日线'}。"
+        )
+    if failures:
+        output_lines.append("组合刷新失败：" + "；".join(
+            f"{item['algorithm_label']} {item['error']}" for item in failures
+        ))
+    if validation_error:
+        output_lines.append(f"模拟成交更新失败：{validation_error}")
+    output = "\n".join(output_lines)
+    duration_ms = int((dt.datetime.now() - started).total_seconds() * 1000)
+    record_task_event({
+        "action": "failed" if validation_error else "complete",
+        "task_id": history_task_id,
+        "label": "更新今日组合与模拟成交",
+        "category": "portfolio",
+        "source": source,
+        "detail": output,
+        "duration_ms": duration_ms,
+        "failure_step": "更新模拟成交状态" if validation_error else "",
+        "error": validation_error,
+    }, selected_db)
+    return {
+        "ok": not validation_error,
+        "created_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "scope": scope,
+        "algorithm_count": len(decisions),
+        "inserted_trades": inserted_count,
+        "decisions": decisions,
+        "failures": failures,
+        "validation_update": validation_update,
+        "validation_error": validation_error,
+        "output": output,
+    }
+
+
 def execute_data_update(
     command: str = "update_all_data",
     trigger: str = "manual",
@@ -4682,18 +4818,20 @@ def execute_data_update(
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )
         output = str(proc.stdout or "")[-20000:]
-        completed_at = dt.datetime.now().isoformat(timespec="seconds")
         ok = int(proc.returncode) == 0
         error = None if ok else (output[-2000:] or f"return code {proc.returncode}")
         validation_update = None
         validation_error = None
         auto_reports = None
+        portfolio_refresh = None
         if ok:
-            try:
-                validation_update = update_portfolio_validation(selected_root, selected_db)
-            except Exception as exc:
-                validation_error = f"{type(exc).__name__}: {exc}"
-            if command == "update_all_data" and runner is None and selected_root.resolve() == ROOT.resolve() and selected_db.resolve() == DB_PATH.resolve():
+            production_full_update = (
+                command == "update_all_data"
+                and runner is None
+                and selected_root.resolve() == ROOT.resolve()
+                and selected_db.resolve() == DB_PATH.resolve()
+            )
+            if production_full_update:
                 record_task_event({
                     "action": "step",
                     "task_id": history_task_id,
@@ -4706,6 +4844,28 @@ def execute_data_update(
                     source="scheduler" if str(trigger).startswith("scheduled@") else "web",
                     detail_prefix="一键更新全部数据完成后自动执行",
                 )
+                record_task_event({
+                    "action": "step",
+                    "task_id": history_task_id,
+                    "label": COMMAND_LABELS.get(command, command),
+                    "category": "data",
+                    "current_step": "报告已生成，自动更新今日组合与模拟成交明细",
+                }, selected_db)
+                portfolio_refresh = refresh_portfolio_validation_after_reports(
+                    selected_root,
+                    selected_db,
+                    report_result=auto_reports,
+                    task_id=f"{history_task_id}:portfolio",
+                    source="scheduler" if str(trigger).startswith("scheduled@") else "web",
+                )
+                validation_update = portfolio_refresh.get("validation_update")
+                validation_error = portfolio_refresh.get("validation_error") or None
+            else:
+                try:
+                    validation_update = update_portfolio_validation(selected_root, selected_db)
+                except Exception as exc:
+                    validation_error = f"{type(exc).__name__}: {exc}"
+        completed_at = dt.datetime.now().isoformat(timespec="seconds")
         with sqlite3.connect(selected_db, timeout=30) as conn:
             conn.execute("""
                 UPDATE data_update_runs
@@ -4740,6 +4900,7 @@ def execute_data_update(
             "completed_at": completed_at,
             "portfolio_validation": validation_update,
             "portfolio_validation_error": validation_error,
+            "portfolio_refresh": portfolio_refresh,
             "auto_reports": auto_reports,
         }
     except Exception as exc:
@@ -4783,6 +4944,7 @@ def data_update_status_payload(db_path: Path | None = None, root: Path | None = 
     with DATA_UPDATE_STATE_LOCK:
         state = dict(DATA_UPDATE_STATE)
     recent = []
+    portfolio_refresh_at = None
     with sqlite3.connect(selected_db, timeout=30) as conn:
         conn.row_factory = sqlite3.Row
         recent = [dict(row) for row in conn.execute("""
@@ -4792,6 +4954,14 @@ def data_update_status_payload(db_path: Path | None = None, root: Path | None = 
             ORDER BY requested_at DESC, run_id DESC
             LIMIT 10
         """).fetchall()]
+        validation_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'portfolio_validation_updates'"
+        ).fetchone()
+        if validation_table:
+            latest_validation = conn.execute(
+                "SELECT created_at FROM portfolio_validation_updates ORDER BY created_at DESC, update_id DESC LIMIT 1"
+            ).fetchone()
+            portfolio_refresh_at = latest_validation["created_at"] if latest_validation else None
     last_success = next((row for row in recent if row.get("status") == "complete"), None)
     if not state.get("last_success_at") and last_success:
         state["last_success_at"] = last_success.get("completed_at")
@@ -4802,6 +4972,7 @@ def data_update_status_payload(db_path: Path | None = None, root: Path | None = 
         "timezone": config["timezone_name"],
         "weekdays_only": config["weekdays_only"],
         "next_scheduled_at": _next_scheduled_data_update(config),
+        "portfolio_refresh_at": portfolio_refresh_at,
         "recent_runs": recent,
     }
 
@@ -5760,6 +5931,14 @@ class Handler(BaseHTTPRequestHandler):
         if command == "run_all_reports":
             task_id = str(payload.get("task_id") or "").strip() or f"server-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
             result = generate_all_reports(task_id=task_id, source="web")
+            if result.get("ok") or result.get("generated"):
+                result["portfolio_refresh"] = refresh_portfolio_validation_after_reports(
+                    ROOT,
+                    DB_PATH,
+                    report_result=result,
+                    task_id=f"{task_id}:portfolio",
+                    source="web",
+                )
             result["task_id"] = task_id
             self.send_json(result, status=200 if result.get("ok") else int(result.get("status") or 500))
             return
@@ -5836,14 +6015,23 @@ class Handler(BaseHTTPRequestHandler):
             timeout=1800,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )
-        if proc.returncode == 0 and command == "run_daily":
+        if proc.returncode == 0 and command in REPORT_COMMANDS:
             try:
                 sync_report_files()
-                decision = build_executable_portfolio(ROOT, DB_PATH, scope, algorithm)
+                portfolio_refresh = refresh_portfolio_validation_after_reports(
+                    ROOT,
+                    DB_PATH,
+                    algorithms=[algorithm],
+                    scope=scope,
+                    task_id=f"{task_id}:portfolio",
+                    source="web",
+                )
+                response_meta["portfolio_refresh"] = portfolio_refresh
+                decision = (portfolio_refresh.get("decisions") or [{}])[0]
                 response_meta["portfolio_decision"] = {
                     "decision_id": decision.get("decision_id"),
                     "conclusion": decision.get("conclusion"),
-                    "selected_count": len(decision.get("selected_items") or []),
+                    "selected_count": decision.get("selected_count", 0),
                 }
             except Exception as exc:
                 response_meta["portfolio_decision_error"] = f"{type(exc).__name__}: {exc}"
