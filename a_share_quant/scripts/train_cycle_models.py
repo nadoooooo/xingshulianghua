@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.cycle_engine import CYCLE_MODEL_LABELS, run_cycle_training
+from src.quant_app import QuantApp
 
 
 if __name__ == "__main__":
@@ -20,16 +21,23 @@ if __name__ == "__main__":
     parser.add_argument("--random-cutoffs", action="store_true", help="随机选择历史验证截点，模拟抹去截点后数据的盲测")
     parser.add_argument("--random-seed", type=int, default=None, help="随机截点与训练抽样种子")
     parser.add_argument("--evaluation-only", action="store_true", help="只保存盲测结果，不替换当前生产模型")
-    parser.add_argument("--full-sample", action="store_true", help="使用1000只个股、100只ETF及最大训练/验证样本")
+    parser.add_argument("--full-sample", action="store_true", help="使用当天正式个股池、ETF池的全部标的及最大训练/验证样本")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
+    if args.full_sample:
+        app = QuantApp()
+        stock_sample_size = len(app._stock_universe_for_scope("all"))
+        etf_sample_size = len(app._etf_universe())
+    else:
+        stock_sample_size = args.stock_sample_size
+        etf_sample_size = args.etf_sample_size
     overrides = {
         "models": [item.strip() for item in args.models.split(",") if item.strip()] or list(CYCLE_MODEL_LABELS),
         "cycles": [item.strip() for item in args.cycles.split(",") if item.strip()],
         "asset_types": ["stock", "etf"],
-        "stock_sample_size": 1000 if args.full_sample else args.stock_sample_size,
-        "etf_sample_size": 100 if args.full_sample else args.etf_sample_size,
+        "stock_sample_size": stock_sample_size,
+        "etf_sample_size": etf_sample_size,
         "max_training_rows": 500000 if args.full_sample else args.max_training_rows,
         "max_validation_rows": 200000 if args.full_sample else args.max_validation_rows,
         "validation_folds": args.validation_folds,

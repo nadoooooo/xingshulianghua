@@ -121,12 +121,15 @@ def normalize_historical_experiment_config(app: QuantApp, supplied: dict | None)
     )
     rounds = max(1, min(_as_int(raw.get("rounds"), 50), 500))
     training_days = max(120, min(_as_int(raw.get("training_trade_days"), 180), 260))
-    stock_sample = max(0, min(_as_int(raw.get("stock_sample_size"), 100), 1000))
-    etf_sample = max(0, min(_as_int(raw.get("etf_sample_size"), 30), 300))
+    stock_sample = max(0, _as_int(raw.get("stock_sample_size"), 100))
+    etf_sample = max(0, _as_int(raw.get("etf_sample_size"), 30))
     seed = _as_int(raw.get("random_seed"), 20260729)
     scope = _normalize_scope(raw.get("scope", "all"))
-    approximate_instruments = (stock_sample or 1000 if "stock" in asset_types else 0) + (
-        etf_sample or 100 if "etf" in asset_types else 0
+    stocks, etfs = _universe(app, asset_types, scope)
+    approximate_instruments = (
+        min(stock_sample, len(stocks)) if stock_sample else len(stocks)
+    ) + (
+        min(etf_sample, len(etfs)) if etf_sample else len(etfs)
     )
     work_units = rounds * len(periods) * approximate_instruments
     if work_units > 300_000:
@@ -168,10 +171,8 @@ def _universe(app: QuantApp, asset_types: list[str], scope: str) -> tuple[list[d
     stocks: list[dict] = []
     etfs: list[dict] = []
     if "stock" in asset_types:
-        frame = app._stock_list_universe()
+        frame = app._stock_universe_for_scope(scope)
         if not frame.empty:
-            if scope != "all":
-                frame = frame[frame["symbol"].map(_stock_scope_for_code) == scope]
             stocks = [
                 {
                     "asset_type": "stock",

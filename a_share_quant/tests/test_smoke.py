@@ -12,7 +12,7 @@ import pandas as pd
 from scripts import dashboard_server
 from scripts import update_all_data as update_all_data_script
 from scripts.migrate_platform_brand import migrate_platform_brand
-from scripts.update_universe_lists import preserve_manual_rows, update_stocks
+from scripts.update_universe_lists import MIN_ETF_SCALE, MIN_STOCK_MARKET_CAP, preserve_manual_rows, update_etfs, update_stocks
 from src.backtest_engine import (
     DEFAULT_BACKTEST_CONFIG,
     backtest_analysis_payload,
@@ -182,7 +182,8 @@ def test_dashboard_contains_editable_algorithm_guide_tabs_and_local_api():
 
 def test_full_update_runs_at_midday_and_after_close():
     config = dashboard_server._data_update_config()
-    assert {"12:30", "15:40"}.issubset(config["times"])
+    assert {"12:00", "15:40"}.issubset(config["times"])
+    assert "12:30" not in config["times"]
     assert config["run_missed_after_start"] is True
 
 
@@ -627,6 +628,7 @@ def test_multi_timeframe_zero_market_position_does_not_fabricate_stock_signal():
 
 
 def test_report_session_uses_midday_and_after_close_boundaries():
+    assert _report_session("2026-08-12T12:00:00") == "午报"
     assert _report_session("2026-08-12T12:30:00") == "午报"
     assert _report_session("2026-08-12T15:39:59") == "午报"
     assert _report_session("2026-08-12T15:40:00") == "晚报"
@@ -931,6 +933,18 @@ def test_cycle_training_config_requires_longer_long_cycle():
     assert config["short_lookback"] < config["long_lookback"]
     assert config["short_horizon"] < config["medium_horizon"] < config["long_horizon"]
     assert config["short_lookback"] < config["medium_lookback"] < config["long_lookback"]
+
+
+def test_cycle_training_zero_sample_size_means_full_current_pool():
+    config = validate_cycle_training_config({
+        "models": ["logistic_regression"],
+        "cycles": ["short"],
+        "asset_types": ["stock", "etf"],
+        "stock_sample_size": 0,
+        "etf_sample_size": 0,
+    })
+    assert config["stock_sample_size"] == 0
+    assert config["etf_sample_size"] == 0
 
 
 def test_cycle_new_full_sample_models_fit_and_return_probabilities():
@@ -1518,9 +1532,9 @@ def test_update_stocks_falls_back_when_eastmoney_spot_fails(tmp_path):
 
     out = update_stocks(DummyAk(), root=tmp_path)
 
-    assert len(out) == 3
+    # 备用接口没有总市值时不将未知标的误判为100亿元以上。
+    assert out.empty
     assert (tmp_path / "lists" / "stocks.csv").exists()
-    assert set(out["name"]) == {"测试A", "测试B", "测试C"}
 
 
 def test_update_stocks_uses_tencent_market_caps_and_preserves_them_on_later_fallback(tmp_path):
@@ -1562,14 +1576,87 @@ def test_update_stocks_uses_tencent_market_caps_and_preserves_them_on_later_fall
     assert second["market_cap"].tolist() == [120_000_000_000.0, 80_000_000_000.0]
 
 
+def test_update_universe_lists_keep_every_qualified_instrument_without_fixed_caps(tmp_path):
+    stock_count = 1005
+    etf_count = 105
+
+    class FullUniverseAk:
+        def stock_zh_a_spot_em(self):
+            raise RuntimeError("eastmoney blocked")
+
+        def stock_zh_a_spot_tx(self):
+            return pd.DataFrame({
+                "code": [f"sh{600000 + index:06d}" for index in range(stock_count)],
+                "name": [f"合格股票{index}" for index in range(stock_count)],
+                "zsz": [101.0 + index / 100 for index in range(stock_count)],
+                "ltsz": [100.0 for _ in range(stock_count)],
+                "turnover": [20_000.0 for _ in range(stock_count)],
+                "zxj": [10.0 for _ in range(stock_count)],
+                "zdf": [0.0 for _ in range(stock_count)],
+            })
+
+        def fund_etf_spot_em(self):
+            return pd.DataFrame({
+                "代码": [f"{510000 + index:06d}" for index in range(etf_count)],
+                "名称": [f"合格ETF{index}" for index in range(etf_count)],
+                "总市值": [MIN_ETF_SCALE + index for index in range(etf_count)],
+                "成交额": [100_000_000 for _ in range(etf_count)],
+                "最新价": [1.0 for _ in range(etf_count)],
+                "涨跌幅": [0.0 for _ in range(etf_count)],
+            })
+
+    ak = FullUniverseAk()
+    stocks = update_stocks(ak, root=tmp_path)
+    etfs = update_etfs(ak, root=tmp_path)
+
+    assert len(stocks) == stock_count
+    assert len(etfs) == etf_count
+    assert stocks["market_cap"].min() >= MIN_STOCK_MARKET_CAP
+    assert etfs["scale"].min() >= MIN_ETF_SCALE
+
+
+def test_update_universe_lists_can_rebuild_from_complete_spot_cache(tmp_path):
+    stock_spot = tmp_path / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv"
+    etf_spot = tmp_path / "data" / "cache" / "spot" / "fund_etf_spot_em.csv"
+    stock_spot.parent.mkdir(parents=True)
+    pd.DataFrame({
+        "代码": ["600001", "600002", "600003"],
+        "名称": ["合格股", "ST风险股", "小市值股"],
+        "总市值": [12_000_000_000, 20_000_000_000, 9_000_000_000],
+        "流通市值": [11_000_000_000, 18_000_000_000, 8_000_000_000],
+        "成交额": [100_000_000, 100_000_000, 100_000_000],
+        "最新价": [10.0, 10.0, 10.0],
+        "涨跌幅": [0.0, 0.0, 0.0],
+    }).to_csv(stock_spot, index=False, encoding="utf-8-sig")
+    pd.DataFrame({
+        "代码": ["510001", "510002"], "名称": ["合格ETF", "小规模ETF"],
+        "总市值": [12_000_000_000, 9_000_000_000],
+        "成交额": [100_000_000, 100_000_000], "最新价": [1.0, 1.0], "涨跌幅": [0.0, 0.0],
+    }).to_csv(etf_spot, index=False, encoding="utf-8-sig")
+
+    class OfflineAk:
+        def __getattr__(self, _name):
+            def unavailable():
+                raise RuntimeError("offline")
+            return unavailable
+
+    assert update_stocks(OfflineAk(), root=tmp_path)["code"].tolist() == ["600001"]
+    assert update_etfs(OfflineAk(), root=tmp_path)["code"].tolist() == ["510001"]
+
+
 def test_current_pool_uses_full_csv_lists_without_legacy_inline_seeds():
     app = QuantApp()
     assert app.data_cfg["stock_pool_file"] == "lists/stocks.csv"
     assert app.data_cfg["etf_pool_file"] == "lists/etfs.csv"
     assert "stock_seed_universe" not in app.data_cfg
     assert "etf_universe" not in app.data_cfg
-    assert len(app._stock_list_universe()) >= 1000
-    assert len(app._etf_universe()) >= 100
+    stocks = app._stock_universe_for_scope("all")
+    etfs = app._etf_universe()
+    assert not stocks.empty
+    assert not etfs.empty
+    assert (stocks["market_cap"] >= MIN_STOCK_MARKET_CAP).all()
+    assert not stocks["name"].str.contains(r"ST|退", case=False, regex=True, na=False).any()
+    assert (etfs["scale"] >= MIN_ETF_SCALE).all()
 
 
 def _write_pool_test_environment(tmp_path):
@@ -1774,6 +1861,15 @@ def test_random_cutoff_historical_experiment_hides_future_and_saves_results(tmp_
 
 def test_historical_experiment_rejects_excessive_work_units(tmp_path):
     _write_historical_experiment_environment(tmp_path)
+    pd.DataFrame({
+        "code": [f"{600000 + index:06d}" for index in range(201)],
+        "name": [f"合格股票{index}" for index in range(201)],
+        "enabled": True,
+        "market_cap": 20_000_000_000,
+        "float_market_cap": 18_000_000_000,
+        "industry": "测试",
+        "category": "测试",
+    }).to_csv(tmp_path / "lists" / "stocks.csv", index=False, encoding="utf-8-sig")
     try:
         validate_historical_experiment_config(tmp_path, {
             "rounds": 500,

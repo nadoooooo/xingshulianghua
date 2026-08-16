@@ -2030,8 +2030,8 @@ class QuantApp:
                     "pe_ttm": df.get("pe_ttm", pd.Series(np.nan, index=df.index)).map(_to_float),
                     "pb": df.get("pb", pd.Series(np.nan, index=df.index)).map(_to_float),
                 })
-                out["amount"] = np.nan
-                out["price"] = np.nan
+                out["amount"] = df.get("amount", pd.Series(np.nan, index=df.index)).map(_to_float)
+                out["price"] = df.get("price", pd.Series(np.nan, index=df.index)).map(_to_float)
                 out["is_st"] = out["name"].str.contains("ST", case=False, na=False) | out["name"].str.contains("退", na=False)
                 return out.drop_duplicates("symbol")
 
@@ -2061,11 +2061,8 @@ class QuantApp:
             out = out[~out["name"].str.contains(str(keyword).replace("*", "\\*"), case=False, na=False, regex=True)]
         if "is_st" in out.columns:
             out = out[~out["is_st"].fillna(False)]
-        out = out[(out["market_cap"].isna()) | (out["market_cap"] >= cfg.get("min_market_cap", 10000000000))]
-        if "amount" in out.columns:
-            out = out[(out["amount"].isna()) | (out["amount"] >= cfg.get("min_daily_amount", 100000000))]
-        if "price" in out.columns:
-            out = out[(out["price"].isna()) | (out["price"] >= 3)]
+        out["market_cap"] = pd.to_numeric(out["market_cap"], errors="coerce")
+        out = out[out["market_cap"] >= cfg.get("min_market_cap", 10_000_000_000)]
         return out.reset_index(drop=True)
 
     def _filter_stock_scope(self, df: pd.DataFrame, scope: str = "all") -> pd.DataFrame:
@@ -2095,14 +2092,19 @@ class QuantApp:
             if not df.empty:
                 if "enabled" in df.columns:
                     df = df[df["enabled"].map(_enabled_value)]
-                return pd.DataFrame({
+                out = pd.DataFrame({
                     "symbol": df["code"].astype(str).str.zfill(6).map(_normalize_code),
                     "name": df.get("name", df["code"]).astype(str),
                     "type": df.get("type", pd.Series("", index=df.index)).astype(str),
                     "category": df.get("category", pd.Series("", index=df.index)).astype(str),
                     "tracking": df.get("tracking", pd.Series("", index=df.index)).astype(str),
                     "note": df.get("note", pd.Series("", index=df.index)).astype(str),
-                }).drop_duplicates("symbol")
+                    "scale": df.get("scale", pd.Series(np.nan, index=df.index)).map(_to_float),
+                })
+                # 旧版文件没有 scale 列时保留兼容；正式名单有规模数据时严格执行100亿元门槛。
+                if out["scale"].notna().any():
+                    out = out[out["scale"] >= self.data_cfg.get("min_etf_scale", 10_000_000_000)]
+                return out.drop_duplicates("symbol").reset_index(drop=True)
         # 只为兼容历史配置保留内嵌 ETF 代码兜底；当前正式入口是 etf_pool_file。
         codes = self.data_cfg.get("etf_universe", [])
         return pd.DataFrame({"symbol": [_normalize_code(x) for x in codes], "name": [str(x) for x in codes]})
@@ -2871,7 +2873,7 @@ class QuantApp:
         cached = self._load_local_history(asset_type, symbol)
         if not cached.empty:
             return cached
-        # 报告生成只对很小的固定ETF池补取缺失文件；1000只个股的远端更新由
+        # 报告生成只对较小的 ETF 池补取缺失文件；当天全量个股池的远端更新由
         # “一键更新全部数据”并发完成，避免报告按钮串行请求导致长时间阻塞。
         return self._get_etf_hist(symbol) if asset_type == "etf" else pd.DataFrame()
 

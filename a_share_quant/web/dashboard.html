@@ -1013,11 +1013,11 @@
                 </label>
                 <label class="field">
                   <span>每轮随机个股数（0=全部）</span>
-                  <input type="number" id="historicalStockSample" min="0" max="1000" value="100" />
+                  <input type="number" id="historicalStockSample" min="0" value="100" />
                 </label>
                 <label class="field">
                   <span>每轮随机 ETF 数（0=全部）</span>
-                  <input type="number" id="historicalEtfSample" min="0" max="300" value="30" />
+                  <input type="number" id="historicalEtfSample" min="0" value="30" />
                 </label>
                 <label class="field">
                   <span>测试周期</span>
@@ -1155,7 +1155,7 @@
         </div>
         <div class="panel-body">
           <div class="backtest-note">
-            顶部和底部分别建模、分别验收。训练集日期严格早于验证集，并按预测天数清除重叠标签；未通过样本外 AUC 与平衡准确率门槛的方向只保留在排名中，不会自动接管报告。既可使用默认小批量快速试验，也可一键填入1000只个股、100只ETF的全量训练参数。
+            顶部和底部分别建模、分别验收。训练集日期严格早于验证集，并按预测天数清除重叠标签；未通过样本外 AUC 与平衡准确率门槛的方向只保留在排名中，不会自动接管报告。既可使用默认小批量快速试验，也可一键填入当天个股池和 ETF 池的实际全量参数。
           </div>
 
           <div class="subsection-title">本地训练参数（小批量 / 全量）</div>
@@ -1175,8 +1175,8 @@
                 <option value="etf" selected>ETF</option>
               </select>
             </label>
-            <label class="field"><span>个股随机抽样数量（最多1000）</span><input type="number" id="cycleStockSample" min="1" max="1000" value="80" /></label>
-            <label class="field"><span>ETF随机抽样数量（最多100）</span><input type="number" id="cycleEtfSample" min="1" max="100" value="20" /></label>
+            <label class="field"><span>个股随机抽样数量（0=当天全部）</span><input type="number" id="cycleStockSample" min="0" value="0" /></label>
+            <label class="field"><span>ETF随机抽样数量（0=当天全部）</span><input type="number" id="cycleEtfSample" min="0" value="0" /></label>
             <label class="field"><span>单周期最大训练样本行</span><input type="number" id="cycleMaxRows" min="1000" max="500000" step="1000" value="24000" /></label>
             <label class="field"><span>每折最大验证样本行</span><input type="number" id="cycleMaxValidationRows" min="250" max="200000" step="1000" value="8000" /></label>
             <label class="field"><span>清除式时序验证折数</span><input type="number" id="cycleValidationFolds" min="1" max="4" value="2" /></label>
@@ -4892,8 +4892,8 @@
           models,
           cycles,
           asset_types: assetTypes,
-          stock_sample_size: Number(document.getElementById('cycleStockSample').value || 80),
-          etf_sample_size: Number(document.getElementById('cycleEtfSample').value || 20),
+          stock_sample_size: Number(document.getElementById('cycleStockSample').value || 0),
+          etf_sample_size: Number(document.getElementById('cycleEtfSample').value || 0),
           max_training_rows: Number(document.getElementById('cycleMaxRows').value || 24000),
           max_validation_rows: Number(document.getElementById('cycleMaxValidationRows').value || 8000),
           validation_folds: Number(document.getElementById('cycleValidationFolds').value || 2),
@@ -4913,8 +4913,10 @@
       }
 
       function applyCycleFullSamplePreset() {
-        document.getElementById('cycleStockSample').value = 1000;
-        document.getElementById('cycleEtfSample').value = 100;
+        const stockCount = Math.max(1, viewState.stock.rows.length);
+        const etfCount = Math.max(1, viewState.etf.rows.length);
+        document.getElementById('cycleStockSample').value = stockCount;
+        document.getElementById('cycleEtfSample').value = etfCount;
         document.getElementById('cycleMaxRows').value = 500000;
         document.getElementById('cycleMaxValidationRows').value = 200000;
         document.getElementById('cycleValidationFolds').value = 2;
@@ -4925,7 +4927,7 @@
         refreshMultiSelect('cycleModels');
         refreshMultiSelect('cycleCycles');
         refreshMultiSelect('cycleAssets');
-        document.getElementById('cycleTrainingStatus').textContent = '已填入全量参数：1000只个股、100只ETF、单周期最多500,000行；确认后点击“开始本地训练并排名”。';
+        document.getElementById('cycleTrainingStatus').textContent = `已填入当天全量参数：${stockCount}只个股、${etfCount}只ETF、单周期最多500,000行；确认后点击“开始本地训练并排名”。`;
       }
 
       function renderCycleTrainingRuns(rows) {

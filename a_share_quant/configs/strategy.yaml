@@ -67,8 +67,8 @@ cycle_turning:                    # 独立的周期顶底标签、训练、模�
     - balanced_gradient_boosting  # 类别平衡直方图梯度提升：针对顶部/底部正样本较少的问题自动提高少数类权重。
   cycles: [short, medium, long]   # short=短线，medium=周报约20日中周期，long=长线；三者分开训练和验收。
   asset_types: [stock, etf]       # 个股与 ETF 都参与训练；ETF 的涨跌阈值会按较低波动调整。
-  stock_sample_size: 800           # 一次本地训练默认随机抽取 80 只个股；前台可改为 1-1000。
-  etf_sample_size: 100             # 一次本地训练默认随机抽取 20 只 ETF；前台可改为 1-100。
+  stock_sample_size: 0             # 0=使用当天正式个股池的全部标的；正数=随机抽取指定数量。
+  etf_sample_size: 0               # 0=使用当天正式 ETF 池的全部标的；正数=随机抽取指定数量。
   max_training_rows: 240000        # 单周期最终训练最多使用的样本行，控制本地训练时间和内存。
   max_validation_rows: 80000       # 每折验证最多使用的样本行。
   min_training_rows: 1200         # 少于此训练样本不强行拟合。

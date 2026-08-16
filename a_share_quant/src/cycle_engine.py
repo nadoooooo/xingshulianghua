@@ -155,12 +155,9 @@ def validate_cycle_training_config(raw: dict | None) -> dict:
     config["models"] = list(dict.fromkeys(models))
     config["cycles"] = list(dict.fromkeys(cycles))
     config["asset_types"] = list(dict.fromkeys(asset_types))
-    config["stock_sample_size"] = max(0, min(int(config.get("stock_sample_size", 80)), 1000))
-    config["etf_sample_size"] = max(0, min(int(config.get("etf_sample_size", 20)), 100))
-    if "stock" in config["asset_types"] and config["stock_sample_size"] <= 0:
-        raise ValueError("选择个股训练时，个股抽样数量必须大于 0")
-    if "etf" in config["asset_types"] and config["etf_sample_size"] <= 0:
-        raise ValueError("选择 ETF 训练时，ETF 抽样数量必须大于 0")
+    # 抽样上限由当天正式池的实际数量决定。
+    config["stock_sample_size"] = max(0, int(config.get("stock_sample_size", 80)))
+    config["etf_sample_size"] = max(0, int(config.get("etf_sample_size", 20)))
     config["max_training_rows"] = max(1000, min(int(config.get("max_training_rows", 24000)), 500000))
     config["max_validation_rows"] = max(250, min(int(config.get("max_validation_rows", 8000)), 200000))
     config["min_training_rows"] = max(300, min(int(config.get("min_training_rows", 1200)), config["max_training_rows"]))
@@ -358,7 +355,8 @@ def _select_training_symbols(conn: sqlite3.Connection, config: dict) -> dict[str
         if list_table in table_names:
             enabled_codes = {str(row[0]).zfill(6) for row in conn.execute(f"SELECT code FROM {list_table} WHERE COALESCE(enabled, 1) != 0")}
             symbols = [symbol for symbol in symbols if str(symbol)[:6] in enabled_codes]
-        limit = min(len(symbols), int(config[sample_key]))
+        requested = int(config[sample_key])
+        limit = len(symbols) if requested == 0 else min(len(symbols), requested)
         if limit and limit < len(symbols):
             indexes = np.sort(rng.choice(len(symbols), size=limit, replace=False))
             symbols = [symbols[int(index)] for index in indexes]

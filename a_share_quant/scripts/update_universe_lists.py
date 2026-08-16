@@ -8,13 +8,8 @@ import pandas as pd
 
 
 ROOT = Path(__file__).resolve().parents[1]
-STOCK_TARGET = 1000
-ETF_TARGET = 100
 MIN_STOCK_MARKET_CAP = 10_000_000_000
-MIN_ETF_SCALE_PREFERRED = 10_000_000_000
-MIN_ETF_SCALE_FALLBACK = 5_000_000_000
-MIN_STOCK_AMOUNT = 100_000_000
-MIN_ETF_AMOUNT = 50_000_000
+MIN_ETF_SCALE = 10_000_000_000
 
 
 def normalize_code(value) -> str:
@@ -74,6 +69,21 @@ def preserve_existing_values(generated: pd.DataFrame, target: Path, columns: lis
         missing = out[column].isna() | out[column].astype(str).str.strip().isin({"", "nan", "None"})
         out.loc[missing, column] = out.loc[missing, "code"].map(existing[column])
     return out
+
+
+def finalize_stock_pool(generated: pd.DataFrame, target: Path) -> pd.DataFrame:
+    """应用正式个股池的唯一准入口径，不限制数量。"""
+    out = preserve_existing_values(
+        generated,
+        target,
+        ["market_cap", "float_market_cap", "amount", "price", "pct_change", "pe_ttm", "pb"],
+    )
+    out = preserve_manual_rows(out, target)
+    out["market_cap"] = pd.to_numeric(out["market_cap"], errors="coerce")
+    out["amount"] = pd.to_numeric(out["amount"], errors="coerce")
+    out = out[~out["name"].astype(str).str.contains(r"ST|退", case=False, regex=True, na=False)]
+    out = out[out["market_cap"] >= MIN_STOCK_MARKET_CAP]
+    return out.sort_values(["market_cap", "amount"], ascending=[False, False], na_position="last").drop_duplicates("code").reset_index(drop=True)
 
 
 def to_float(value) -> float:
@@ -177,11 +187,20 @@ def classify_etf(name: str) -> tuple[str, str, str]:
 
 
 def update_stocks(ak, root: Path = ROOT) -> pd.DataFrame:
+    spot_path = root / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv"
     raw, source_func, source_error = _try_call(ak, [
         "stock_zh_a_spot_em",
         "stock_zh_a_spot_tx",
         "stock_zh_a_spot",
     ])
+    if raw.empty and spot_path.exists():
+        try:
+            cached_spot = pd.read_csv(spot_path, dtype={"代码": str, "code": str})
+        except Exception:
+            cached_spot = pd.DataFrame()
+        if not cached_spot.empty and any(column in cached_spot.columns for column in ["总市值", "zsz", "market_cap"]):
+            raw = cached_spot
+            source_func = "全市场行情缓存"
     if raw.empty:
         names, _, name_error = _try_call(ak, [
             "stock_info_a_code_name",
@@ -208,11 +227,6 @@ def update_stocks(ak, root: Path = ROOT) -> pd.DataFrame:
             "pb": np.nan,
         })
         df = df.drop_duplicates("code")
-        df["is_st"] = df["name"].str.contains("ST", case=False, na=False) | df["name"].str.contains("退", na=False)
-        df = df[~df["is_st"]]
-        df = df.head(STOCK_TARGET).copy()
-        if len(df) < STOCK_TARGET:
-            df = df.reindex(range(len(df)))
         df["industry"] = df["name"].map(classify_stock).map(lambda x: x[0])
         df["category"] = df["name"].map(classify_stock).map(lambda x: x[1])
         df["note"] = f"备用接口名单生成：{name_col or '代码名称列表'}；东方财富失败后自动回退"
@@ -221,15 +235,10 @@ def update_stocks(ak, root: Path = ROOT) -> pd.DataFrame:
         out["manual_added"] = False
         target = root / "lists" / "stocks.csv"
         target.parent.mkdir(parents=True, exist_ok=True)
-        out = preserve_existing_values(
-            out, target,
-            ["market_cap", "float_market_cap", "amount", "price", "pct_change", "pe_ttm", "pb"],
-        )
-        out = preserve_manual_rows(out, target)
+        out = finalize_stock_pool(out, target)
         out.to_csv(target, index=False, encoding="utf-8-sig")
         return out
 
-    spot_path = root / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv"
     spot_path.parent.mkdir(parents=True, exist_ok=True)
     df = raw.copy()
     code_col = "代码" if "代码" in df.columns else next((c for c in df.columns if "代码" in c or "code" in c.lower()), None)
@@ -264,41 +273,33 @@ def update_stocks(ak, root: Path = ROOT) -> pd.DataFrame:
         cache[column] = values
     cache.to_csv(spot_path, index=False, encoding="utf-8-sig")
     df = df[~df["name"].str.contains("ST|退", case=False, regex=True, na=False)]
-    has_market_cap = df["market_cap"].notna().any()
-    if has_market_cap:
-        df = df[df["market_cap"] >= MIN_STOCK_MARKET_CAP]
-        liquid = df[df["amount"] >= MIN_STOCK_AMOUNT]
-        if len(liquid) >= STOCK_TARGET:
-            df = liquid
-        df = df.sort_values(["market_cap", "amount"], ascending=[False, False]).head(STOCK_TARGET).copy()
-    else:
-        liquid = df[df["amount"].fillna(0) >= MIN_STOCK_AMOUNT]
-        if len(liquid) >= STOCK_TARGET:
-            df = liquid
-        df = df.sort_values(["amount", "price"], ascending=[False, False]).head(STOCK_TARGET).copy()
     classified = df["name"].map(classify_stock)
     df["industry"] = classified.map(lambda x: x[0])
     df["category"] = classified.map(lambda x: x[1])
-    df["note"] = f"实时列表筛选：优先使用东方财富；{source_func or '备用代码名单'}；排除ST/退市，按市值和成交额优先"
+    df["note"] = f"实时列表筛选：优先使用东方财富；{source_func or '备用代码名单'}；排除ST/退市，总市值100亿元以上，不限数量"
     out = df[["code", "name", "market_cap", "float_market_cap", "amount", "price", "pct_change", "pe_ttm", "pb", "industry", "category", "note"]].copy()
     out.insert(2, "enabled", True)
     out["manual_added"] = False
     target = root / "lists" / "stocks.csv"
     target.parent.mkdir(parents=True, exist_ok=True)
-    out = preserve_existing_values(
-        out, target,
-        ["market_cap", "float_market_cap", "amount", "price", "pct_change", "pe_ttm", "pb"],
-    )
-    out = preserve_manual_rows(out, target)
+    out = finalize_stock_pool(out, target)
     out.to_csv(target, index=False, encoding="utf-8-sig")
     return out
 
 
 def update_etfs(ak, root: Path = ROOT) -> pd.DataFrame:
-    raw = ak.fund_etf_spot_em()
     spot_path = root / "data" / "cache" / "spot" / "fund_etf_spot_em.csv"
+    from_cache = False
+    try:
+        raw = ak.fund_etf_spot_em()
+    except Exception:
+        raw = pd.read_csv(spot_path, dtype={"代码": str}) if spot_path.exists() else pd.DataFrame()
+        from_cache = True
+    if raw.empty:
+        raise RuntimeError("ETF实时行情和全市场行情缓存均不可用")
     spot_path.parent.mkdir(parents=True, exist_ok=True)
-    raw.to_csv(spot_path, index=False, encoding="utf-8-sig")
+    if not from_cache:
+        raw.to_csv(spot_path, index=False, encoding="utf-8-sig")
     df = raw.copy()
     df["code"] = df["代码"].astype(str).str.zfill(6)
     df["name"] = df["名称"].astype(str)
@@ -307,21 +308,23 @@ def update_etfs(ak, root: Path = ROOT) -> pd.DataFrame:
     df["price"] = df["最新价"].map(to_float)
     df["pct_change"] = df["涨跌幅"].map(to_float)
     df = df[~df["name"].str.contains("LOF|REIT|REITS|退", case=False, regex=True, na=False)]
-    preferred = df[df["scale"] >= MIN_ETF_SCALE_PREFERRED]
-    fallback = df[(df["scale"] >= MIN_ETF_SCALE_FALLBACK) & (df["amount"] >= MIN_ETF_AMOUNT)]
-    combined = pd.concat([preferred, fallback, df], ignore_index=True).drop_duplicates("code")
-    combined = combined.sort_values(["scale", "amount"], ascending=[False, False]).head(ETF_TARGET).copy()
+    combined = df[df["scale"] >= MIN_ETF_SCALE].copy()
+    combined = combined.sort_values(["scale", "amount"], ascending=[False, False]).drop_duplicates("code").reset_index(drop=True)
     classified = combined["name"].map(classify_etf)
     combined["type"] = classified.map(lambda x: x[0])
     combined["category"] = classified.map(lambda x: x[1])
     combined["tracking"] = classified.map(lambda x: x[2])
-    combined["note"] = combined["scale"].map(lambda x: "规模100亿以上优先" if x >= MIN_ETF_SCALE_PREFERRED else "规模不足100亿，按规模和成交额补足到100只")
+    combined["note"] = "规模100亿元以上，不限数量"
     out = combined[["code", "name", "type", "category", "tracking", "scale", "amount", "price", "pct_change", "note"]].copy()
     out.insert(2, "enabled", True)
     out["manual_added"] = False
     target = root / "lists" / "etfs.csv"
     target.parent.mkdir(parents=True, exist_ok=True)
     out = preserve_manual_rows(out, target)
+    out["scale"] = pd.to_numeric(out["scale"], errors="coerce")
+    out["amount"] = pd.to_numeric(out["amount"], errors="coerce")
+    out = out[out["scale"] >= MIN_ETF_SCALE]
+    out = out.sort_values(["scale", "amount"], ascending=[False, False], na_position="last").drop_duplicates("code").reset_index(drop=True)
     out.to_csv(target, index=False, encoding="utf-8-sig")
     return out
 
@@ -332,8 +335,8 @@ def write_markdown(stocks: pd.DataFrame, etfs: pd.DataFrame, root: Path = ROOT) 
         "",
         f"更新时间：{pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')}",
         "",
-        f"- 个股：{len(stocks)} 只，按市值100亿以上、排除ST/退市、优先大市值和高成交额生成。",
-        f"- ETF：{len(etfs)} 只，规模100亿以上优先；当前严格100亿以上不足100只时，按规模和成交额补足。",
+        f"- 个股：{len(stocks)} 只，排除 ST/*ST/退市且总市值不低于100亿元，展示当日全部符合标的。",
+        f"- ETF：{len(etfs)} 只，规模不低于100亿元，展示当日全部符合标的。",
         "",
         "## 个股名单",
         "",
@@ -362,7 +365,7 @@ if __name__ == "__main__":
     stocks = update_stocks(ak)
     etfs = update_etfs(ak)
     write_markdown(stocks, etfs)
-    etf_100b = int((etfs["scale"] >= MIN_ETF_SCALE_PREFERRED).sum())
+    etf_100b = int((etfs["scale"] >= MIN_ETF_SCALE).sum())
     print(f"stock_list_updated={len(stocks)}")
     print(f"stock_min_market_cap={stocks['market_cap'].min():.0f}")
     print(f"etf_list_updated={len(etfs)}")

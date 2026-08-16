@@ -375,7 +375,7 @@ def validate_config_values(parsed: dict[str, dict]) -> None:
         return result
 
     number(data_cfg.get("capital", 0), "data.capital", minimum=1)
-    for key in ["min_market_cap", "min_float_market_cap", "min_daily_amount", "min_etf_amount", "min_history_days", "lookback_days"]:
+    for key in ["min_market_cap", "min_etf_scale", "min_float_market_cap", "min_daily_amount", "min_etf_amount", "min_history_days", "lookback_days"]:
         if key in data_cfg:
             number(data_cfg[key], f"data.{key}", minimum=0)
     if "data_update_workers" in data_cfg:
@@ -656,9 +656,8 @@ def config_debug_payload(raw_configs: dict | None, scope: str = "all") -> dict:
     app.risk_cfg = parsed["risk"].copy()
     app.report_cfg = parsed["report"].copy()
     algorithm_catalog = app.recommendation_algorithm_catalog()
-    stock_pool = app._stock_list_universe()
-    local_stocks = app._filter_universe(stock_pool)
-    scoped_stocks = app._filter_stock_scope(local_stocks, scope_key)
+    stock_pool = app._filter_universe(app._stock_list_universe())
+    scoped_stocks = app._filter_stock_scope(stock_pool, scope_key)
     etfs = app._etf_universe()
 
     current_flat = {}
@@ -739,6 +738,9 @@ def load_stock_list() -> list[dict]:
         df = pd.read_csv(path, dtype={"code": str})
         if "enabled" in df.columns:
             df = df[df["enabled"].map(enabled_value)]
+        names = df.get("name", pd.Series("", index=df.index)).astype(str)
+        market_cap = pd.to_numeric(df.get("market_cap", pd.Series(float("nan"), index=df.index)), errors="coerce")
+        df = df[~names.str.contains(r"ST|退", case=False, regex=True, na=False) & (market_cap >= cfg.get("min_market_cap", 10_000_000_000))]
         rows = []
         for _, row in df.iterrows():
             manual_added = manual_added_value(row.get("manual_added", False))
@@ -766,6 +768,9 @@ def load_etf_list() -> list[dict]:
         df = pd.read_csv(path, dtype={"code": str})
         if "enabled" in df.columns:
             df = df[df["enabled"].map(enabled_value)]
+        scale = pd.to_numeric(df.get("scale", pd.Series(float("nan"), index=df.index)), errors="coerce")
+        if scale.notna().any():
+            df = df[scale >= cfg.get("min_etf_scale", 10_000_000_000)]
         rows = []
         for _, row in df.iterrows():
             manual_added = manual_added_value(row.get("manual_added", False))
@@ -1266,7 +1271,7 @@ def pool_summary_payload() -> dict:
             "unit": "只",
             "path": display_project_path(etf_path),
         },
-        "note": "名单实时读取 CSV 文件；旧版十几只 stock_seed_universe / etf_universe 内嵌种子名单已停用。",
+        "note": "名单实时读取 CSV；个股展示全部非 ST/*ST/退市且总市值不低于100亿元的标的，ETF展示全部规模不低于100亿元的标的，均不限数量。",
     }
 
 
