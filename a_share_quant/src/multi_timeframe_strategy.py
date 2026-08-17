@@ -7,6 +7,8 @@ from typing import Iterable
 import numpy as np
 import pandas as pd
 
+from src.incremental_update import read_json, write_json
+
 
 ALGORITHM_KEY = "multi_timeframe_rotation"
 ENGINE_VERSION = "multi_timeframe_rotation_v5"
@@ -638,25 +640,150 @@ def _report_periods(as_of: dt.date, count: int = 4) -> list[str]:
     return [value.strftime("%Y%m%d") for value in sorted(candidates, reverse=True)[:count]]
 
 
-def refresh_fundamental_cache(ak, root: Path, as_of: dt.date | None = None, periods: int = 4) -> dict:
-    selected_date = as_of or dt.date.today()
+def _report_period_refresh_deadline(report_period: str) -> dt.date:
+    value = dt.datetime.strptime(report_period, "%Y%m%d").date()
+    if value.month == 3:
+        return dt.date(value.year, 4, 30)
+    if value.month == 6:
+        return dt.date(value.year, 8, 31)
+    if value.month == 9:
+        return dt.date(value.year, 10, 31)
+    return dt.date(value.year + 1, 4, 30)
+
+
+def refresh_fundamental_cache(
+    ak,
+    root: Path,
+    as_of: dt.date | None = None,
+    periods: int = 4,
+    *,
+    retry_cooldown_minutes: int = 30,
+    now: dt.datetime | None = None,
+) -> dict:
+    """只抓缺失报告期；披露期内每天最多检查一次，失败后先冷却。"""
+    current = (now or dt.datetime.now()).replace(tzinfo=None)
+    selected_date = as_of or current.date()
     target_dir = Path(root) / "data" / "cache" / "fundamentals"
     target_dir.mkdir(parents=True, exist_ok=True)
-    updated = []
-    errors = []
+    state_path = target_dir / "refresh_state.json"
+    state = read_json(state_path)
+    period_state = state.get("periods") if isinstance(state.get("periods"), dict) else {}
+    updated: list[dict] = []
+    checked: list[dict] = []
+    skipped: list[dict] = []
+    cooldown_skips: list[dict] = []
+    errors: list[str] = []
+    planned = 0
+    cooldown = dt.timedelta(minutes=max(0, int(retry_cooldown_minutes)))
+
     for report_period in _report_periods(selected_date, periods):
+        target = target_dir / f"stock_yjbb_{report_period}.csv"
+        cached_rows = 0
+        if target.exists():
+            try:
+                cached_rows = int(len(pd.read_csv(target)))
+            except Exception:
+                cached_rows = 0
+        item_state = period_state.get(report_period) if isinstance(period_state.get(report_period), dict) else {}
+        disclosure_open = selected_date <= _report_period_refresh_deadline(report_period)
+        closed_period_confirmed = (
+            not disclosure_open
+            and (
+                cached_rows > 0
+                or (
+                    str(item_state.get("last_status") or "") == "checked_no_rows"
+                    and not str(item_state.get("last_error") or "")
+                )
+            )
+        )
+        if closed_period_confirmed:
+            skipped.append({
+                "report_period": report_period,
+                "reason": "closed_period_cached" if cached_rows > 0 else "closed_period_checked_no_rows",
+                "rows": cached_rows,
+            })
+            continue
+
+        checked_today = str(item_state.get("last_checked_date") or "") == selected_date.isoformat()
+        if checked_today and str(item_state.get("last_error") or "") in {"", "empty"}:
+            skipped.append({"report_period": report_period, "reason": "already_checked_today", "rows": cached_rows})
+            continue
+
+        attempted_date = str(item_state.get("last_attempted_date") or "")
+        attempted_at = pd.to_datetime(item_state.get("last_attempted_at"), errors="coerce")
+        if (
+            item_state.get("last_error")
+            and str(item_state.get("last_error")) != "empty"
+            and attempted_date == selected_date.isoformat()
+            and not pd.isna(attempted_at)
+            and current - attempted_at.to_pydatetime().replace(tzinfo=None) < cooldown
+        ):
+            cooldown_item = {
+                "report_period": report_period,
+                "reason": "retry_cooldown",
+                "rows": cached_rows,
+                "error": str(item_state.get("last_error") or ""),
+            }
+            skipped.append(cooldown_item)
+            cooldown_skips.append(cooldown_item)
+            continue
+
+        planned += 1
+        now_text = current.isoformat(timespec="seconds")
+        item_state.update({
+            "last_attempted_at": now_text,
+            "last_attempted_date": selected_date.isoformat(),
+            "disclosure_open": disclosure_open,
+        })
         try:
+            if ak is None or not hasattr(ak, "stock_yjbb_em"):
+                raise RuntimeError("AkShare.stock_yjbb_em unavailable")
             frame = ak.stock_yjbb_em(date=report_period)
-            if not isinstance(frame, pd.DataFrame) or frame.empty:
-                errors.append(f"{report_period}: empty")
+            if not isinstance(frame, pd.DataFrame):
+                raise TypeError(f"invalid response type {type(frame).__name__}")
+            if frame.empty:
+                checked.append({"report_period": report_period, "rows": 0, "status": "checked_no_rows"})
+                item_state.update({
+                    "last_checked_at": now_text,
+                    "last_checked_date": selected_date.isoformat(),
+                    "last_result_rows": 0,
+                    "last_status": "checked_no_rows",
+                    "last_error": "",
+                })
+                period_state[report_period] = item_state
                 continue
             frame = frame.copy()
             frame["报告期"] = report_period
-            frame.to_csv(target_dir / f"stock_yjbb_{report_period}.csv", index=False, encoding="utf-8-sig")
+            frame.to_csv(target, index=False, encoding="utf-8-sig")
             updated.append({"report_period": report_period, "rows": int(len(frame))})
+            item_state.update({
+                "last_checked_at": now_text,
+                "last_checked_date": selected_date.isoformat(),
+                "last_result_rows": int(len(frame)),
+                "last_status": "updated",
+                "last_error": "",
+            })
         except Exception as exc:
-            errors.append(f"{report_period}: {type(exc).__name__}: {exc}")
-    return {"updated": updated, "errors": errors}
+            error = f"{type(exc).__name__}: {exc}"
+            errors.append(f"{report_period}: {error}")
+            item_state.update({"last_result_rows": 0, "last_status": "failed", "last_error": error})
+        period_state[report_period] = item_state
+
+    state.update({
+        "updated_at": current.isoformat(timespec="seconds"),
+        "as_of": selected_date.isoformat(),
+        "periods": period_state,
+    })
+    write_json(state_path, state)
+    return {
+        "updated": updated,
+        "checked": checked,
+        "skipped": skipped,
+        "retry_cooldown": cooldown_skips,
+        "retry_cooldown_count": len(cooldown_skips),
+        "errors": errors,
+        "planned": planned,
+    }
 
 
 def load_fundamentals(root: Path, as_of: dt.date) -> dict[str, dict]:

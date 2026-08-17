@@ -18,6 +18,13 @@ import yaml
 
 from src.backtest_engine import ensure_backtest_schema
 from src.cycle_engine import CYCLE_LABELS, CyclePredictor, ensure_cycle_schema
+from src.incremental_update import (
+    latest_frame_date,
+    merge_incremental_frames,
+    parse_date_value,
+    read_json,
+    write_json,
+)
 from src.ml_engine import FEATURE_VERSION, MODEL_LABELS, MLPredictor, ensure_ml_schema
 from src.multi_timeframe_strategy import (
     ALGORITHM_KEY as MULTI_TIMEFRAME_ALGORITHM_KEY,
@@ -591,9 +598,17 @@ class QuantApp:
         self.ml_challenger_predictor._latest_feature_cache = self.ml_predictor._latest_feature_cache
         self.cycle_predictor = CyclePredictor(self.root, self.db_path)
         self.ml_predictions_enabled = True
-        # 数据更新脚本会显式开启该开关。开启后即使当天缓存仍然新鲜，也必须
-        # 再访问一次数据源；请求失败时仍允许回退到已有缓存。
+        # 报告、扫描、回测和训练默认只能读取本地数据。只有增量更新入口会显式
+        # 开启 allow_remote_data_refresh，避免生成页面内容时偷偷批量访问行情接口。
+        self.allow_remote_data_refresh = False
+        self.data_update_target_date: Optional[dt.date] = None
+        # 专用更新任务可注入统一时钟，确保计划、冷却和状态时间使用同一时刻；
+        # 普通页面不设置时仍使用当前本地时间。
+        self.data_update_now: Optional[dt.datetime] = None
+        self.akshare_client = None
+        # 兼容旧脚本/测试；新更新流程不再使用“强制所有标的联网”的语义。
         self.force_data_refresh = False
+        self.last_aux_update_summary: dict = {}
         self.last_run_id = ""
         self.today = dt.date.today()
         self._history_frame_cache: dict[tuple[str, str, str], pd.DataFrame] = {}
@@ -601,7 +616,7 @@ class QuantApp:
         self._period_signal_cache: dict[tuple[str, str, str], tuple[list[SignalRow], list[SignalRow]]] = {}
         self._report_market_cache: dict[tuple[str, str, str], dict] = {}
         self._aux_data_memory_cache: Optional[dict] = None
-        for sub in ["quotes", "spot", "stock_hist", "etf_hist", "history_meta/stock", "history_meta/etf", "etf", "lhb", "margin", "announcements", "northbound"]:
+        for sub in ["quotes", "spot", "stock_hist", "etf_hist", "history_meta/stock", "history_meta/etf", "update_meta", "calendar", "etf", "lhb", "margin", "announcements", "northbound"]:
             _ensure_dir(self.cache_dir / sub)
         for sub in ["daily", "weekly", "monthly"]:
             _ensure_dir(self.report_dir / sub)
@@ -1610,21 +1625,46 @@ class QuantApp:
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def _load_akshare(self):
+        if self.akshare_client is not None:
+            return self.akshare_client
         try:
             import akshare as ak
             return ak
         except Exception:
             return None
 
+    def _remote_refresh_allowed(self) -> bool:
+        """只有专用数据更新流程可以联网；force_data_refresh仅作向后兼容。"""
+        return bool(self.allow_remote_data_refresh or self.force_data_refresh)
+
+    def _data_target_day(self) -> dt.date:
+        value = self.data_update_target_date
+        if isinstance(value, dt.datetime):
+            return value.date()
+        if isinstance(value, dt.date):
+            return value
+        parsed = parse_date_value(value)
+        return parsed or self.today
+
+    def _data_update_clock(self) -> dt.datetime:
+        value = self.data_update_now
+        if isinstance(value, dt.datetime):
+            return value.replace(tzinfo=None)
+        return dt.datetime.now().replace(tzinfo=None)
+
     def _get_spot_a_share(self) -> pd.DataFrame:
-        cached = self._read_cache("spot", "stock_zh_a_spot_em", allow_stale=False)
-        if not self.force_data_refresh and not cached.empty:
+        cached = self._read_cache("spot", "stock_zh_a_spot_em", allow_stale=True)
+        if not self._remote_refresh_allowed():
+            return cached
+        if not self.force_data_refresh and not cached.empty and self._is_cache_fresh(
+            self._cache_path("spot", "stock_zh_a_spot_em")
+        ):
             return cached
         if not self.data_cfg.get("refresh_stock_spot", True):
-            return self._read_cache("spot", "stock_zh_a_spot_em", allow_stale=True)
+            return cached
         ak = self._load_akshare()
         if ak is None:
-            return self._read_cache("spot", "stock_zh_a_spot_em", allow_stale=True)
+            return cached
         funcs = [
             "stock_zh_a_spot_em",
             "stock_zh_a_spot",
@@ -1638,15 +1678,19 @@ class QuantApp:
                         return df
                 except Exception:
                     continue
-        return self._read_cache("spot", "stock_zh_a_spot_em", allow_stale=True)
+        return cached
 
     def _get_etf_spot(self) -> pd.DataFrame:
-        cached = self._read_cache("spot", "fund_etf_spot_em", allow_stale=False)
-        if not self.force_data_refresh and not cached.empty:
+        cached = self._read_cache("spot", "fund_etf_spot_em", allow_stale=True)
+        if not self._remote_refresh_allowed():
+            return cached
+        if not self.force_data_refresh and not cached.empty and self._is_cache_fresh(
+            self._cache_path("spot", "fund_etf_spot_em")
+        ):
             return cached
         ak = self._load_akshare()
         if ak is None:
-            return self._read_cache("spot", "fund_etf_spot_em", allow_stale=True)
+            return cached
         funcs = [
             "fund_etf_spot_em",
             "fund_name_em",
@@ -1660,7 +1704,7 @@ class QuantApp:
                         return df
                 except Exception:
                     continue
-        return self._read_cache("spot", "fund_etf_spot_em", allow_stale=True)
+        return cached
 
     def _history_start_day(self, start_date: Optional[str] = None) -> dt.date:
         raw = start_date or self.data_cfg.get("history_start_date")
@@ -1674,16 +1718,31 @@ class QuantApp:
     def _history_coverage_path(self, asset_type: str, cache_key: str) -> Path:
         return self.cache_dir / "history_meta" / asset_type / f"{cache_key}.json"
 
+    def _read_history_coverage(self, asset_type: str, cache_key: str) -> dict:
+        return read_json(self._history_coverage_path(asset_type, cache_key))
+
     def _history_range_was_requested(self, asset_type: str, cache_key: str, target_day: dt.date) -> bool:
-        path = self._history_coverage_path(asset_type, cache_key)
-        if not path.exists():
-            return False
+        payload = self._read_history_coverage(asset_type, cache_key)
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
             requested = pd.Timestamp(payload.get("requested_start")).date()
             return requested <= target_day and int(payload.get("rows") or 0) > 0
         except Exception:
             return False
+
+    def _history_checked_through(self, asset_type: str, cache_key: str, target_day: dt.date) -> bool:
+        checked = parse_date_value(
+            self._read_history_coverage(asset_type, cache_key).get("last_checked_through")
+        )
+        return checked is not None and checked >= target_day
+
+    def _write_history_state(self, asset_type: str, cache_key: str, updates: dict) -> dict:
+        path = self._history_coverage_path(asset_type, cache_key)
+        payload = self._read_history_coverage(asset_type, cache_key)
+        payload.update({key: value for key, value in updates.items() if value is not None})
+        payload.setdefault("asset_type", asset_type)
+        payload.setdefault("symbol", cache_key)
+        write_json(path, payload)
+        return payload
 
     def _write_history_coverage(
         self,
@@ -1693,27 +1752,74 @@ class QuantApp:
         hist: pd.DataFrame,
         source: str,
         adjustment: str,
+        *,
+        requested_end: dt.date | None = None,
+        request_start: dt.date | None = None,
+        request_end: dt.date | None = None,
+        result_rows: int | None = None,
+        checked_through: dt.date | None = None,
     ) -> None:
         if hist.empty:
             return
-        path = self._history_coverage_path(asset_type, cache_key)
-        path.parent.mkdir(parents=True, exist_ok=True)
         dates = pd.to_datetime(hist["trade_date"], errors="coerce").dropna()
         if dates.empty:
             return
+        previous = self._read_history_coverage(asset_type, cache_key)
+        previous_start = parse_date_value(previous.get("requested_start"))
+        confirmed_start = min(
+            [value for value in (previous_start, requested_start) if value is not None],
+            default=requested_start,
+        )
+        now_text = self._data_update_clock().isoformat(timespec="seconds")
         payload = {
             "asset_type": asset_type,
             "symbol": cache_key,
-            "requested_start": requested_start.isoformat(),
+            "requested_start": confirmed_start.isoformat(),
+            "requested_end": (requested_end or request_end or dates.max().date()).isoformat(),
             "earliest_available": dates.min().date().isoformat(),
             "latest_available": dates.max().date().isoformat(),
             "rows": int(len(hist)),
             "source": f"AkShare.{source}",
             "adjustment": adjustment or "none",
-            "updated_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "updated_at": now_text,
+            "last_checked_at": now_text,
+            "last_attempted_at": now_text,
+            "last_attempted_target": (checked_through or requested_end or request_end or dates.max().date()).isoformat(),
+            "last_checked_through": (checked_through or dates.max().date()).isoformat(),
+            "last_request_start": (request_start or requested_start).isoformat(),
+            "last_request_end": (request_end or requested_end or dates.max().date()).isoformat(),
+            "last_result_rows": int(result_rows if result_rows is not None else len(hist)),
+            "last_error": "",
             "synthetic_rows": 0,
         }
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._write_history_state(asset_type, cache_key, payload)
+
+    def _record_history_attempt(
+        self,
+        asset_type: str,
+        cache_key: str,
+        target_day: dt.date,
+        request_start: dt.date,
+        result_rows: int,
+        *,
+        error: str = "",
+        checked: bool = False,
+    ) -> None:
+        now_text = self._data_update_clock().isoformat(timespec="seconds")
+        updates = {
+            "last_attempted_at": now_text,
+            "last_attempted_target": target_day.isoformat(),
+            "last_request_start": request_start.isoformat(),
+            "last_request_end": target_day.isoformat(),
+            "last_result_rows": int(result_rows),
+            "last_error": str(error or ""),
+        }
+        if checked:
+            updates.update({
+                "last_checked_at": now_text,
+                "last_checked_through": target_day.isoformat(),
+            })
+        self._write_history_state(asset_type, cache_key, updates)
 
     def _history_memory_key(self, asset_type: str, cache_key: str, target_day: dt.date) -> tuple[str, str, str]:
         return asset_type, cache_key, target_day.isoformat()
@@ -1786,131 +1892,152 @@ class QuantApp:
         }
 
     def _get_stock_hist(self, symbol: str, start_date: Optional[str] = None) -> pd.DataFrame:
-        cache_key = _normalize_code(symbol)
-        min_history_days = int(self.data_cfg.get("min_history_days", 80))
-        target_day = self._history_start_day(start_date)
-        memory_key = self._history_memory_key("stock", cache_key, target_day)
-        if not self.force_data_refresh and memory_key in self._history_frame_cache:
-            return self._history_frame_cache[memory_key]
-        range_requested = self._history_range_was_requested("stock", cache_key, target_day)
-        cache_path = self._cache_path("stock_hist", cache_key)
-        cached_history = self._standardize_hist(self._read_cache("stock_hist", cache_key, allow_stale=True))
-        if (
-            not self.force_data_refresh
-            and range_requested
-            and self._is_cache_fresh(cache_path)
-            and len(cached_history) >= min_history_days
-        ):
-            return self._remember_history("stock", cache_key, target_day, cached_history)
-        ak = self._load_akshare()
-        if ak is None:
-            return self._remember_history("stock", cache_key, target_day, cached_history)
-        code = symbol[:6]
-        start_day = target_day
-        if range_requested and len(cached_history) >= min_history_days:
-            overlap_days = max(1, int(self.data_cfg.get("history_update_overlap_days", 15)))
-            last_cached_day = pd.Timestamp(cached_history["trade_date"].max()).date()
-            start_day = last_cached_day - dt.timedelta(days=overlap_days)
-        start = start_day.strftime("%Y%m%d")
-        end = self.today.strftime("%Y%m%d")
-        funcs = [
-            ("stock_zh_a_hist", {"symbol": code, "period": "daily", "start_date": start, "end_date": end, "adjust": "qfq"}),
-            ("stock_zh_a_hist_tx", {"symbol": _ak_market_code(symbol), "start_date": start, "end_date": end, "adjust": "qfq"}),
-            ("stock_zh_a_daily", {"symbol": _ak_market_code(symbol), "start_date": start, "end_date": end, "adjust": "qfq"}),
-            ("stock_zh_a_hist", {"symbol": code, "period": "daily", "start_date": start, "end_date": end, "adjust": ""}),
-            ("stock_zh_a_daily", {"symbol": _ak_market_code(symbol), "start_date": start, "end_date": end, "adjust": ""}),
-        ]
-        for func, kwargs in funcs:
-            if hasattr(ak, func):
-                retries = max(1, int(self.data_cfg.get("history_request_retries", 3)))
-                delay = max(0.0, float(self.data_cfg.get("history_retry_delay_seconds", 1.5)))
-                for attempt in range(retries):
-                    try:
-                        df = getattr(ak, func)(**kwargs)
-                        if isinstance(df, pd.DataFrame) and not df.empty:
-                            hist = self._standardize_hist(df)
-                            if not hist.empty:
-                                if not cached_history.empty:
-                                    hist = pd.concat([cached_history, hist], ignore_index=True)
-                                    hist = hist.drop_duplicates("trade_date", keep="last").sort_values("trade_date")
-                                self._write_cache("stock_hist", cache_key, hist)
-                                prior_requested = target_day
-                                meta_path = self._history_coverage_path("stock", cache_key)
-                                if range_requested and meta_path.exists():
-                                    try:
-                                        prior_requested = min(pd.Timestamp(json.loads(meta_path.read_text(encoding="utf-8"))["requested_start"]).date(), target_day)
-                                    except Exception:
-                                        pass
-                                self._write_history_coverage("stock", cache_key, prior_requested, hist, func, str(kwargs.get("adjust", "")))
-                                return self._remember_history("stock", cache_key, target_day, hist)
-                        break
-                    except Exception:
-                        if attempt + 1 < retries and delay:
-                            time.sleep(delay * (attempt + 1))
-        return self._remember_history("stock", cache_key, target_day, cached_history)
+        return self._get_history_incrementally("stock", symbol, start_date)
 
     def _get_etf_hist(self, symbol: str, start_date: Optional[str] = None) -> pd.DataFrame:
+        return self._get_history_incrementally("etf", symbol, start_date)
+
+    def _get_history_incrementally(
+        self,
+        asset_type: str,
+        symbol: str,
+        start_date: Optional[str] = None,
+    ) -> pd.DataFrame:
         cache_key = _normalize_code(symbol)
-        min_history_days = int(self.data_cfg.get("min_history_days", 80))
-        target_day = self._history_start_day(start_date)
-        memory_key = self._history_memory_key("etf", cache_key, target_day)
-        if not self.force_data_refresh and memory_key in self._history_frame_cache:
-            return self._history_frame_cache[memory_key]
-        range_requested = self._history_range_was_requested("etf", cache_key, target_day)
-        cache_path = self._cache_path("etf_hist", cache_key)
-        cached_history = self._standardize_hist(self._read_cache("etf_hist", cache_key, allow_stale=True))
-        if (
-            not self.force_data_refresh
-            and range_requested
-            and self._is_cache_fresh(cache_path)
-            and len(cached_history) >= min_history_days
+        category = "etf_hist" if asset_type == "etf" else "stock_hist"
+        requested_start = self._history_start_day(start_date)
+        target_end = self._data_target_day()
+        memory_key = self._history_memory_key(asset_type, cache_key, requested_start)
+        cached_history = self._standardize_hist(self._read_cache(category, cache_key, allow_stale=True))
+
+        # 页面、报告、扫描、回测和训练只能读本地历史。缺文件时也不在这里偷偷联网。
+        if not self._remote_refresh_allowed():
+            return self._remember_history(asset_type, cache_key, requested_start, cached_history)
+
+        range_requested = self._history_range_was_requested(asset_type, cache_key, requested_start)
+        latest_cached = (
+            pd.Timestamp(cached_history["trade_date"].max()).date()
+            if not cached_history.empty and "trade_date" in cached_history.columns
+            else None
+        )
+        if range_requested and (
+            (latest_cached is not None and latest_cached >= target_end)
+            or self._history_checked_through(asset_type, cache_key, target_end)
         ):
-            return self._remember_history("etf", cache_key, target_day, cached_history)
-        if not self.data_cfg.get("refresh_etf_history", True):
-            return self._remember_history("etf", cache_key, target_day, cached_history)
+            return self._remember_history(asset_type, cache_key, requested_start, cached_history)
+
+        meta = self._read_history_coverage(asset_type, cache_key)
+        attempted_target = parse_date_value(meta.get("last_attempted_target"))
+        attempted_at = pd.to_datetime(meta.get("last_attempted_at"), errors="coerce")
+        cooldown_minutes = max(0, int(self.data_cfg.get("history_retry_cooldown_minutes", 30)))
+        if (
+            meta.get("last_error")
+            and attempted_target == target_end
+            and not pd.isna(attempted_at)
+            and pd.Timestamp(self._data_update_clock()) - attempted_at < pd.Timedelta(minutes=cooldown_minutes)
+        ):
+            return self._remember_history(asset_type, cache_key, requested_start, cached_history)
+
+        if asset_type == "etf" and not self.data_cfg.get("refresh_etf_history", True):
+            return self._remember_history(asset_type, cache_key, requested_start, cached_history)
         ak = self._load_akshare()
         if ak is None:
-            return self._remember_history("etf", cache_key, target_day, cached_history)
-        code = symbol[:6]
-        start_day = target_day
-        if range_requested and len(cached_history) >= min_history_days:
+            self._record_history_attempt(
+                asset_type, cache_key, target_end, requested_start, 0,
+                error="AkShare unavailable", checked=False,
+            )
+            return self._remember_history(asset_type, cache_key, requested_start, cached_history)
+
+        request_start = requested_start
+        if range_requested and latest_cached is not None:
             overlap_days = max(1, int(self.data_cfg.get("history_update_overlap_days", 15)))
-            last_cached_day = pd.Timestamp(cached_history["trade_date"].max()).date()
-            start_day = last_cached_day - dt.timedelta(days=overlap_days)
-        start = start_day.strftime("%Y%m%d")
-        end = self.today.strftime("%Y%m%d")
-        funcs = [
-            ("fund_etf_hist_em", {"symbol": code, "period": "daily", "start_date": start, "end_date": end, "adjust": "qfq"}),
-            ("fund_etf_hist_em", {"symbol": code, "period": "daily", "start_date": start, "end_date": end, "adjust": ""}),
-        ]
+            request_start = max(requested_start, latest_cached - dt.timedelta(days=overlap_days))
+        start = request_start.strftime("%Y%m%d")
+        end = target_end.strftime("%Y%m%d")
+        code = str(symbol)[:6]
+        if asset_type == "etf":
+            funcs = [
+                ("fund_etf_hist_em", {"symbol": code, "period": "daily", "start_date": start, "end_date": end, "adjust": "qfq"}),
+                ("fund_etf_hist_em", {"symbol": code, "period": "daily", "start_date": start, "end_date": end, "adjust": ""}),
+            ]
+        else:
+            funcs = [
+                ("stock_zh_a_hist", {"symbol": code, "period": "daily", "start_date": start, "end_date": end, "adjust": "qfq"}),
+                ("stock_zh_a_hist_tx", {"symbol": _ak_market_code(symbol), "start_date": start, "end_date": end, "adjust": "qfq"}),
+                ("stock_zh_a_daily", {"symbol": _ak_market_code(symbol), "start_date": start, "end_date": end, "adjust": "qfq"}),
+                ("stock_zh_a_hist", {"symbol": code, "period": "daily", "start_date": start, "end_date": end, "adjust": ""}),
+                ("stock_zh_a_daily", {"symbol": _ak_market_code(symbol), "start_date": start, "end_date": end, "adjust": ""}),
+            ]
+
+        retries = max(1, int(self.data_cfg.get("history_request_retries", 3)))
+        delay = max(0.0, float(self.data_cfg.get("history_retry_delay_seconds", 1.5)))
+        successful_response = False
+        errors: list[str] = []
         for func, kwargs in funcs:
-            if hasattr(ak, func):
-                retries = max(1, int(self.data_cfg.get("history_request_retries", 3)))
-                delay = max(0.0, float(self.data_cfg.get("history_retry_delay_seconds", 1.5)))
-                for attempt in range(retries):
-                    try:
-                        df = getattr(ak, func)(**kwargs)
-                        if isinstance(df, pd.DataFrame) and not df.empty:
-                            hist = self._standardize_hist(df)
-                            if not hist.empty:
-                                if not cached_history.empty:
-                                    hist = pd.concat([cached_history, hist], ignore_index=True)
-                                    hist = hist.drop_duplicates("trade_date", keep="last").sort_values("trade_date")
-                                self._write_cache("etf_hist", cache_key, hist)
-                                prior_requested = target_day
-                                meta_path = self._history_coverage_path("etf", cache_key)
-                                if range_requested and meta_path.exists():
-                                    try:
-                                        prior_requested = min(pd.Timestamp(json.loads(meta_path.read_text(encoding="utf-8"))["requested_start"]).date(), target_day)
-                                    except Exception:
-                                        pass
-                                self._write_history_coverage("etf", cache_key, prior_requested, hist, func, str(kwargs.get("adjust", "")))
-                                return self._remember_history("etf", cache_key, target_day, hist)
+            if not hasattr(ak, func):
+                continue
+            for attempt in range(retries):
+                try:
+                    frame = getattr(ak, func)(**kwargs)
+                    if not isinstance(frame, pd.DataFrame):
+                        errors.append(f"{func}: invalid response type {type(frame).__name__}")
                         break
-                    except Exception:
-                        if attempt + 1 < retries and delay:
-                            time.sleep(delay * (attempt + 1))
-        return self._remember_history("etf", cache_key, target_day, cached_history)
+                    if frame.empty:
+                        # 只有接口明确成功返回空表时，才可把目标日记为“已检查无新增”。
+                        successful_response = True
+                        break
+                    incoming = self._standardize_hist(frame)
+                    if not incoming.empty:
+                        result_rows = int(len(incoming))
+                        hist = incoming
+                        if not cached_history.empty:
+                            hist = pd.concat([cached_history, incoming], ignore_index=True)
+                            hist = hist.drop_duplicates("trade_date", keep="last").sort_values("trade_date")
+                        self._write_cache(category, cache_key, hist)
+                        self._write_history_coverage(
+                            asset_type,
+                            cache_key,
+                            requested_start,
+                            hist,
+                            func,
+                            str(kwargs.get("adjust", "")),
+                            requested_end=target_end,
+                            request_start=request_start,
+                            request_end=target_end,
+                            result_rows=result_rows,
+                            checked_through=target_end,
+                        )
+                        return self._remember_history(asset_type, cache_key, requested_start, hist)
+                    # 非空但字段无法识别不是“无新增”，必须继续尝试备用源并在
+                    # 全部失败后进入冷却，避免把损坏响应误标为已补齐。
+                    errors.append(f"{func}: response schema cannot be standardized")
+                    break
+                except Exception as exc:
+                    errors.append(f"{func}: {type(exc).__name__}: {exc}")
+                    if attempt + 1 < retries and delay:
+                        time.sleep(delay * (attempt + 1))
+            if successful_response:
+                # 同一数据源已明确返回空集，就不再仅因复权参数不同重复访问。
+                # 该目标日记为已检查，下一交易日再重新评估。
+                break
+
+        # 接口成功返回空集通常表示停牌、尚未上市或该目标日无新增行；当天记为已检查，
+        # 下一交易日再检查。纯网络失败只记错误，绝不能误标为已补齐。
+        if successful_response:
+            self._record_history_attempt(
+                asset_type, cache_key, target_end, request_start, 0, checked=True,
+            )
+        else:
+            self._record_history_attempt(
+                asset_type,
+                cache_key,
+                target_end,
+                request_start,
+                0,
+                error=" | ".join(errors[-3:]) or "no available history endpoint",
+                checked=False,
+            )
+        return self._remember_history(asset_type, cache_key, requested_start, cached_history)
 
     def _standardize_hist(self, df: pd.DataFrame) -> pd.DataFrame:
         if df.empty:
@@ -1950,6 +2077,10 @@ class QuantApp:
             self.data_cfg.get("prefer_seed_universe", True),
         )
         if _enabled_value(prefer_local_pool) and not local_universe.empty:
+            return local_universe
+        # 报告、扫描、回测和训练阶段即使本地名单缺失，也不能绕过统一更新入口
+        # 直接访问代码名单接口。专用增量更新流程显式开启联网后才允许降级查询。
+        if not self._remote_refresh_allowed():
             return local_universe
         ak = self._load_akshare()
         if ak is None:
@@ -2870,12 +3001,9 @@ class QuantApp:
         return out
 
     def _multi_timeframe_cached_history(self, asset_type: str, symbol: str) -> pd.DataFrame:
-        cached = self._load_local_history(asset_type, symbol)
-        if not cached.empty:
-            return cached
-        # 报告生成只对较小的 ETF 池补取缺失文件；当天全量个股池的远端更新由
-        # “一键更新全部数据”并发完成，避免报告按钮串行请求导致长时间阻塞。
-        return self._get_etf_hist(symbol) if asset_type == "etf" else pd.DataFrame()
+        # 多周期报告和其他报告一样只读本地历史；缺失部分统一由
+        # “检查并更新增量数据”并发补齐，报告按钮绝不自行访问行情接口。
+        return self._load_local_history(asset_type, symbol)
 
     def _multi_timeframe_records(self, scope: str = "all") -> dict:
         scope_key = _normalize_scope(scope)
@@ -4150,69 +4278,208 @@ class QuantApp:
         etf_signals = signals_for_universe(self._etf_universe(), "etf")
         return stock_signals, etf_signals
 
+    def _aux_cache_specs(self) -> dict[str, dict]:
+        return {
+            "lhb": {
+                "cache_key": "stock_lhb_detail_em",
+                "date_columns": ("上榜日",),
+                "unique_columns": ("代码", "上榜日", "上榜原因"),
+            },
+            "margin": {
+                "cache_key": "stock_margin_detail_sse",
+                "date_columns": ("信用交易日期",),
+                "unique_columns": ("信用交易日期", "标的证券代码"),
+            },
+            "announcements": {
+                "cache_key": "stock_notice_report",
+                "date_columns": ("公告日期",),
+                "unique_columns": ("网址", "公告日期", "代码", "公告标题"),
+            },
+            "northbound": {
+                "cache_key": "stock_hsgt_hist_em",
+                "date_columns": ("日期",),
+                "unique_columns": ("日期",),
+            },
+        }
+
+    def _aux_update_state_path(self) -> Path:
+        return self.cache_dir / "update_meta" / "auxiliary.json"
+
+    def _read_aux_caches(self) -> dict[str, pd.DataFrame]:
+        return {
+            key: self._read_cache(key, spec["cache_key"], allow_stale=True)
+            for key, spec in self._aux_cache_specs().items()
+        }
+
+    def refresh_aux_data_incrementally(self, target_trade_date: dt.date | None = None) -> dict:
+        """辅助数据按真实日期增量更新，禁止再调用带固定旧默认日期的接口。"""
+        aux = self._read_aux_caches()
+        target_trade = target_trade_date or self._data_target_day()
+        state = read_json(self._aux_update_state_path())
+        components = state.get("components") if isinstance(state.get("components"), dict) else {}
+        summary = {
+            "target_trade_date": target_trade.isoformat(),
+            "planned": 0,
+            "updated": 0,
+            "skipped": 0,
+            "retry_cooldown": 0,
+            "failed": 0,
+            "components": {},
+        }
+        if not self._remote_refresh_allowed() or not self.data_cfg.get("refresh_aux_data", True):
+            summary["skipped"] = len(aux)
+            summary["reason"] = "local_read_only"
+            self.last_aux_update_summary = summary
+            self._aux_data_memory_cache = aux
+            return aux
+
+        ak = self._load_akshare()
+        current_now = self._data_update_clock()
+        now_text = current_now.isoformat(timespec="seconds")
+        recent_days = max(1, int(self.data_cfg.get("aux_recent_window_days", 20)))
+        overlap_days = max(0, int(self.data_cfg.get("aux_update_overlap_days", 2)))
+        retry_cooldown = max(0, int(self.data_cfg.get("aux_retry_cooldown_minutes", 30)))
+        for key, spec in self._aux_cache_specs().items():
+            cached = aux[key]
+            component_state = components.get(key) if isinstance(components.get(key), dict) else {}
+            target_day = self.today if key == "announcements" else target_trade
+            latest = latest_frame_date(cached, spec["date_columns"])
+            checked = parse_date_value(component_state.get("last_checked_through"))
+            item = {
+                "target_date": target_day.isoformat(),
+                "latest_before": latest.isoformat() if latest else "",
+                "status": "",
+                "request_mode": "date_increment",
+                "request_start": target_day.isoformat(),
+                "request_end": target_day.isoformat(),
+                "rows_received": 0,
+                "error": "",
+            }
+            if (latest is not None and latest >= target_day) or (checked is not None and checked >= target_day):
+                item["status"] = "skipped_current"
+                summary["skipped"] += 1
+                summary["components"][key] = item
+                continue
+
+            attempted_target = parse_date_value(component_state.get("last_attempted_target"))
+            attempted_at = pd.to_datetime(component_state.get("last_attempted_at"), errors="coerce")
+            if (
+                component_state.get("last_error")
+                and attempted_target == target_day
+                and not pd.isna(attempted_at)
+                and pd.Timestamp(current_now) - attempted_at < pd.Timedelta(minutes=retry_cooldown)
+            ):
+                item.update({
+                    "status": "skipped_retry_cooldown",
+                    "error": str(component_state.get("last_error") or ""),
+                })
+                summary["skipped"] += 1
+                summary["retry_cooldown"] += 1
+                summary["components"][key] = item
+                continue
+
+            summary["planned"] += 1
+            request_start = target_day
+            call = None
+            if key == "lhb" and hasattr(ak, "stock_lhb_detail_em"):
+                recent_floor = target_day - dt.timedelta(days=recent_days - 1)
+                if latest is not None and latest >= recent_floor:
+                    request_start = max(recent_floor, latest - dt.timedelta(days=overlap_days))
+                else:
+                    # 旧缓存可能来自接口默认日期。只修复最近窗口，不从多年以前整段重拉。
+                    request_start = recent_floor
+                    item["request_mode"] = "recent_window_repair"
+                call = lambda: ak.stock_lhb_detail_em(
+                    start_date=request_start.strftime("%Y%m%d"),
+                    end_date=target_day.strftime("%Y%m%d"),
+                )
+            elif key == "margin" and hasattr(ak, "stock_margin_detail_sse"):
+                call = lambda: ak.stock_margin_detail_sse(date=target_day.strftime("%Y%m%d"))
+            elif key == "announcements" and hasattr(ak, "stock_notice_report"):
+                call = lambda: ak.stock_notice_report(symbol="全部", date=target_day.strftime("%Y%m%d"))
+            elif key == "northbound" and hasattr(ak, "stock_hsgt_hist_em"):
+                # 该接口只提供完整时间序列，不支持日期参数；因此每天最多调用一次，落地时仍按日期去重。
+                item["request_mode"] = "source_full_series_daily_once"
+                call = lambda: ak.stock_hsgt_hist_em(symbol="北向资金")
+
+            item["request_start"] = request_start.isoformat()
+            component_state.update({
+                "last_attempted_at": now_text,
+                "last_attempted_target": target_day.isoformat(),
+                "last_request_start": request_start.isoformat(),
+                "last_request_end": target_day.isoformat(),
+                "request_mode": item["request_mode"],
+            })
+            if call is None:
+                error = "AkShare endpoint unavailable"
+                item.update({"status": "failed", "error": error})
+                component_state.update({"last_error": error, "last_result_rows": 0})
+                summary["failed"] += 1
+                components[key] = component_state
+                summary["components"][key] = item
+                continue
+
+            try:
+                incoming = call()
+                if not isinstance(incoming, pd.DataFrame):
+                    raise TypeError(f"invalid response type {type(incoming).__name__}")
+                received = int(len(incoming))
+                merged = merge_incremental_frames(
+                    cached,
+                    incoming,
+                    date_columns=spec["date_columns"],
+                    unique_columns=spec["unique_columns"],
+                )
+                if not incoming.empty:
+                    self._write_cache(key, spec["cache_key"], merged)
+                aux[key] = merged
+                latest_after = latest_frame_date(merged, spec["date_columns"])
+                item.update({
+                    "status": "updated" if received else "checked_no_rows",
+                    "rows_received": received,
+                    "latest_after": latest_after.isoformat() if latest_after else "",
+                })
+                component_state.update({
+                    "last_checked_at": now_text,
+                    "last_checked_through": target_day.isoformat(),
+                    "last_result_rows": received,
+                    "latest_available": latest_after.isoformat() if latest_after else "",
+                    "last_error": "",
+                })
+                summary["updated"] += 1
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                item.update({"status": "failed", "error": error})
+                component_state.update({"last_error": error, "last_result_rows": 0})
+                summary["failed"] += 1
+            components[key] = component_state
+            summary["components"][key] = item
+
+        state.update({
+            "updated_at": now_text,
+            "target_trade_date": target_trade.isoformat(),
+            "components": components,
+        })
+        write_json(self._aux_update_state_path(), state)
+        self.last_aux_update_summary = summary
+        self._aux_data_memory_cache = aux
+        return aux
+
     def _load_aux_data(self) -> dict:
         if isinstance(self._aux_data_memory_cache, dict):
             return self._aux_data_memory_cache
-        aux = {"lhb": pd.DataFrame(), "margin": pd.DataFrame(), "announcements": pd.DataFrame(), "northbound": pd.DataFrame()}
-        cache_map = {
-            "lhb": "stock_lhb_detail_em",
-            "margin": "stock_margin_detail_sse",
-            "announcements": "stock_notice_report",
-            "northbound": "stock_hsgt_hist_em",
+        if self._remote_refresh_allowed():
+            return self.refresh_aux_data_incrementally(self._data_target_day())
+        aux = self._read_aux_caches()
+        self.last_aux_update_summary = {
+            "target_trade_date": self._data_target_day().isoformat(),
+            "planned": 0,
+            "updated": 0,
+            "skipped": len(aux),
+            "retry_cooldown": 0,
+            "failed": 0,
+            "reason": "local_read_only",
         }
-        for key in list(aux.keys()):
-            cached = self._read_cache(
-                key,
-                cache_map[key],
-                allow_stale=bool(self.force_data_refresh),
-            )
-            if not cached.empty:
-                aux[key] = cached
-        if not self.force_data_refresh and all(
-            isinstance(frame, pd.DataFrame) and not frame.empty for frame in aux.values()
-        ):
-            self._aux_data_memory_cache = aux
-            return aux
-        ak = self._load_akshare()
-        if ak is None:
-            for key in list(aux.keys()):
-                if aux[key].empty:
-                    aux[key] = self._read_cache(key, cache_map[key], allow_stale=True)
-            self._aux_data_memory_cache = aux
-            return aux
-        if not self.data_cfg.get("refresh_aux_data", True):
-            for key in list(aux.keys()):
-                if isinstance(aux[key], pd.DataFrame) and aux[key].empty:
-                    aux[key] = self._read_cache(key, cache_map[key], allow_stale=True)
-            self._aux_data_memory_cache = aux
-            return aux
-        if hasattr(ak, "stock_lhb_detail_em"):
-            try:
-                aux["lhb"] = ak.stock_lhb_detail_em()
-                self._write_cache("lhb", "stock_lhb_detail_em", aux["lhb"])
-            except Exception:
-                pass
-        if hasattr(ak, "stock_margin_detail_sse"):
-            try:
-                aux["margin"] = ak.stock_margin_detail_sse()
-                self._write_cache("margin", "stock_margin_detail_sse", aux["margin"])
-            except Exception:
-                pass
-        if hasattr(ak, "stock_notice_report"):
-            try:
-                aux["announcements"] = ak.stock_notice_report()
-                self._write_cache("announcements", "stock_notice_report", aux["announcements"])
-            except Exception:
-                pass
-        if hasattr(ak, "stock_hsgt_hist_em"):
-            try:
-                aux["northbound"] = ak.stock_hsgt_hist_em()
-                self._write_cache("northbound", "stock_hsgt_hist_em", aux["northbound"])
-            except Exception:
-                pass
-        for key in list(aux.keys()):
-            if isinstance(aux[key], pd.DataFrame) and aux[key].empty:
-                aux[key] = self._read_cache(key, cache_map[key], allow_stale=True)
         self._aux_data_memory_cache = aux
         return aux
 

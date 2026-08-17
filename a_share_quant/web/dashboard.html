@@ -103,6 +103,32 @@
       .stat-value.small { font-size: 15px; line-height: 1.4; word-break: break-word; }
       .subsection-title { margin: 18px 0 8px; font-size: 14px; font-weight: 700; }
       .backtest-note { margin: 12px 0; padding: 10px 12px; border: 1px solid #b8d5ee; border-radius: 8px; background: #f2f8fd; color: #425466; font-size: 12px; line-height: 1.65; }
+      .algorithm-page-note { margin-bottom: 12px; padding: 11px 13px; border: 1px solid #b8d5ee; border-radius: 8px; background: #f2f8fd; color: #425466; font-size: 12px; line-height: 1.65; }
+      .algorithm-catalog-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 12px; }
+      .algorithm-catalog-card { display: grid; align-content: start; gap: 10px; min-height: 230px; padding: 14px; border: 1px solid var(--line); border-radius: 9px; background: #fbfcfe; }
+      .algorithm-catalog-card.selected { border-color: var(--accent); box-shadow: inset 4px 0 0 var(--accent); background: #f5f9fd; }
+      .algorithm-catalog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+      .algorithm-catalog-title { font-size: 15px; font-weight: 700; line-height: 1.4; }
+      .algorithm-catalog-version { margin-top: 3px; color: var(--muted); font-size: 11px; }
+      .algorithm-catalog-badges { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
+      .algorithm-badge { display: inline-flex; align-items: center; min-height: 24px; padding: 2px 8px; border-radius: 999px; background: #eef1f5; color: #52606f; font-size: 11px; font-weight: 650; white-space: nowrap; }
+      .algorithm-badge.ready { background: #e7f7ef; color: #087443; }
+      .algorithm-badge.research { background: #fff4db; color: var(--warn); }
+      .algorithm-badge.default { background: #eaf3fb; color: var(--accent); }
+      .algorithm-catalog-description { min-height: 52px; color: #425466; font-size: 12px; line-height: 1.6; }
+      .algorithm-periods { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+      .algorithm-period { min-height: 48px; display: grid; place-content: center; gap: 2px; padding: 6px; border: 1px solid var(--line); border-radius: 7px; background: #fff; text-align: center; font-size: 11px; }
+      .algorithm-period.available { border-color: #9dd4b8; background: #f0faf5; color: #087443; }
+      .algorithm-period.unavailable { border-color: #efb3ae; background: #fff5f4; color: var(--danger); }
+      .algorithm-period strong { font-size: 12px; }
+      .algorithm-catalog-source { color: var(--muted); font-size: 11px; line-height: 1.5; }
+      .algorithm-availability-note { padding: 7px 8px; border-radius: 6px; background: #fff8e8; color: #795900; font-size: 11px; line-height: 1.5; }
+      .algorithm-catalog-card .algorithm-select-button { margin-top: auto; width: 100%; }
+      .algorithm-flow-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+      .algorithm-flow-card { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: #fbfcfe; color: var(--muted); font-size: 12px; line-height: 1.55; }
+      .algorithm-flow-card strong { display: block; margin-bottom: 4px; color: var(--text); font-size: 13px; }
+      .algorithm-flow-step { flex: 0 0 28px; height: 28px; display: grid; place-items: center; border-radius: 50%; background: var(--accent); color: #fff; font-weight: 700; }
+      .algorithm-page-actions { margin-top: 12px; }
       .today-brief-headline { margin-bottom: 12px; padding: 13px 14px; border: 1px solid #b8d5ee; border-radius: 8px; background: #f2f8fd; font-weight: 700; line-height: 1.55; }
       .today-brief-headline.danger { border-color: #e5484d; background: #fff1f0; color: var(--danger); }
       .today-action-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
@@ -110,6 +136,8 @@
       .today-action-card.danger { border-color: #e5484d; background: #fff4f3; box-shadow: inset 4px 0 0 var(--danger); }
       .today-action-title { font-weight: 700; }
       .today-action-detail { color: var(--muted); font-size: 12px; line-height: 1.55; }
+      .today-action-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+      .today-action-buttons button { flex: 1 1 104px; }
       .freshness-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; }
       .freshness-item { padding: 10px 11px; border: 1px solid #b7dfca; border-radius: 8px; background: #f3fbf7; }
       .freshness-item.danger { border-color: #e5484d; background: #fff1f0; color: var(--danger); font-weight: 650; }
@@ -665,7 +693,120 @@
       .trade-candle-hit { cursor: pointer; fill: transparent; }
       .trade-candle-hit:hover, .trade-candle-hit.selected { fill: rgba(23, 105, 170, 0.10); stroke: rgba(23, 105, 170, 0.45); }
       .trade-execution-line { margin: 8px 0; font-size: 14px; font-weight: 700; }
-      @media (max-width: 760px) { .trade-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+      .ranking-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: end;
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+      .ranking-toolbar .field { min-width: 160px; }
+      .ranking-status { margin: 0 0 12px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+      .ranking-table-wrap {
+        max-height: 56vh;
+        overflow: auto;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: #fff;
+      }
+      .ranking-table-wrap table { margin: 0; }
+      .ranking-table-wrap thead th { position: sticky; top: 0; z-index: 2; background: #f3f6fa; }
+      .ranking-rank {
+        display: inline-grid;
+        min-width: 28px;
+        height: 28px;
+        place-items: center;
+        border-radius: 999px;
+        background: #eef1f5;
+        color: #52606f;
+        font-weight: 750;
+      }
+      .ranking-rank.top-1 { background: #fff1b8; color: #7a5300; }
+      .ranking-rank.top-2 { background: #edf1f5; color: #455160; }
+      .ranking-rank.top-3 { background: #f6dfcf; color: #844a22; }
+      .ranking-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 12px; }
+      .ranking-tab.active { border-color: var(--accent); background: #eaf3fb; color: var(--accent); font-weight: 700; }
+      .ranking-trend {
+        display: inline-flex;
+        align-items: center;
+        min-height: 25px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #eef1f5;
+        color: #52606f;
+        font-size: 11px;
+        font-weight: 700;
+        white-space: nowrap;
+      }
+      .ranking-trend.hot { background: #e8f7ef; color: #087443; }
+      .ranking-trend.cold { background: #fff0ee; color: var(--danger); }
+      .ranking-comparison-note {
+        margin-bottom: 12px;
+        padding: 10px 12px;
+        border: 1px solid #b8d5ee;
+        border-radius: 8px;
+        background: #f2f8fd;
+        color: #425466;
+        font-size: 12px;
+        line-height: 1.65;
+      }
+      .pnl-calendar-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+      .pnl-calendar-toolbar .ranking-tabs { margin: 0; }
+      .pnl-calendar-navigation { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+      .pnl-calendar-navigation-title { min-width: 150px; text-align: center; font-size: 15px; font-weight: 750; }
+      .pnl-calendar-scroll { overflow-x: auto; padding: 2px; }
+      .pnl-calendar-weekdays,
+      .pnl-calendar-grid.view-daily {
+        display: grid;
+        grid-template-columns: repeat(7, minmax(96px, 1fr));
+        gap: 7px;
+        min-width: 760px;
+      }
+      .pnl-calendar-weekdays { margin-bottom: 7px; color: var(--muted); font-size: 12px; text-align: center; }
+      .pnl-calendar-grid { display: grid; gap: 9px; }
+      .pnl-calendar-grid.view-weekly { grid-template-columns: repeat(4, minmax(170px, 1fr)); }
+      .pnl-calendar-grid.view-monthly { grid-template-columns: repeat(4, minmax(160px, 1fr)); }
+      .pnl-calendar-grid.view-yearly { grid-template-columns: repeat(5, minmax(145px, 1fr)); }
+      .pnl-calendar-cell {
+        display: grid;
+        align-content: start;
+        gap: 5px;
+        min-height: 102px;
+        padding: 10px;
+        border-color: var(--line);
+        background: #fbfcfe;
+        text-align: left;
+      }
+      .pnl-calendar-cell:hover { border-color: #8bb9dc; box-shadow: 0 3px 12px rgba(23, 105, 170, 0.10); }
+      .pnl-calendar-cell.profit { border-color: #9dd4b8; background: #f0faf5; }
+      .pnl-calendar-cell.loss { border-color: #efb3ae; background: #fff5f4; }
+      .pnl-calendar-cell.selected { outline: 3px solid rgba(23, 105, 170, 0.24); border-color: var(--accent); }
+      .pnl-calendar-cell.outside { opacity: 0.52; }
+      .pnl-calendar-cell-head { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
+      .pnl-calendar-cell-label { color: var(--text); font-size: 13px; font-weight: 750; }
+      .pnl-calendar-today { padding: 1px 6px; border-radius: 999px; background: var(--accent); color: #fff; font-size: 10px; }
+      .pnl-calendar-return { font-size: 17px; font-weight: 800; font-variant-numeric: tabular-nums; }
+      .pnl-calendar-meta { color: var(--muted); font-size: 11px; line-height: 1.45; }
+      .pnl-calendar-detail-link { margin-top: auto; color: var(--accent); font-size: 11px; font-weight: 700; }
+      .pnl-calendar-detail-head { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 10px; margin-top: 18px; }
+      .pnl-calendar-detail-head .subsection-title { margin: 0; }
+      .pnl-status-tabs { margin: 0; }
+      .pnl-status-tab.active { border-color: var(--accent); background: #eaf3fb; color: var(--accent); font-weight: 700; }
+      .pnl-calendar-empty { grid-column: 1 / -1; padding: 30px 12px; border: 1px dashed var(--line); border-radius: 8px; color: var(--muted); text-align: center; }
+      @media (max-width: 760px) {
+        .trade-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .pnl-calendar-grid.view-weekly,
+        .pnl-calendar-grid.view-monthly,
+        .pnl-calendar-grid.view-yearly { grid-template-columns: repeat(2, minmax(145px, 1fr)); }
+        .pnl-calendar-navigation-title { order: -1; width: 100%; }
+      }
       .confirm-note { margin: 0; padding: 12px; border: 1px solid #f0c7c2; border-radius: 8px; background: #fff6f5; color: #7a271a; }
       .algorithm-report-frame { width: 100%; min-height: 68vh; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
       .docs-layout { display: grid; grid-template-columns: 280px 1fr; gap: 14px; min-height: 560px; }
@@ -734,6 +875,7 @@
         .grid { grid-template-columns: 1fr; }
         .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         .backtest-chart-grid { grid-template-columns: 1fr; }
+        .algorithm-flow-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         .pool-summary { grid-template-columns: 1fr; }
         .docs-layout { grid-template-columns: 1fr; }
         .help-tab-layout { grid-template-columns: 1fr; min-height: 0; }
@@ -742,6 +884,11 @@
         .pool-add-grid { grid-template-columns: 1fr; }
         .historical-experiment-grid .wide-field { grid-column: span 1; }
         .module-switcher .panel-body { align-items: flex-start; }
+      }
+      @media (max-width: 640px) {
+        .algorithm-catalog-grid, .algorithm-flow-grid { grid-template-columns: 1fr; }
+        .algorithm-catalog-head { display: grid; }
+        .algorithm-catalog-badges { justify-content: flex-start; }
       }
     </style>
   </head>
@@ -783,12 +930,11 @@
             <div class="algorithm-hint" id="algorithmHint">正在加载推荐算法</div>
           </div>
           <div class="actions">
-            <button class="success" data-command="update_all_data">一键更新全部数据</button>
-            <button class="success" data-command="update_history_cache">更新历史缓存</button>
+            <button class="success" data-command="update_all_data">检查并更新增量数据</button>
+            <button class="success" data-command="update_history_cache">检查历史增量</button>
             <button class="primary" data-command="run_all_reports">一键生成所有报告</button>
             <button class="primary" id="runSelectedAlgorithmBtn">按所选算法生成日报</button>
-            <button class="success" id="backtestUpdateBtn">一键更新回测结果</button>
-            <button id="overviewBtn">当前全量信息（实时）</button>
+            <button id="overviewBtn">当前数据概况（实时）</button>
             <button id="docsBtn">Markdown 文档</button>
             <button id="refreshBtn">刷新页面数据</button>
             <button id="helpBtn">使用说明</button>
@@ -803,7 +949,7 @@
           <div class="module-tabs" id="dashboardModuleTabs">
             <button class="module-tab active" data-dashboard-target="overview" aria-pressed="true">数据概况</button>
             <button class="module-tab" data-dashboard-target="portfolio" aria-pressed="false">今日可执行组合</button>
-            <button class="module-tab" data-dashboard-target="algorithms" aria-pressed="false">推荐算法与回测</button>
+            <button class="module-tab" data-dashboard-target="algorithms" aria-pressed="false">推荐算法与记录</button>
             <button class="module-tab" data-dashboard-target="cycles" aria-pressed="false">周期顶底实验室</button>
             <button class="module-tab" data-dashboard-target="config" aria-pressed="false">参数配置</button>
             <button class="module-tab" data-dashboard-target="pools" aria-pressed="false">股票池 / ETF 池</button>
@@ -813,16 +959,62 @@
         </div>
       </section>
 
+      <section class="panel dashboard-module" id="currentAlgorithmsPanel" data-dashboard-module="algorithms">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">当前推荐算法</div>
+            <div class="status" id="currentAlgorithmsStatus">正在读取主页面当前可选算法及可用报告周期。</div>
+          </div>
+          <div class="actions">
+            <button id="currentAlgorithmsRefreshBtn">刷新算法状态</button>
+            <button id="currentAlgorithmsHelpBtn">查看算法说明</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="algorithm-page-note">
+            本页与顶部“推荐算法”选择框使用同一份实时算法目录，只展示现在实际用于生成报告的算法。算法是否能生成日报、周报或月报，以当前模型文件和质量门槛为准；不可用周期会明确标出原因。
+          </div>
+          <div class="algorithm-catalog-grid" id="currentAlgorithmCards">
+            <div class="muted">正在加载当前推荐算法。</div>
+          </div>
+
+          <div class="subsection-title">现在实际使用的数据与决策链路</div>
+          <div class="algorithm-flow-grid">
+            <div class="algorithm-flow-card">
+              <div class="algorithm-flow-step">1</div>
+              <div><strong>更新数据底座</strong><div>正式股票池、ETF 池、实时行情、历史日线和辅助数据，以“数据概况”的时效检查为准。</div></div>
+            </div>
+            <div class="algorithm-flow-card">
+              <div class="algorithm-flow-step">2</div>
+              <div><strong>按当前算法生成报告</strong><div>只生成算法当前开放的日报、周报或月报；顶部的报告范围、算法和周期就是唯一生成入口。</div></div>
+            </div>
+            <div class="algorithm-flow-card">
+              <div class="algorithm-flow-step">3</div>
+              <div><strong>形成今日最终决策</strong><div>月报定方向、周报定候选、日报给小周期触发，再经过仓位、行业集中度和相关性风控。</div></div>
+            </div>
+            <div class="algorithm-flow-card">
+              <div class="algorithm-flow-step">4</div>
+              <div><strong>验证真实可执行结果</strong><div>统一到“今日可执行组合 → 真实验证闭环”查看模拟成交、真实收益、资金曲线和算法对比。</div></div>
+            </div>
+          </div>
+          <div class="actions algorithm-page-actions">
+            <button class="primary" id="currentAlgorithmGenerateBtn">回到顶部生成报告</button>
+            <button id="currentAlgorithmPortfolioBtn">查看今日可执行组合</button>
+            <button id="currentAlgorithmCycleBtn">查看周期顶底模型</button>
+          </div>
+        </div>
+      </section>
+
       <section class="panel dashboard-module" id="algorithmPanel" data-dashboard-module="algorithms">
         <div class="panel-head">
           <div>
-            <div class="panel-title">推荐算法实验记录</div>
-            <div class="status">每次运行都会保存算法版本、参数哈希、候选数、推荐点位和待回测状态。</div>
+            <div class="panel-title">最近报告生成记录</div>
+            <div class="status">保留实际生成过的算法版本、报告周期、候选数、推荐数和参数版本，方便回看当时产出的报告。</div>
           </div>
           <div class="actions">
             <label class="field">
               <span>每页记录</span>
-              <select id="algorithmRunsPageSize" aria-label="实验记录每页条数">
+              <select id="algorithmRunsPageSize" aria-label="生成记录每页条数">
                 <option value="10">10 条</option>
                 <option value="20">20 条</option>
                 <option value="50">50 条</option>
@@ -834,314 +1026,9 @@
         </div>
         <div class="panel-body">
           <div class="stat-grid" id="algorithmSummaryStats" style="margin-bottom: 12px;"></div>
-          <div class="status" id="algorithmRunsStatus" style="margin-bottom: 10px;">正在加载实验记录</div>
+          <div class="status" id="algorithmRunsStatus" style="margin-bottom: 10px;">正在加载生成记录</div>
           <div class="table-wrap"><table id="algorithmRunsTable"></table></div>
           <div class="pager" id="algorithmRunsPager" style="margin-top:10px;"></div>
-        </div>
-      </section>
-
-      <section class="panel dashboard-module" id="backtestPanel" data-dashboard-module="algorithms">
-        <div class="panel-head">
-          <div>
-            <div class="panel-title">算法真实收益、回测排名与历史对比</div>
-            <div class="status" id="backtestStatus">正在加载回测结果</div>
-          </div>
-          <div class="actions">
-            <button class="success" id="backtestUpdatePanelBtn">一键更新回测结果</button>
-            <button id="backtestRefreshBtn">刷新结果</button>
-          </div>
-        </div>
-        <div class="panel-body">
-          <div class="backtest-filter-grid">
-            <label class="field">
-              <span>报告周期</span>
-              <select id="backtestPeriodFilter">
-                <option value="">全部周期</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>推荐算法</span>
-              <select id="backtestAlgorithmFilter">
-                <option value="">全部算法</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>市场范围</span>
-              <select id="backtestScopeFilter">
-                <option value="">全部范围</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>标的类型</span>
-              <select id="backtestAssetFilter">
-                <option value="">个股与 ETF</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>具体标的（代码或名称）</span>
-              <input type="search" id="backtestSymbolFilter" list="backtestSymbolOptions" placeholder="例如 600519 或 贵州茅台" autocomplete="off" />
-              <datalist id="backtestSymbolOptions"></datalist>
-            </label>
-            <label class="field">
-              <span>回测状态</span>
-              <select id="backtestOutcomeFilter">
-                <option value="">全部状态</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>明细排序</span>
-              <select id="backtestSortFilter">
-                <option value="report_date_desc">推荐日期从新到旧</option>
-                <option value="exit_date_desc">回测日期从新到旧</option>
-                <option value="return_desc">收益从高到低</option>
-                <option value="return_asc">收益从低到高</option>
-                <option value="symbol_asc">证券代码排序</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>每页明细</span>
-              <select id="backtestPageSize">
-                <option value="20">20 条</option>
-                <option value="50">50 条</option>
-                <option value="100">100 条</option>
-              </select>
-            </label>
-            <div class="backtest-filter-actions">
-              <button id="backtestApplyFiltersBtn">应用筛选</button>
-              <button id="backtestResetFiltersBtn">重置</button>
-            </div>
-          </div>
-          <div class="status backtest-filter-status" id="backtestFilterStatus">正在读取可用周期、算法与标的。</div>
-          <div class="stat-grid" id="backtestSummaryStats"></div>
-          <div class="backtest-note" id="backtestMethodology">正在读取成交与排名口径。</div>
-
-          <details class="historical-experiment" id="modelGovernancePanel" open>
-            <summary>生产模型治理中心（排序、市场路由、交易门禁、组合优化与影子晋级）</summary>
-            <div class="historical-experiment-body">
-              <div class="backtest-note">本中心统一展示横截面排序、市场状态路由、Meta-label、概率校准、不确定性自动拒绝、组合优化和 Champion/Challenger 影子晋级。新模型只有积累足够真实完成交易并稳定胜出现役后才允许接管生产。</div>
-              <div class="panel-head" style="padding:0 0 12px;border:0;min-height:0;">
-                <div class="status" id="modelGovernanceStatus">正在读取生产模型治理状态。</div>
-                <div class="actions">
-                  <button id="modelGovernanceRefreshBtn">刷新治理状态</button>
-                  <button class="success" id="modelGovernanceEvaluateBtn">重新评估影子模型</button>
-                </div>
-              </div>
-              <div class="stat-grid" id="modelGovernanceCapabilities"></div>
-              <div class="backtest-note" id="modelGovernanceRegime"></div>
-              <div class="stat-grid" id="modelGovernanceStats"></div>
-              <div class="subsection-title">Champion / Challenger 真实结果对比</div>
-              <div class="table-wrap"><table id="modelGovernanceComparison"></table></div>
-              <div class="subsection-title">概率可靠性（预测概率应接近真实胜率）</div>
-              <div class="table-wrap"><table id="modelGovernanceCalibration"></table></div>
-              <div class="backtest-note" id="modelGovernanceDecision"></div>
-            </div>
-          </details>
-
-          <details class="historical-experiment" id="mlTrainingPanel" open>
-            <summary>机器学习训练与模型升级中心（多模型拟合、时序验证、持续学习与冠军模型）</summary>
-            <div class="historical-experiment-body">
-              <div class="backtest-note">
-                使用本地个股和 ETF 历史日线训练未来 5/20/60 个交易日收益模型，并使用历史盲测和真实回填收益训练二次校准模型。训练集严格早于验证集，持有周期交界处会清除重叠标签；质量不达标的模型不会接管推荐。
-              </div>
-              <div class="historical-experiment-grid">
-                <label class="field wide-field">
-                  <span>参与训练的机器学习方法（可多选）</span>
-                  <select id="mlModels" class="historical-algorithm-select" multiple aria-label="机器学习训练模型"></select>
-                </label>
-                <label class="field wide-field">
-                  <span>分别训练的预测周期（可多选）</span>
-                  <select id="mlPeriods" class="historical-algorithm-select" multiple aria-label="机器学习训练周期"></select>
-                </label>
-                <label class="field">
-                  <span>清除式时序验证折数</span>
-                  <input type="number" id="mlValidationFolds" min="1" max="5" value="2" />
-                </label>
-                <label class="field">
-                  <span>单周期最大训练样本</span>
-                  <input type="number" id="mlMaxTrainingRows" min="5000" max="500000" step="5000" value="90000" />
-                </label>
-                <label class="field">
-                  <span>每折最大验证样本</span>
-                  <input type="number" id="mlMaxValidationRows" min="1000" max="200000" step="5000" value="30000" />
-                </label>
-                <div class="backtest-filter-actions">
-                  <button class="success" id="mlTrainBtn">一键训练并升级模型</button>
-                  <button id="mlFullSampleBtn">填入全量训练参数</button>
-                  <button id="mlRefreshBtn">刷新模型状态</button>
-                  <button class="danger" id="mlDeleteAllBtn">全部删除</button>
-                </div>
-              </div>
-              <div class="historical-progress">
-                <div class="historical-progress-track"><div class="historical-progress-fill" id="mlProgressFill"></div></div>
-                <div class="status" id="mlStatus" style="margin-top:7px;">正在读取机器学习模型状态。</div>
-                <div class="historical-result-path" id="mlOutputPath"></div>
-              </div>
-              <div class="stat-grid" id="mlSummaryStats"></div>
-              <div class="backtest-chart-grid">
-                <div class="backtest-chart-card">
-                  <div class="backtest-chart-title">当前模型时间序列验证综合分</div>
-                  <div class="backtest-chart-subtitle">综合 Rank IC、AUC、方向准确率、Top10%收益、多空差和相对基线误差。</div>
-                  <div id="mlModelScoreChart"></div>
-                </div>
-                <div class="backtest-chart-card">
-                  <div class="backtest-chart-title">当前模型 Top10% 样本未来净收益</div>
-                  <div class="backtest-chart-subtitle">只使用验证区间，越高表示模型更能把高收益样本排在前面。</div>
-                  <div id="mlTopReturnChart"></div>
-                </div>
-              </div>
-              <div class="subsection-title">日报 / 周报 / 月报模型排名</div>
-              <div class="table-wrap"><table id="mlRankingTable"></table></div>
-              <div class="subsection-title">历次本地训练与模型版本</div>
-              <div class="table-wrap"><table id="mlRunsTable"></table></div>
-            </div>
-          </details>
-
-          <details class="historical-experiment" id="historicalExperimentPanel" open>
-            <summary>历史随机截点盲测（隐藏未来行情，测试同一算法稳定性和不同算法优劣）</summary>
-            <div class="historical-experiment-body">
-              <div class="backtest-note">
-                每轮随机选择一个历史交易日，只使用该日及以前的数据计算技术特征和推荐点位；截点之后的数据在预测阶段不可见，推荐完成后才用于真实成交与收益结算。所有算法共享相同截点、标的样本和基础候选。
-              </div>
-              <div class="historical-experiment-grid">
-                <label class="field">
-                  <span>随机截点轮数</span>
-                  <input type="number" id="historicalRounds" min="1" max="500" value="50" />
-                </label>
-                <label class="field">
-                  <span>训练窗口（交易日）</span>
-                  <input type="number" id="historicalTrainingDays" min="120" max="260" value="180" />
-                </label>
-                <label class="field">
-                  <span>每轮随机个股数（0=全部）</span>
-                  <input type="number" id="historicalStockSample" min="0" value="100" />
-                </label>
-                <label class="field">
-                  <span>每轮随机 ETF 数（0=全部）</span>
-                  <input type="number" id="historicalEtfSample" min="0" value="30" />
-                </label>
-                <label class="field">
-                  <span>测试周期</span>
-                  <select id="historicalPeriod">
-                    <option value="all">日报、周报和月报</option>
-                    <option value="daily">仅日报</option>
-                    <option value="weekly">仅周报</option>
-                    <option value="monthly">仅月报</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>标的类型</span>
-                  <select id="historicalAssetType">
-                    <option value="all">个股与 ETF</option>
-                    <option value="stock">仅个股</option>
-                    <option value="etf">仅 ETF</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>股票市场范围</span>
-                  <select id="historicalScope">
-                    <option value="all">全部</option>
-                    <option value="sh">沪深股市</option>
-                    <option value="cyb">创业板</option>
-                    <option value="kcb">科创板</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>随机种子（结果可复现）</span>
-                  <input type="number" id="historicalSeed" value="20260729" />
-                </label>
-                <label class="field wide-field">
-                  <span>参与对比的算法（可多选；只选一个即可测试同一算法跨截点稳定性）</span>
-                  <select id="historicalAlgorithms" class="historical-algorithm-select" multiple aria-label="历史盲测推荐算法"></select>
-                </label>
-                <div class="backtest-filter-actions">
-                  <button class="success" id="historicalRunBtn">开始历史盲测</button>
-                  <button id="historicalRefreshBtn">刷新实验结果</button>
-                  <button class="danger" id="historicalDeleteAllBtn">全部删除</button>
-                </div>
-              </div>
-              <div class="historical-progress">
-                <div class="historical-progress-track"><div class="historical-progress-fill" id="historicalProgressFill"></div></div>
-                <div class="status" id="historicalStatus" style="margin-top:7px;">正在读取历史实验状态。</div>
-                <div class="historical-result-path" id="historicalOutputPath"></div>
-              </div>
-              <div class="stat-grid" id="historicalSummaryStats"></div>
-              <div class="backtest-chart-grid">
-                <div class="backtest-chart-card">
-                  <div class="backtest-chart-title">随机盲测平均净收益</div>
-                  <div class="backtest-chart-subtitle">同一批历史截点和标的样本下比较不同算法。</div>
-                  <div id="historicalAlgorithmReturnChart"></div>
-                </div>
-                <div class="backtest-chart-card">
-                  <div class="backtest-chart-title">同一算法跨截点盈利比例</div>
-                  <div class="backtest-chart-subtitle">盈利截点率越高、截点收益波动越低，算法稳定性越好。</div>
-                  <div id="historicalAlgorithmStabilityChart"></div>
-                </div>
-              </div>
-              <div class="subsection-title">历史盲测算法综合排名</div>
-              <div class="table-wrap"><table id="historicalRankingTable"></table></div>
-              <div class="subsection-title">算法两两同期胜负</div>
-              <div class="table-wrap"><table id="historicalPairwiseTable"></table></div>
-              <div class="subsection-title">日报 / 周报 / 月报分算法表现</div>
-              <div class="table-wrap"><table id="historicalPeriodTable"></table></div>
-              <div class="subsection-title">本地保存的历次历史盲测</div>
-              <div class="table-wrap"><table id="historicalRunsTable"></table></div>
-            </div>
-          </details>
-
-          <div class="hidden-section" aria-hidden="true">
-          <div class="backtest-chart-grid">
-            <div class="backtest-chart-card">
-              <div class="backtest-chart-title">算法平均真实净收益</div>
-              <div class="backtest-chart-subtitle">当前筛选条件下，按算法对比已完成交易。</div>
-              <div id="backtestAlgorithmReturnChart"></div>
-            </div>
-            <div class="backtest-chart-card">
-              <div class="backtest-chart-title">算法胜率对比</div>
-              <div class="backtest-chart-subtitle">胜率只统计已经完成并产生真实收益的交易。</div>
-              <div id="backtestAlgorithmWinChart"></div>
-            </div>
-            <div class="backtest-chart-card">
-              <div class="backtest-chart-title">日报 / 周报 / 月报收益对比</div>
-              <div class="backtest-chart-subtitle">用于观察不同持有周期的实际表现差异。</div>
-              <div id="backtestPeriodReturnChart"></div>
-            </div>
-            <div class="backtest-chart-card">
-              <div class="backtest-chart-title">个股 / ETF 收益对比</div>
-              <div class="backtest-chart-subtitle">筛选具体标的后，这里会同步缩小到该标的。</div>
-              <div id="backtestAssetReturnChart"></div>
-            </div>
-          </div>
-
-          <div class="subsection-title">历史真实收益趋势</div>
-          <div class="backtest-chart-card backtest-chart-wide">
-            <div class="backtest-chart-subtitle">按推荐日期展示各算法已完成交易的平均净收益；悬停数据点可查看样本数。</div>
-            <div id="backtestTrendChart"></div>
-          </div>
-
-          <div class="backtest-chart-grid">
-            <div class="backtest-chart-card">
-              <div class="backtest-chart-title">真实收益分布</div>
-              <div class="backtest-chart-subtitle">查看盈利和亏损主要集中在哪些区间。</div>
-              <div id="backtestDistributionChart"></div>
-            </div>
-            <div class="backtest-chart-card">
-              <div class="backtest-chart-title">筛选条件下的状态构成</div>
-              <div class="backtest-chart-subtitle">已完成、持仓、等待、未成交和缺少数据的数量占比。</div>
-              <div id="backtestOutcomeChart"></div>
-            </div>
-          </div>
-
-          <div class="subsection-title">筛选条件下的算法对比排名</div>
-          <div class="table-wrap"><table id="backtestRankingTable"></table></div>
-
-          <div class="subsection-title">回测明细</div>
-          <div class="status" style="margin-bottom:8px;">收益为扣除佣金、滑点和印花税后的真实净收益；明细由服务端分页，数据量增加时不会一次加载全部记录。</div>
-          <div class="table-wrap"><table id="backtestDetailTable"></table></div>
-          <div class="pager" id="backtestDetailPager" style="margin-top:10px;"></div>
-
-          <div class="subsection-title">历次回测更新记录</div>
-          <div class="table-wrap"><table id="backtestRunsTable"></table></div>
-          </div>
         </div>
       </section>
 
@@ -1237,7 +1124,7 @@
           <div class="table-wrap"><table id="cycleRunsTable"></table></div>
 
           <div class="subsection-title">扫描当前长短周期顶底</div>
-          <div class="backtest-note">扫描只读取本地 SQLite 最新历史日线，不会触发网络拉取；如需最新行情，请先执行页面顶部“一键更新全部数据”。</div>
+          <div class="backtest-note">扫描只读取本地 SQLite 最新历史日线，不会触发网络拉取；如需最新行情，请先执行页面顶部“检查并更新增量数据”。</div>
           <div class="backtest-filter-grid">
             <label class="field">
               <span>市场范围</span>
@@ -1387,6 +1274,9 @@
           <div class="stat-grid" id="portfolioValidationStats" style="margin-bottom:12px;"></div>
           <div class="actions" style="margin:10px 0;">
             <button id="portfolioValidationAnalyticsBtn">查看算法对比与资金曲线</button>
+            <button id="portfolioPnlCalendarBtn">盈亏日历</button>
+            <button id="portfolioProfitRankingBtn">盈利排行榜</button>
+            <button id="industryVolumeRankingBtn">成交量排行榜</button>
           </div>
 
           <div class="subsection-title">模拟成交明细</div>
@@ -1525,7 +1415,7 @@
               <select id="reportSignalFilter"><option value="all">全部信号</option></select>
             </label>
             <label class="field">
-              <span>回测状态</span>
+              <span>验证状态</span>
               <select id="reportOutcomeFilter"><option value="all">全部状态</option></select>
             </label>
             <label class="field">
@@ -1539,7 +1429,7 @@
                 <option value="asset_type_label">按标的类型</option>
                 <option value="strategy_label">按策略分类</option>
                 <option value="signal_type_label">按信号类型</option>
-                <option value="outcome_label">按回测状态</option>
+                <option value="outcome_label">按验证状态</option>
                 <option value="volume_state">按量能状态</option>
               </select>
             </label>
@@ -1599,6 +1489,108 @@
       </section>
     </main>
 
+    <div class="modal-backdrop" id="portfolioPnlCalendarModal">
+      <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="portfolioPnlCalendarTitle">
+        <div class="modal-head">
+          <div>
+            <div class="panel-title" id="portfolioPnlCalendarTitle">模拟成交盈亏日历</div>
+            <div class="status" id="portfolioPnlCalendarStatus">打开后读取最新模拟成交。</div>
+          </div>
+          <button id="closePortfolioPnlCalendarBtn">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="pnl-calendar-toolbar">
+            <div class="ranking-tabs" id="portfolioPnlCalendarViewTabs" role="tablist" aria-label="盈亏日历查看周期">
+              <button type="button" class="ranking-tab active" data-pnl-calendar-view="daily" role="tab" aria-selected="true">日</button>
+              <button type="button" class="ranking-tab" data-pnl-calendar-view="weekly" role="tab" aria-selected="false">周</button>
+              <button type="button" class="ranking-tab" data-pnl-calendar-view="monthly" role="tab" aria-selected="false">月</button>
+              <button type="button" class="ranking-tab" data-pnl-calendar-view="yearly" role="tab" aria-selected="false">年</button>
+            </div>
+            <div class="pnl-calendar-navigation">
+              <button type="button" id="portfolioPnlCalendarPrevBtn">上一段</button>
+              <div class="pnl-calendar-navigation-title" id="portfolioPnlCalendarNavigationTitle">-</div>
+              <button type="button" id="portfolioPnlCalendarNextBtn">下一段</button>
+              <button type="button" id="portfolioPnlCalendarTodayBtn">回到今天</button>
+              <button type="button" id="portfolioPnlCalendarRefreshBtn">刷新</button>
+            </div>
+          </div>
+          <div class="ranking-comparison-note" id="portfolioPnlCalendarMethodology">
+            已卖出按实际卖出日计入，持仓中按最新标记日计入；日历使用按目标仓位加权后的组合盈亏率。日线模拟没有可靠的盘中成交时刻，只如实展示日期。
+          </div>
+          <div class="stat-grid" id="portfolioPnlCalendarStats" style="margin-bottom:12px;"></div>
+          <div class="pnl-calendar-scroll">
+            <div class="pnl-calendar-weekdays" id="portfolioPnlCalendarWeekdays" aria-hidden="true">
+              <span>周一</span><span>周二</span><span>周三</span><span>周四</span><span>周五</span><span>周六</span><span>周日</span>
+            </div>
+            <div class="pnl-calendar-grid view-daily" id="portfolioPnlCalendarGrid"></div>
+          </div>
+          <div class="pnl-calendar-detail-head">
+            <div>
+              <div class="subsection-title" id="portfolioPnlCalendarDetailsTitle">当前时期交易明细</div>
+              <div class="ranking-status" id="portfolioPnlCalendarDetailsStatus">点击日历中的时期查看对应股票。</div>
+            </div>
+            <div class="ranking-tabs pnl-status-tabs" id="portfolioPnlCalendarStatusTabs" role="tablist" aria-label="交易状态筛选">
+              <button type="button" class="pnl-status-tab active" data-pnl-calendar-status="all" role="tab" aria-selected="true">全部</button>
+              <button type="button" class="pnl-status-tab" data-pnl-calendar-status="open" role="tab" aria-selected="false">持仓中</button>
+              <button type="button" class="pnl-status-tab" data-pnl-calendar-status="evaluated" role="tab" aria-selected="false">已卖出</button>
+            </div>
+          </div>
+          <div class="ranking-table-wrap"><table id="portfolioPnlCalendarDetails"></table></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-backdrop" id="portfolioProfitRankingModal">
+      <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="portfolioProfitRankingTitle">
+        <div class="modal-head">
+          <div>
+            <div class="panel-title" id="portfolioProfitRankingTitle">已卖出股票盈利排行榜</div>
+            <div class="status" id="portfolioProfitRankingStatus">打开后读取最新模拟成交。</div>
+          </div>
+          <button id="closePortfolioProfitRankingBtn">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="ranking-toolbar">
+            <label class="field"><span>裁决算法</span><select id="portfolioProfitRankingAlgorithm"><option value="">全部算法</option></select></label>
+            <label class="field"><span>标的类型</span><select id="portfolioProfitRankingAssetType"><option value="">全部类型</option><option value="stock">个股</option><option value="etf">ETF</option></select></label>
+            <button id="portfolioProfitRankingRefreshBtn">刷新排行榜</button>
+          </div>
+          <div class="stat-grid" id="portfolioProfitRankingStats" style="margin-bottom:12px;"></div>
+          <div class="ranking-comparison-note" id="portfolioProfitRankingNote">
+            按所有已卖出模拟交易的净收益率从高到低排列；不虚构盈利金额。
+          </div>
+          <div class="ranking-table-wrap"><table id="portfolioProfitRankingTable"></table></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-backdrop" id="industryVolumeRankingModal">
+      <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="industryVolumeRankingTitle">
+        <div class="modal-head">
+          <div>
+            <div class="panel-title" id="industryVolumeRankingTitle">行业成交量排行榜</div>
+            <div class="status" id="industryVolumeRankingStatus">打开后读取最新行业成交量。</div>
+          </div>
+          <button id="closeIndustryVolumeRankingBtn">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="ranking-toolbar">
+            <div class="ranking-tabs" id="industryVolumeRankingTabs" role="tablist" aria-label="行业成交量排行查看方式">
+              <button type="button" class="ranking-tab active" data-industry-volume-view="comparison" role="tab" aria-selected="true">日周对比</button>
+              <button type="button" class="ranking-tab" data-industry-volume-view="daily" role="tab" aria-selected="false">今日榜</button>
+              <button type="button" class="ranking-tab" data-industry-volume-view="weekly" role="tab" aria-selected="false">本周榜</button>
+            </div>
+            <button id="industryVolumeRankingRefreshBtn">刷新排行榜</button>
+          </div>
+          <div class="stat-grid" id="industryVolumeRankingStats" style="margin-bottom:12px;"></div>
+          <div class="ranking-comparison-note" id="industryVolumeRankingNote">
+            默认先看“日周对比”，快速发现今天相对本周日均突然放量或降温的行业；跟随每日数据更新，每次打开都会重新计算。
+          </div>
+          <div class="ranking-table-wrap"><table id="industryVolumeRankingTable"></table></div>
+        </div>
+      </div>
+    </div>
+
     <div class="modal-backdrop" id="portfolioTradeModal">
       <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="portfolioTradeTitle">
         <div class="modal-head">
@@ -1645,25 +1637,25 @@
           <section id="helpUsagePanel" class="help-panel" aria-labelledby="helpUsageTab">
             <h3>每天怎么用</h3>
             <ol>
-              <li>系统会按“数据与股票池参数”中的时间自动执行“一键更新全部数据”；人工点击时即使当天已有缓存，也会排队并强制再拉取一次，再同步到本地 SQLite 数据库。</li>
+              <li>系统会按“数据与股票池参数”中的时间自动执行“检查并更新增量数据”；系统先检查缺口，只下载尚未补齐的标的和日期。同一时段已经是最新的数据不会重复下载。</li>
               <li>选择“日报”，再点蓝色“按所选算法生成日报”：得到当天机会点、低吸观察、ETF短线触发和风控价位。</li>
               <li>每周选择“周报”后点蓝色生成按钮：看下周主线个股和ETF轮动方向。</li>
               <li>每月选择“月报”后点蓝色生成按钮：看中期核心配置和仓位方向。</li>
             </ol>
             <h3>按钮区别</h3>
             <ul>
-              <li>一键更新全部数据：最完整，包含名单、行情、辅助数据、数据库。</li>
-              <li>更新历史缓存：只补历史日线缓存，不重建名单，不同步数据库。</li>
+              <li>检查并更新增量数据：检查完整范围，但只补齐缺失的名单快照、行情、辅助数据和数据库增量。</li>
+              <li>检查历史增量：只检查历史日线缺口，并把发生变化的标的同步入库；不重建名单和行情快照。</li>
               <li>日报/周报/月报：三个按钮只负责选择报告类型，不会立即运行；只有点击蓝色“按所选算法生成…”按钮才会真正生成报告。</li>
               <li>生成报告时会先自动校验并保存“报告参数与调试”中的全部参数，再按当前“报告范围”和“推荐算法”重新跑策略；四个范围分别保存。</li>
-              <li>推荐算法：可选择综合平衡、通过盲测的机器学习算法或周期顶底轮回，蓝色生成按钮使用当前选择。</li>
-              <li>页面模块：执行命令下方可以切换数据概况、算法与回测、参数、股票池、报告中心和系统日志，页面一次只展示当前模块。</li>
-              <li>算法实验记录：每次生成都会写入 SQLite 的 recommendation_runs 和 recommendation_items；记录支持分页、弹窗查看对应报告，也可二次确认后删除数据库记录（报告文件保留）。</li>
-              <li>一键更新回测结果：按本地真实历史日线自动判断是否成交、止盈、止损或到期退出并回填净收益；回测面板可按日报/周报/月报、算法、市场范围、个股/ETF、具体代码或名称和状态筛选，图表、排名及服务端分页明细会同步联动。</li>
+              <li>推荐算法：顶部选择框与“推荐算法与记录”使用同一份实时目录，只展示当前主页面真正用于生成报告的算法；日报、周报、月报是否可用会分别标明。</li>
+              <li>页面模块：执行命令下方可以切换数据概况、今日可执行组合、推荐算法与记录、周期顶底实验室、参数、股票池、报告中心和系统日志，页面一次只展示当前模块。</li>
+              <li>最近报告生成记录：每次实际生成都会写入 SQLite 的 recommendation_runs 和 recommendation_items；记录支持分页、查看对应报告和删除记录。</li>
+              <li>真实效果：统一到“今日可执行组合 → 真实验证闭环”查看模拟成交、持仓收益、资金曲线和算法对比，不再使用旧回测排名或历史对比页。</li>
               <li>每条推荐显示推荐日期、买入日期区间、预计卖出日期区间、信号有效期、预测卖出点位和卖出规则。</li>
-              <li>最新报告：可切换日报、周报、月报、市场范围和推荐算法；“表格视图”支持关键词、个股/ETF、策略、信号和回测状态筛选，也可以按类别分组和按指标排序。</li>
+              <li>最新报告：可切换日报、周报、月报、市场范围和推荐算法；“表格视图”支持关键词、个股/ETF、策略、信号和验证状态筛选，也可以按类别分组和按指标排序。</li>
               <li>报告参数与调试：前台可查看并修改 data.yaml、strategy.yaml、risk.yaml 和 report.yaml 的全部参数；支持 YAML 校验、风控关系校验和当前范围影响预览。</li>
-              <li>当前全量信息：查看名单、行情、历史日线、辅助数据和数据库表行数，弹窗会随页面每10秒自动刷新。</li>
+              <li>当前数据概况：查看名单、行情、历史日线、辅助数据和数据库表行数，弹窗会随页面每10秒自动刷新。</li>
               <li>Markdown 文档：查看、预览并编辑项目内所有 README、docs、lists 和 reports 里的 md 文件。</li>
             </ul>
             <h3>怎么看名单</h3>
@@ -1676,8 +1668,8 @@
             <ul>
               <li>当前不是自动下单系统，只生成机会识别和买卖点建议。</li>
               <li>当前策略已升级为“规则基线 + 多种本地机器学习模型 + 历史真实结果校准”；模型质量不足或文件不可用时自动回退规则基线。</li>
-              <li>机器学习训练中心：按当前配置人工训练候选模型，并通过严格的时序验证决定是否晋级；页面展示验证排名、现役模型、历史版本和本地训练报告。独立的 ML 随机森林推荐算法已停用，不会出现在推荐算法或算法说明列表中。</li>
-              <li>持续学习：一键更新回测后会把真实收益同步到机器学习结果日志；新增结果达到阈值或模型过期后可自动后台重训。</li>
+              <li>推荐机器学习模型过期：到“数据概况 → 今天应该做什么”点击“数据更新并重新验证”。系统会先检查并补齐最新增量数据；成功后使用本地完整历史数据和全量训练参数运行全部模型，并进行日报/周报/月报时序验证，更新是否可用的结论。</li>
+              <li>周期顶底模型过期：使用同一位置的对应按钮，系统会先检查并补齐最新增量数据，再使用本地完整历史数据训练全部周期模型，覆盖短中长周期、个股和 ETF；如需手工改参数或小批量试跑，继续使用“周期顶底实验室”。</li>
               <li>免费数据源偶尔会慢或失败，失败时系统会优先使用本地缓存。</li>
             </ul>
           </section>
@@ -1708,7 +1700,7 @@
       <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="overviewTitle">
         <div class="modal-head">
           <div>
-            <div class="panel-title" id="overviewTitle">当前全量信息</div>
+            <div class="panel-title" id="overviewTitle">当前数据概况</div>
             <div class="status" id="overviewUpdatedAt">等待刷新</div>
           </div>
           <div class="actions">
@@ -1766,7 +1758,7 @@
       <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="algorithmReportTitle">
         <div class="modal-head">
           <div>
-            <div class="panel-title" id="algorithmReportTitle">实验报告</div>
+            <div class="panel-title" id="algorithmReportTitle">生成报告</div>
             <div class="status" id="algorithmReportStatus">正在加载</div>
           </div>
           <button id="closeAlgorithmReportBtn">关闭</button>
@@ -1782,10 +1774,10 @@
             </div>
           </div>
           <div class="report-view active" id="algorithmReportDocumentView">
-            <iframe class="algorithm-report-frame" id="algorithmRunReportFrame" title="算法实验报告"></iframe>
+            <iframe class="algorithm-report-frame" id="algorithmRunReportFrame" title="算法生成报告"></iframe>
           </div>
           <div class="report-view report-table-view" id="algorithmReportTableView">
-            <div class="report-table-status" id="algorithmReportTableStatus">切换到表格视图后加载本次实验的结构化推荐数据。</div>
+            <div class="report-table-status" id="algorithmReportTableStatus">切换到表格视图后加载本次生成的结构化推荐数据。</div>
             <div class="report-filter-grid">
               <label class="field">
                 <span>关键词</span>
@@ -1804,7 +1796,7 @@
                 <select id="algorithmReportSignalFilter"><option value="all">全部信号</option></select>
               </label>
               <label class="field">
-                <span>回测状态</span>
+                <span>验证状态</span>
                 <select id="algorithmReportOutcomeFilter"><option value="all">全部状态</option></select>
               </label>
               <label class="field">
@@ -1818,7 +1810,7 @@
                   <option value="asset_type_label">按标的类型</option>
                   <option value="strategy_label">按策略分类</option>
                   <option value="signal_type_label">按信号类型</option>
-                  <option value="outcome_label">按回测状态</option>
+                  <option value="outcome_label">按验证状态</option>
                   <option value="volume_state">按量能状态</option>
                 </select>
               </label>
@@ -1859,12 +1851,12 @@
     <div class="modal-backdrop" id="algorithmDeleteModal">
       <div class="modal" role="dialog" aria-modal="true" aria-labelledby="algorithmDeleteTitle">
         <div class="modal-head">
-          <div class="panel-title" id="algorithmDeleteTitle">确认删除实验记录</div>
+          <div class="panel-title" id="algorithmDeleteTitle">确认删除生成记录</div>
           <button id="closeAlgorithmDeleteBtn">关闭</button>
         </div>
         <div class="modal-body">
-          <p class="confirm-note" id="algorithmDeleteMessage">请选择要删除的实验记录。</p>
-          <p class="status">确认后会从 SQLite 数据库删除实验及其全部推荐明细，并删除不再被其他记录引用的 Markdown 报告文件。</p>
+          <p class="confirm-note" id="algorithmDeleteMessage">请选择要删除的生成记录。</p>
+          <p class="status">确认后会删除该次生成记录、全部推荐明细，以及不再被其他记录引用的 Markdown 报告文件。</p>
         </div>
         <div class="modal-foot">
           <button id="cancelAlgorithmDeleteBtn">取消</button>
@@ -1887,8 +1879,8 @@
       const commandByReport = { daily: 'run_daily', weekly: 'run_weekly', monthly: 'run_monthly' };
       const reportLabels = { daily: '日报', weekly: '周报', monthly: '月报' };
       const operationLabelByCommand = {
-        update_all_data: '一键更新全部数据',
-        update_history_cache: '更新历史缓存',
+        update_all_data: '检查并更新增量数据',
+        update_history_cache: '检查历史增量',
         run_all_reports: '一键生成所有报告',
         run_daily: '生成日报',
         run_weekly: '生成周报',
@@ -1923,6 +1915,9 @@
       const dashboardModuleState = { active: 'overview' };
       const portfolioState = { payload: null, loading: false, requestSerial: 0 };
       const portfolioValidationState = { payload: null, loading: false, requestSerial: 0, page: 1, pageSize: 20, tradeFilters: { source: '', status: '', assetType: '', search: '' } };
+      const portfolioPnlCalendarState = { payload: null, loading: false, requestSerial: 0, view: 'daily', anchor: '', status: 'all' };
+      const portfolioProfitRankingState = { payload: null, loading: false, requestSerial: 0, algorithm: '', assetType: '' };
+      const industryVolumeRankingState = { payload: null, loading: false, requestSerial: 0, view: 'comparison' };
       const portfolioTradeState = { tradeId: '', requestSerial: 0 };
       let lastBackgroundRefreshKey = '';
       let backgroundRefreshInitialized = false;
@@ -1937,37 +1932,11 @@
         pendingDelete: null,
         requestSerial: 0,
       };
-      const backtestState = {
-        loading: false,
-        payload: null,
-        requestSerial: 0,
-        page: 1,
-        pageSize: 20,
-        filters: {
-          period: '',
-          algorithm: '',
-          scope: '',
-          assetType: '',
-          outcomeStatus: '',
-          symbol: '',
-          sort: 'report_date_desc',
-        },
-      };
-      const historicalExperimentState = {
-        running: false,
-        payload: null,
-        result: null,
-        selectedId: '',
-        pollTimer: null,
-        requestSerial: 0,
-      };
-      const mlTrainingState = {
-        running: false,
+      const mlModelState = {
         payload: null,
         pollTimer: null,
         requestSerial: 0,
       };
-      const modelGovernanceState = { payload: null, loading: false, requestSerial: 0 };
       const cycleTrainingState = {
         running: false,
         payload: null,
@@ -1978,9 +1947,9 @@
       const operationLogEntries = [];
       const activeOperationTasks = new Map();
       const asyncOperationWatch = {
-        ml: { armed: false, label: '机器学习训练' },
+        mlRevalidation: { armed: false, label: '数据更新并重新验证机器学习模型' },
         cycle: { armed: false, label: '周期顶底训练' },
-        historical: { armed: false, label: '历史随机截点盲测' },
+        cycleRevalidation: { armed: false, label: '数据更新并重新验证周期顶底模型' },
       };
       const multiSelectWidgets = new Map();
 
@@ -2119,7 +2088,7 @@
 
       function operationCategory(label) {
         if (String(label).includes('报告') || String(label).startsWith('生成日') || String(label).startsWith('生成周') || String(label).startsWith('生成月')) return 'report';
-        if (String(label).includes('训练') || String(label).includes('盲测')) return 'training';
+        if (String(label).includes('训练')) return 'training';
         if (String(label).includes('数据') || String(label).includes('缓存') || String(label).includes('股票池')) return 'data';
         if (String(label).includes('回测') || String(label).includes('收益')) return 'backtest';
         return 'general';
@@ -2366,6 +2335,28 @@
         return '持平';
       }
 
+      function formatChineseScale(value, unit = '') {
+        const number = Number(value);
+        if (!Number.isFinite(number)) return '-';
+        const absolute = Math.abs(number);
+        if (absolute >= 100000000) return `${formatNumber(number / 100000000, 2)} 亿${unit}`;
+        if (absolute >= 10000) return `${formatNumber(number / 10000, 2)} 万${unit}`;
+        return `${formatNumber(number, 0)}${unit}`;
+      }
+
+      function formatMarketAmount(value) {
+        const number = Number(value);
+        if (!Number.isFinite(number)) return '-';
+        return `${formatNumber(number / 100000000, 2)} 亿元`;
+      }
+
+      function renderRankingBadge(value) {
+        const rank = Number(value);
+        if (!Number.isFinite(rank)) return '<span class="muted">-</span>';
+        const topClass = rank <= 3 ? ` top-${rank}` : '';
+        return `<span class="ranking-rank${topClass}">${escapeHtml(formatCount(rank))}</span>`;
+      }
+
       function valueClass(value, positiveIsGood = true) {
         const number = Number(value);
         if (!Number.isFinite(number) || number === 0) return '';
@@ -2404,9 +2395,9 @@
         const periods = item?.available_periods || [];
         const provisional = Object.values(item?.period_availability || {}).some((gate) => String(gate?.status || '').startsWith('provisional_'));
         const targetNotMet = item?.production_readiness?.status === 'target_not_met';
-        if (periods.length === 3 && provisional) return '日报/周报/月报可生成·待盲测';
-        if (targetNotMet && periods.length === 1) return `仅${reportLabels[periods[0]] || periods[0]}可生成·未达实盘门槛`;
-        if (targetNotMet && periods.length) return `${periods.map((period) => reportLabels[period] || period).join('、')}可生成·未达实盘门槛`;
+        if (periods.length === 3 && provisional) return '日报/周报/月报可生成·研究观察';
+        if (targetNotMet && periods.length === 1) return `仅${reportLabels[periods[0]] || periods[0]}可生成·观察中`;
+        if (targetNotMet && periods.length) return `${periods.map((period) => reportLabels[period] || period).join('、')}可生成·观察中`;
         if (periods.length === 3) return '日报/周报/月报可用';
         if (periods.length === 1) return `仅${reportLabels[periods[0]] || periods[0]}可用`;
         if (periods.length) return `${periods.map((period) => reportLabels[period] || period).join('、')}可用`;
@@ -2416,7 +2407,7 @@
       function ensureSelectedReportPeriodSupported() {
         const info = selectedAlgorithmInfo();
         if (algorithmPeriodGate(info, selectedReportPeriod).enabled) return;
-        const next = (info.available_periods || []).find((period) => commandByReport[period]);
+        const next = ['daily', 'weekly', 'monthly'].find((period) => commandByReport[period] && algorithmPeriodGate(info, period).enabled);
         if (next) selectedReportPeriod = next;
       }
 
@@ -2635,9 +2626,9 @@
         });
         const staleQuotes = danger.filter((item) => item.category === 'quote');
         if (staleQuotes.length) actions.push({
-          title: staleQuotes.some((item) => item.stale_after_latest_update) ? '行情源未返回最新数据' : '第一步：更新全部行情',
+          title: staleQuotes.some((item) => item.stale_after_latest_update) ? '行情源未返回最新数据' : '第一步：检查最新行情',
           detail: staleQuotes.map((item) => `${item.label}：${item.message}`).join('；'),
-          danger: true, button: '重新拉取', command: 'update_all_data',
+          danger: true, button: '重新检查', command: 'update_all_data',
         });
         danger.filter((item) => item.category === 'report').forEach((item) => {
           const period = item.key.replace('report_', '');
@@ -2647,11 +2638,17 @@
             danger: true, button: '前往生成', reportPeriod: period,
           });
         });
-        danger.filter((item) => item.category === 'model').forEach((item) => actions.push({
-          title: `重新验证${item.label}`,
-          detail: item.message,
-          danger: true, button: '进入训练页面', target: item.key === 'cycle_model' ? 'cycles' : 'algorithms',
-        }));
+        danger.filter((item) => item.category === 'model').forEach((item) => {
+          const isCycleModel = item.key === 'cycle_model';
+          actions.push({
+            title: `重新验证${item.label}`,
+            detail: item.message,
+            danger: true,
+            button: isCycleModel ? '进入周期实验室' : '查看推荐算法',
+            target: isCycleModel ? 'cycles' : 'algorithms',
+            revalidationKind: item.key === 'ml_model' ? 'ml' : isCycleModel ? 'cycle' : '',
+          });
+        });
 
         const portfolio = portfolioState.payload;
         if (portfolio) {
@@ -2677,10 +2674,20 @@
         headline.textContent = danger.length
           ? `今天有 ${danger.length} 项数据、报告或模型已过期：先处理红色项目，再执行组合。`
           : `数据、报告和模型时效正常；${portfolio ? `当前最终裁决为“${portfolio.conclusion || '等待裁决'}”。` : '正在读取今日组合裁决。'}`;
+        const mlRevalidationRunning = Boolean(
+          mlModelState.payload?.data_revalidation?.running || asyncOperationWatch.mlRevalidation?.armed
+        );
+        const cycleRevalidationRunning = Boolean(
+          cycleTrainingState.payload?.data_revalidation?.running || asyncOperationWatch.cycleRevalidation?.armed
+        );
         document.getElementById('todayActionCards').innerHTML = actions.map((item) => `
           <div class="today-action-card ${item.danger ? 'danger' : ''}">
             <div><div class="today-action-title">${escapeHtml(item.title)}</div><div class="today-action-detail">${escapeHtml(item.detail || '')}</div></div>
-            <div><button ${item.command ? `data-today-command="${escapeHtml(item.command)}"` : ''} ${item.target ? `data-today-target="${escapeHtml(item.target)}"` : ''} ${item.reportPeriod ? `data-today-report="${escapeHtml(item.reportPeriod)}"` : ''}>${escapeHtml(item.button || '查看')}</button></div>
+            <div class="today-action-buttons">
+              <button ${item.command ? `data-today-command="${escapeHtml(item.command)}"` : ''} ${item.target ? `data-today-target="${escapeHtml(item.target)}"` : ''} ${item.reportPeriod ? `data-today-report="${escapeHtml(item.reportPeriod)}"` : ''}>${escapeHtml(item.button || '查看')}</button>
+              ${item.revalidationKind === 'ml' ? `<button class="success" data-today-ml-revalidate title="补齐缺失增量后，使用本地完整历史数据，按全部模型、全部周期和最大样本上限重新训练并时序验证" ${mlRevalidationRunning ? 'disabled' : ''}>${mlRevalidationRunning ? '正在更新并验证' : '数据更新并重新验证'}</button>` : ''}
+              ${item.revalidationKind === 'cycle' ? `<button class="success" data-today-cycle-revalidate title="补齐缺失增量后，使用本地完整历史数据训练全部周期模型，并验证短中长周期、个股和 ETF" ${cycleRevalidationRunning ? 'disabled' : ''}>${cycleRevalidationRunning ? '正在更新并验证' : '数据更新并重新验证'}</button>` : ''}
+            </div>
           </div>`).join('');
         renderFreshness(freshness);
       }
@@ -2940,6 +2947,311 @@
         } finally {
           if (serial === portfolioValidationState.requestSerial) portfolioValidationState.loading = false;
         }
+      }
+
+      function renderPortfolioPnlCalendar(data) {
+        portfolioPnlCalendarState.payload = data;
+        portfolioPnlCalendarState.view = data.view || portfolioPnlCalendarState.view;
+        portfolioPnlCalendarState.anchor = data.anchor_date || portfolioPnlCalendarState.anchor;
+        portfolioPnlCalendarState.status = data.status || portfolioPnlCalendarState.status;
+        const selected = data.selected_period || {};
+        const summary = selected.summary || {};
+        const navigation = data.navigation || {};
+
+        document.querySelectorAll('[data-pnl-calendar-view]').forEach((button) => {
+          const active = button.dataset.pnlCalendarView === portfolioPnlCalendarState.view;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        document.getElementById('portfolioPnlCalendarNavigationTitle').textContent = navigation.title || '-';
+        const previousButton = document.getElementById('portfolioPnlCalendarPrevBtn');
+        const nextButton = document.getElementById('portfolioPnlCalendarNextBtn');
+        previousButton.textContent = navigation.previous_label || '上一段';
+        nextButton.textContent = navigation.next_label || '下一段';
+        previousButton.dataset.pnlCalendarAnchor = navigation.previous_anchor || '';
+        nextButton.dataset.pnlCalendarAnchor = navigation.next_anchor || '';
+        document.getElementById('portfolioPnlCalendarTodayBtn').dataset.pnlCalendarAnchor = navigation.today_anchor || '';
+
+        document.getElementById('portfolioPnlCalendarStats').innerHTML = [
+          { label: '当前时期', value: selected.label || '-' },
+          { label: `合计组合盈亏（${data.status_label || '全部'}）`, value: formatPct(summary.total_contribution_pct, 2, true), className: valueClass(summary.total_contribution_pct) },
+          { label: '已实现盈亏', value: formatPct(summary.realized_contribution_pct, 2, true), className: valueClass(summary.realized_contribution_pct) },
+          { label: '当前持仓浮盈亏', value: formatPct(summary.unrealized_contribution_pct, 2, true), className: valueClass(summary.unrealized_contribution_pct) },
+          { label: '已卖出 / 持仓中', value: `${formatCount(summary.completed_count || 0)} / ${formatCount(summary.open_count || 0)} 笔` },
+          { label: '平均单笔收益率', value: formatPct(summary.average_trade_return_pct, 2, true), className: valueClass(summary.average_trade_return_pct) },
+        ].map((item) => `<div class="stat"><div class="stat-label">${escapeHtml(item.label)}</div><div class="stat-value small ${escapeHtml(item.className || '')}">${escapeHtml(item.value)}</div></div>`).join('');
+
+        const weekdays = document.getElementById('portfolioPnlCalendarWeekdays');
+        weekdays.hidden = portfolioPnlCalendarState.view !== 'daily';
+        const grid = document.getElementById('portfolioPnlCalendarGrid');
+        grid.className = `pnl-calendar-grid view-${portfolioPnlCalendarState.view}`;
+        const periods = data.periods || [];
+        grid.innerHTML = periods.length ? periods.map((period) => {
+          const periodSummary = period.summary || {};
+          const pnl = periodSummary.total_contribution_pct;
+          const pnlNumber = Number(pnl);
+          const pnlClass = Number.isFinite(pnlNumber) && pnlNumber !== 0 ? (pnlNumber > 0 ? ' profit' : ' loss') : '';
+          const selectedClass = period.is_selected ? ' selected' : '';
+          const outsideClass = period.outside_primary_range ? ' outside' : '';
+          const rangeText = portfolioPnlCalendarState.view === 'daily'
+            ? ''
+            : `<span class="pnl-calendar-meta">${escapeHtml(period.start_date || '')} 至 ${escapeHtml(period.end_date || '')}</span>`;
+          const detailText = Number(periodSummary.trade_count || 0) > 0 ? '查看详情' : '无交易';
+          return `<button type="button" class="pnl-calendar-cell${pnlClass}${selectedClass}${outsideClass}" data-pnl-period-anchor="${escapeHtml(period.start_date || '')}" aria-label="查看${escapeHtml(period.label || '')}明细">
+            <span class="pnl-calendar-cell-head"><span class="pnl-calendar-cell-label">${escapeHtml(period.short_label || period.label || '-')}</span>${period.is_today ? '<span class="pnl-calendar-today">今天</span>' : ''}</span>
+            ${rangeText}
+            <span class="pnl-calendar-return ${escapeHtml(valueClass(pnl))}">${escapeHtml(formatPct(pnl, 2, true))}</span>
+            <span class="pnl-calendar-meta">${formatCount(periodSummary.trade_count || 0)} 笔 · 已卖 ${formatCount(periodSummary.completed_count || 0)} · 持仓 ${formatCount(periodSummary.open_count || 0)}</span>
+            <span class="pnl-calendar-detail-link">${detailText}</span>
+          </button>`;
+        }).join('') : '<div class="pnl-calendar-empty">当前视图暂无可显示时期。</div>';
+
+        const statusCounts = selected.status_counts || {};
+        const statusLabels = { all: '全部', open: '持仓中', evaluated: '已卖出' };
+        document.querySelectorAll('[data-pnl-calendar-status]').forEach((button) => {
+          const key = button.dataset.pnlCalendarStatus;
+          const active = key === portfolioPnlCalendarState.status;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-selected', active ? 'true' : 'false');
+          button.textContent = `${statusLabels[key] || key}（${formatCount(statusCounts[key] || 0)}）`;
+        });
+
+        const details = data.details || [];
+        document.getElementById('portfolioPnlCalendarDetailsTitle').textContent = `${selected.label || '当前时期'}交易明细`;
+        document.getElementById('portfolioPnlCalendarDetailsStatus').textContent = `当前筛选：${data.status_label || '全部'}，显示 ${formatCount(details.length)} 笔。点击股票名称可继续查看 K 线成交详情。`;
+        renderTable(document.getElementById('portfolioPnlCalendarDetails'), details, [
+          { key: 'symbol', label: '股票 / ETF', className: 'nowrap code', render: (value, row) => `<button type="button" class="trade-detail-link" data-pnl-trade-id="${escapeHtml(row.trade_id)}">${escapeHtml(`${value || '-'} ${row.name || ''}`.trim())}</button>` },
+          { key: 'status_label', label: '状态', className: 'nowrap' },
+          { key: 'return_pct', label: '盈利率', format: (value, row) => `${row.return_label || '收益率'} ${formatPct(value, 2, true)}`, className: (row) => `nowrap ${valueClass(row.return_pct)}` },
+          { key: 'portfolio_contribution_pct', label: '组合盈亏贡献', format: (value) => formatPct(value, 2, true), className: (row) => `nowrap ${valueClass(row.portfolio_contribution_pct)}` },
+          { key: 'actual_entry_date', label: '买入价格 / 时间', className: 'nowrap', format: (value, row) => value ? `¥${formatNumber(row.actual_entry_price, 3)} / ${value}` : '-' },
+          { key: 'actual_exit_date', label: '卖出价格 / 时间', className: 'nowrap', format: (value, row) => value ? `¥${formatNumber(row.actual_exit_price, 3)} / ${value}` : '尚未卖出' },
+          { key: 'mark_date', label: '当前价格 / 标记时间', className: 'nowrap', format: (value, row) => row.status === 'open' && value ? `¥${formatNumber(row.mark_price, 3)} / ${value}` : '-' },
+          { key: 'target_weight_pct', label: '目标仓位', className: 'nowrap', format: (value) => formatPct(Number(value || 0) * 100, 2) },
+          { key: 'algorithm_label', label: '裁决算法', className: 'nowrap', format: (value, row) => value || row.algorithm_key || '-' },
+        ]);
+
+        const method = data.methodology || {};
+        document.getElementById('portfolioPnlCalendarMethodology').textContent = `${method.realized || ''} ${method.unrealized || ''} ${method.contribution || ''} ${method.time_precision || ''} ${method.amount || ''}`.trim();
+        document.getElementById('portfolioPnlCalendarStatus').textContent = `行情截至 ${data.data_through || '暂无'} · 最近模拟成交更新 ${data.updated_at || '暂无'} · 当前为${data.view_label || ''}视图。`;
+      }
+
+      async function loadPortfolioPnlCalendar(options = {}) {
+        if (options.view !== undefined) portfolioPnlCalendarState.view = options.view || 'daily';
+        if (options.anchor !== undefined) portfolioPnlCalendarState.anchor = options.anchor || '';
+        if (options.status !== undefined) portfolioPnlCalendarState.status = options.status || 'all';
+        const serial = ++portfolioPnlCalendarState.requestSerial;
+        portfolioPnlCalendarState.loading = true;
+        document.getElementById('portfolioPnlCalendarStatus').textContent = '正在按当前周期汇总模拟成交盈亏。';
+        document.getElementById('portfolioPnlCalendarRefreshBtn').disabled = true;
+        try {
+          const query = new URLSearchParams({
+            view: portfolioPnlCalendarState.view,
+            anchor: portfolioPnlCalendarState.anchor,
+            status: portfolioPnlCalendarState.status,
+          });
+          const data = await api(`/api/portfolio-validation/pnl-calendar?${query.toString()}`);
+          if (serial === portfolioPnlCalendarState.requestSerial) renderPortfolioPnlCalendar(data);
+          return data;
+        } catch (error) {
+          if (serial === portfolioPnlCalendarState.requestSerial) {
+            document.getElementById('portfolioPnlCalendarStatus').textContent = `盈亏日历读取失败：${String(error)}`;
+            document.getElementById('portfolioPnlCalendarGrid').innerHTML = '<div class="pnl-calendar-empty">暂时无法读取盈亏日历。</div>';
+            document.getElementById('portfolioPnlCalendarDetails').innerHTML = '<tbody><tr><td class="muted">暂时无法读取交易明细。</td></tr></tbody>';
+          }
+          throw error;
+        } finally {
+          if (serial === portfolioPnlCalendarState.requestSerial) {
+            portfolioPnlCalendarState.loading = false;
+            document.getElementById('portfolioPnlCalendarRefreshBtn').disabled = false;
+          }
+        }
+      }
+
+      async function openPortfolioPnlCalendar() {
+        document.getElementById('portfolioPnlCalendarModal').classList.add('open');
+        return loadPortfolioPnlCalendar();
+      }
+
+      function renderPortfolioProfitRanking(data) {
+        portfolioProfitRankingState.payload = data;
+        const summary = data.summary || {};
+        document.getElementById('portfolioProfitRankingStats').innerHTML = [
+          { label: '已卖出交易', value: `${formatCount(summary.completed_count || 0)} 笔` },
+          { label: '盈利 / 亏损', value: `${formatCount(summary.profitable_count || 0)} / ${formatCount(summary.losing_count || 0)}` },
+          { label: '盈利成功率', value: formatPct(summary.win_rate_pct, 2) },
+          { label: '最高净收益', value: formatPct(summary.best_return_pct, 2, true), className: valueClass(summary.best_return_pct) },
+          { label: '最低净收益', value: formatPct(summary.worst_return_pct, 2, true), className: valueClass(summary.worst_return_pct) },
+          { label: '累计组合收益贡献', value: formatPct(summary.total_portfolio_contribution_pct, 2, true), className: valueClass(summary.total_portfolio_contribution_pct) },
+        ].map((item) => `<div class="stat"><div class="stat-label">${escapeHtml(item.label)}</div><div class="stat-value small ${escapeHtml(item.className || '')}">${escapeHtml(item.value)}</div></div>`).join('');
+
+        const algorithmSelect = document.getElementById('portfolioProfitRankingAlgorithm');
+        const selectedAlgorithm = portfolioProfitRankingState.algorithm;
+        algorithmSelect.innerHTML = `<option value="">全部算法</option>${(data.filter_options?.algorithms || []).map((row) => `<option value="${escapeHtml(row.algorithm_key)}">${escapeHtml(row.algorithm_label || row.algorithm_key)}（${formatCount(row.completed_count || 0)} 笔）</option>`).join('')}`;
+        algorithmSelect.value = selectedAlgorithm;
+        document.getElementById('portfolioProfitRankingAssetType').value = portfolioProfitRankingState.assetType;
+
+        const rows = data.rows || [];
+        renderTable(document.getElementById('portfolioProfitRankingTable'), rows, [
+          { key: 'rank', label: '排名', render: (value) => renderRankingBadge(value), className: 'nowrap' },
+          { key: 'symbol', label: '股票 / ETF', className: 'nowrap code', render: (value, row) => `<button type="button" class="trade-detail-link" data-profit-trade-id="${escapeHtml(row.trade_id)}">${escapeHtml(`${value || '-'} ${row.name || ''}`.trim())}</button>` },
+          { key: 'net_return_pct', label: '净收益率', format: (value) => formatPct(value, 2, true), className: (row) => `nowrap ${valueClass(row.net_return_pct)}` },
+          { key: 'portfolio_contribution_pct', label: '组合收益贡献', format: (value) => formatPct(value, 2, true), className: (row) => `nowrap ${valueClass(row.portfolio_contribution_pct)}` },
+          { key: 'target_weight_pct', label: '目标仓位', format: (value) => formatPct(Number(value || 0) * 100, 2), className: 'nowrap' },
+          { key: 'actual_entry_date', label: '实际买入', className: 'nowrap', format: (value, row) => value ? `${value} / ¥${formatNumber(row.actual_entry_price, 3)}` : '-' },
+          { key: 'actual_exit_date', label: '实际卖出', className: 'nowrap', format: (value, row) => value ? `${value} / ¥${formatNumber(row.actual_exit_price, 3)}` : '-' },
+          { key: 'holding_trade_days', label: '持仓天数', format: (value) => value == null ? '-' : `${formatCount(value)} 天`, className: 'nowrap' },
+          { key: 'algorithm_label', label: '裁决算法', format: (value, row) => value || row.algorithm_key || '-', className: 'nowrap' },
+          { key: 'asset_type_label', label: '类型', className: 'nowrap' },
+          { key: 'industry', label: '行业 / 类别', format: (value) => value || '未分类', className: 'nowrap' },
+          { key: 'exit_reason_label', label: '卖出原因', format: (value) => value || '-', className: 'nowrap' },
+        ]);
+        const method = data.methodology || {};
+        document.getElementById('portfolioProfitRankingNote').textContent = `${method.ranking || ''} ${method.trade_cycle || ''} ${method.contribution || ''} ${method.amount || ''}`;
+        document.getElementById('portfolioProfitRankingStatus').textContent = `行情截至 ${data.data_through || '暂无'} · 最近模拟成交更新 ${data.updated_at || '暂无'} · 当前显示 ${formatCount(rows.length)} 笔；每次打开都会读取最新结果。`;
+      }
+
+      async function loadPortfolioProfitRanking() {
+        const serial = ++portfolioProfitRankingState.requestSerial;
+        portfolioProfitRankingState.loading = true;
+        document.getElementById('portfolioProfitRankingStatus').textContent = '正在读取全部已卖出的模拟交易并按净收益率排序。';
+        document.getElementById('portfolioProfitRankingRefreshBtn').disabled = true;
+        try {
+          const query = new URLSearchParams({
+            algorithm: portfolioProfitRankingState.algorithm,
+            asset_type: portfolioProfitRankingState.assetType,
+          });
+          const data = await api(`/api/portfolio-validation/profit-ranking?${query.toString()}`);
+          if (serial === portfolioProfitRankingState.requestSerial) renderPortfolioProfitRanking(data);
+          return data;
+        } catch (error) {
+          if (serial === portfolioProfitRankingState.requestSerial) {
+            document.getElementById('portfolioProfitRankingStatus').textContent = `排行榜读取失败：${String(error)}`;
+            document.getElementById('portfolioProfitRankingTable').innerHTML = '<tbody><tr><td class="muted">暂时无法读取盈利排行榜。</td></tr></tbody>';
+          }
+          throw error;
+        } finally {
+          if (serial === portfolioProfitRankingState.requestSerial) {
+            portfolioProfitRankingState.loading = false;
+            document.getElementById('portfolioProfitRankingRefreshBtn').disabled = false;
+          }
+        }
+      }
+
+      async function openPortfolioProfitRanking() {
+        document.getElementById('portfolioProfitRankingModal').classList.add('open');
+        return loadPortfolioProfitRanking();
+      }
+
+      function renderIndustryVolumeRanking(data) {
+        industryVolumeRankingState.payload = data;
+        const coverage = data.coverage || {};
+        const daily = data.daily || {};
+        const weekly = data.weekly || {};
+        const volumeUnitNote = data.methodology?.volume_unit || '';
+        document.getElementById('industryVolumeRankingStats').innerHTML = [
+          { label: '最新交易日', value: daily.date || '-' },
+          { label: '今日市场成交量', value: formatChineseScale(daily.market_volume, '手') },
+          { label: '今日市场成交额', value: formatMarketAmount(daily.market_amount) },
+          { label: `本周累计（${formatCount(weekly.current_session_count || 0)} 个交易日）`, value: formatChineseScale(weekly.market_volume, '手') },
+          { label: '行业分类覆盖', value: `${formatPct(coverage.classification_coverage_pct, 2)} · ${formatCount(coverage.classified_stock_count || 0)} 只` },
+          { label: '未分类（不参与排名）', value: `${formatCount(coverage.unclassified_stock_count || 0)} 只 · 今日量占 ${formatPct(coverage.latest_unclassified_volume_share_pct, 2)}` },
+        ].map((item) => `<div class="stat"><div class="stat-label">${escapeHtml(item.label)}</div><div class="stat-value small">${escapeHtml(item.value)}</div></div>`).join('');
+
+        document.querySelectorAll('[data-industry-volume-view]').forEach((button) => {
+          const active = button.dataset.industryVolumeView === industryVolumeRankingState.view;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+
+        const table = document.getElementById('industryVolumeRankingTable');
+        const note = document.getElementById('industryVolumeRankingNote');
+        if (industryVolumeRankingState.view === 'daily') {
+          renderTable(table, daily.rows || [], [
+            { key: 'rank', label: '今日排名', render: (value) => renderRankingBadge(value), className: 'nowrap' },
+            { key: 'industry', label: '行业', className: 'nowrap' },
+            { key: 'volume', label: '今日成交量', format: (value) => formatChineseScale(value, '手'), className: 'nowrap' },
+            { key: 'amount', label: '今日成交额', format: (value) => formatMarketAmount(value), className: 'nowrap' },
+            { key: 'market_share_pct', label: '市场量占比', format: (value) => formatPct(value, 2), className: 'nowrap' },
+            { key: 'stock_count', label: '有行情股票', format: (value) => `${formatCount(value)} 只`, className: 'nowrap' },
+            { key: 'previous_volume', label: `${daily.previous_date || '上一交易日'}成交量`, format: (value) => formatChineseScale(value, '手'), className: 'nowrap' },
+            { key: 'volume_change_pct', label: '较上一日', format: (value) => formatPct(value, 2, true), className: (row) => `nowrap ${valueClass(row.volume_change_pct)}` },
+            { key: 'rank_change', label: '名次变化', format: (value) => formatRankChange(value), className: (row) => `nowrap ${valueClass(row.rank_change)}` },
+          ]);
+          note.textContent = `今日榜统计 ${daily.date || '最新交易日'}，与 ${daily.previous_date || '上一交易日'} 对比。${data.methodology?.unclassified || ''} ${volumeUnitNote}`.trim();
+        } else if (industryVolumeRankingState.view === 'weekly') {
+          renderTable(table, weekly.rows || [], [
+            { key: 'rank', label: '本周排名', render: (value) => renderRankingBadge(value), className: 'nowrap' },
+            { key: 'industry', label: '行业', className: 'nowrap' },
+            { key: 'volume', label: '本周累计成交量', format: (value) => formatChineseScale(value, '手'), className: 'nowrap' },
+            { key: 'amount', label: '本周累计成交额', format: (value) => formatMarketAmount(value), className: 'nowrap' },
+            { key: 'market_share_pct', label: '本周市场量占比', format: (value) => formatPct(value, 2), className: 'nowrap' },
+            { key: 'stock_count', label: '有行情股票', format: (value) => `${formatCount(value)} 只`, className: 'nowrap' },
+            { key: 'previous_volume', label: '上周同期成交量', format: (value) => formatChineseScale(value, '手'), className: 'nowrap' },
+            { key: 'volume_change_pct', label: '较上周同期', format: (value) => formatPct(value, 2, true), className: (row) => `nowrap ${valueClass(row.volume_change_pct)}` },
+            { key: 'rank_change', label: '名次变化', format: (value) => formatRankChange(value), className: (row) => `nowrap ${valueClass(row.rank_change)}` },
+          ]);
+          note.textContent = `本周榜累计 ${weekly.start_date || '-'} 至 ${weekly.end_date || '-'} 的 ${formatCount(weekly.current_session_count || 0)} 个交易日；只与 ${weekly.previous_start_date || '-'} 至 ${weekly.previous_end_date || '-'} 的相同交易进度比较。${data.methodology?.weekly_comparison || ''} ${volumeUnitNote}`.trim();
+        } else {
+          const rows = data.comparison?.rows || [];
+          renderTable(table, rows, [
+            { key: 'comparison_rank', label: '升温序', render: (value) => renderRankingBadge(value), className: 'nowrap' },
+            { key: 'trend', label: '当前节奏', className: 'nowrap', render: (value) => `<span class="ranking-trend ${value === '今日升温' ? 'hot' : value === '今日降温' ? 'cold' : ''}">${escapeHtml(value || '-')}</span>` },
+            { key: 'industry', label: '行业', className: 'nowrap' },
+            { key: 'daily_rank', label: '今日排名', format: (value) => value == null ? '-' : `第 ${formatCount(value)}`, className: 'nowrap' },
+            { key: 'weekly_rank', label: '本周排名', format: (value) => value == null ? '-' : `第 ${formatCount(value)}`, className: 'nowrap' },
+            { key: 'daily_vs_weekly_rank', label: '今日较周榜', format: (value) => formatRankChange(value), className: (row) => `nowrap ${valueClass(row.daily_vs_weekly_rank)}` },
+            { key: 'daily_volume', label: '今日成交量', format: (value) => formatChineseScale(value, '手'), className: 'nowrap' },
+            { key: 'weekly_daily_average_volume', label: '本周日均成交量', format: (value) => formatChineseScale(value, '手'), className: 'nowrap' },
+            { key: 'today_vs_weekly_average_pct', label: '今日较本周日均', format: (value) => formatPct(value, 2, true), className: (row) => `nowrap ${valueClass(row.today_vs_weekly_average_pct)}` },
+            { key: 'daily_market_share_pct', label: '今日市场量占比', format: (value) => formatPct(value, 2), className: 'nowrap' },
+            { key: 'weekly_market_share_pct', label: '本周市场量占比', format: (value) => formatPct(value, 2), className: 'nowrap' },
+          ]);
+          note.textContent = `${data.comparison?.explanation || '默认优先查看今日相对本周的升降温。'} ${data.methodology?.unclassified || ''} ${volumeUnitNote}`.trim();
+        }
+        document.getElementById('industryVolumeRankingStatus').textContent = `行情截至 ${data.data_through || '暂无'} · 榜单计算 ${data.generated_at || '-'}${data.database_updated_at ? ` · 数据库更新 ${data.database_updated_at}` : ''}。${data.automation || ''}`;
+      }
+
+      function setIndustryVolumeRankingView(view) {
+        if (!['comparison', 'daily', 'weekly'].includes(view)) return;
+        industryVolumeRankingState.view = view;
+        if (industryVolumeRankingState.payload) renderIndustryVolumeRanking(industryVolumeRankingState.payload);
+      }
+
+      async function loadIndustryVolumeRanking() {
+        const serial = ++industryVolumeRankingState.requestSerial;
+        industryVolumeRankingState.loading = true;
+        document.getElementById('industryVolumeRankingStatus').textContent = '正在汇总最新交易日和本周的行业成交量。';
+        document.getElementById('industryVolumeRankingRefreshBtn').disabled = true;
+        try {
+          const data = await api('/api/industry-volume-ranking');
+          if (serial === industryVolumeRankingState.requestSerial) renderIndustryVolumeRanking(data);
+          return data;
+        } catch (error) {
+          if (serial === industryVolumeRankingState.requestSerial) {
+            document.getElementById('industryVolumeRankingStatus').textContent = `排行榜读取失败：${String(error)}`;
+            document.getElementById('industryVolumeRankingTable').innerHTML = '<tbody><tr><td class="muted">暂时无法读取行业成交量排行榜。</td></tr></tbody>';
+          }
+          throw error;
+        } finally {
+          if (serial === industryVolumeRankingState.requestSerial) {
+            industryVolumeRankingState.loading = false;
+            document.getElementById('industryVolumeRankingRefreshBtn').disabled = false;
+          }
+        }
+      }
+
+      async function openIndustryVolumeRanking() {
+        document.getElementById('industryVolumeRankingModal').classList.add('open');
+        return loadIndustryVolumeRanking();
+      }
+
+      async function refreshOpenRankingModals() {
+        const refreshes = [];
+        if (document.getElementById('portfolioPnlCalendarModal').classList.contains('open')) refreshes.push(loadPortfolioPnlCalendar());
+        if (document.getElementById('portfolioProfitRankingModal').classList.contains('open')) refreshes.push(loadPortfolioProfitRanking());
+        if (document.getElementById('industryVolumeRankingModal').classList.contains('open')) refreshes.push(loadIndustryVolumeRanking());
+        if (refreshes.length) await Promise.all(refreshes);
       }
 
       function renderPortfolioTradeChart(candles, markers = {}) {
@@ -3299,7 +3611,7 @@
         if (!run) {
           document.getElementById(viewer.summaryId).innerHTML = '';
           const emptyMessage = viewerKey === 'algorithm'
-            ? '当前实验暂无结构化推荐数据。'
+            ? '当前生成记录暂无结构化推荐数据。'
             : '当前报告组合暂无结构化推荐数据，请先生成对应报告。';
           table.innerHTML = `<tr><td class="muted">${emptyMessage}</td></tr>`;
           document.getElementById(viewer.pagerId).innerHTML = '';
@@ -3357,7 +3669,7 @@
           { key: 'buy_window', label: '买入日期区间', value: (row) => `${row.buy_start || '-'} ~ ${row.buy_end || '-'}`, className: 'nowrap' },
           { key: 'sell_window', label: '卖出日期区间', value: (row) => `${row.sell_start || '-'} ~ ${row.sell_end || '-'}`, className: 'nowrap' },
           { key: 'valid_until', label: '有效期至', value: (row) => row.valid_until || '-', className: 'nowrap' },
-          { key: 'outcome_label', label: '回测状态', value: (row) => row.outcome_label || '-', className: 'nowrap' },
+          { key: 'outcome_label', label: '验证状态', value: (row) => row.outcome_label || '-', className: 'nowrap' },
           { key: 'display_return_pct', label: '真实收益/浮盈亏', value: (row) => formatPct(row.display_return_pct), className: (row) => `nowrap ${valueClass(row.display_return_pct)}` },
           { key: 'reason', label: '推荐理由', value: (row) => row.reason || '-', html: (row) => renderReportReasonCell(row.reason), className: 'report-reason-cell' },
         ];
@@ -3415,12 +3727,12 @@
           if (!state.runId) {
             state.run = null;
             state.rows = [];
-            document.getElementById(viewer.statusId).textContent = '尚未选择实验记录。';
+            document.getElementById(viewer.statusId).textContent = '尚未选择生成记录。';
             renderReportDataTable(viewerKey);
             return null;
           }
           endpoint = `/api/report-data?run_id=${encodeURIComponent(state.runId)}`;
-          document.getElementById(viewer.statusId).textContent = '正在实时同步并加载本次实验的表格数据';
+          document.getElementById(viewer.statusId).textContent = '正在实时同步并加载本次生成的表格数据';
         } else {
           const scope = selectedScope();
           const algorithm = selectedAlgorithm();
@@ -3439,7 +3751,7 @@
             const emptyHint = state.rows.length ? '' : ' · 本批次生成成功，但策略筛选结果为 0 条';
             document.getElementById(viewer.statusId).textContent = `数据批次：${run.report_date || '-'} · 生成时间 ${run.created_at || '-'} · ${run.period_label || ''} · ${run.scope_label || ''} · ${run.algorithm_label || run.algorithm_key} v${run.algorithm_version || '-'}${emptyHint}${reportSyncStatus(data)}`;
           } else {
-            document.getElementById(viewer.statusId).textContent = `${viewerKey === 'algorithm' ? '当前实验' : '当前周期、市场范围和算法组合'}还没有结构化报告数据。${reportSyncStatus(data)}`;
+            document.getElementById(viewer.statusId).textContent = `${viewerKey === 'algorithm' ? '当前生成记录' : '当前周期、市场范围和算法组合'}还没有结构化报告数据。${reportSyncStatus(data)}`;
           }
           renderReportDataTable(viewerKey);
           return data;
@@ -3643,7 +3955,7 @@
             <thead><tr><th>代码</th><th>名称</th><th>最新价</th><th>涨跌幅</th><th>市值 / 规模</th><th>成交额</th><th>匹配来源</th><th>名单状态</th><th>操作</th></tr></thead>
             <tbody>${body}</tbody>
           </table>
-          <div class="pool-result-note">加入后会立即刷新上方统计和下方名单；历史日线将在下一次“更新历史缓存”或“一键更新全部数据”时更新。</div>
+          <div class="pool-result-note">加入后会立即刷新上方统计和下方名单；历史日线将在下一次“检查历史增量”或“检查并更新增量数据”时按缺口补齐。</div>
         `;
       }
 
@@ -3776,10 +4088,78 @@
         renderReportGenerationSelection();
       }
 
+      function algorithmSourceDescription(item) {
+        const parameters = item?.parameters || {};
+        if (parameters.cycle_required) return '信号来源：周期顶底模型；训练、排名和扫描统一放在“周期顶底实验室”。';
+        if (parameters.ml_required) return '信号来源：当前活动机器学习模型；模型过期时从“数据概况 → 今天应该做什么”更新数据并重新验证。';
+        if (item?.key === 'multi_timeframe_rotation') return '信号来源：月度核心池、周度轮动排名和日度执行触发，最终仍由今日组合统一裁决。';
+        if (item?.key === 'balanced') return '信号来源：当前规则基线，并在模型可用时叠加已通过质量门槛的有效模型。';
+        return '信号来源：当前策略参数与本地已就绪数据。';
+      }
+
+      function renderCurrentAlgorithms() {
+        const container = document.getElementById('currentAlgorithmCards');
+        if (!container) return;
+        const algorithms = algorithmState.algorithms || [];
+        if (!algorithms.length) {
+          container.innerHTML = '<div class="muted">当前没有可选择的推荐算法。</div>';
+          document.getElementById('currentAlgorithmsStatus').textContent = '当前算法目录为空，请先检查参数配置和模型文件。';
+          return;
+        }
+        const selectedKey = selectedAlgorithm();
+        const readyCount = algorithms.filter((item) => item.production_ready).length;
+        const availablePeriodCount = algorithms.reduce((sum, item) => sum + ['daily', 'weekly', 'monthly'].filter((period) => algorithmPeriodGate(item, period).enabled).length, 0);
+        document.getElementById('currentAlgorithmsStatus').textContent =
+          `当前共 ${formatCount(algorithms.length)} 个算法，${formatCount(readyCount)} 个已达到当前生产可用状态，共开放 ${formatCount(availablePeriodCount)} 个算法周期组合。`;
+        container.innerHTML = algorithms.map((item) => {
+          const selected = item.key === selectedKey;
+          const unavailableReasons = [];
+          const periods = ['daily', 'weekly', 'monthly'].map((period) => {
+            const gate = algorithmPeriodGate(item, period);
+            if (!gate.enabled) unavailableReasons.push(`${reportLabels[period] || period}：${gate.reason || '当前模型或质量门槛未就绪'}`);
+            return `<div class="algorithm-period ${gate.enabled ? 'available' : 'unavailable'}" title="${escapeHtml(gate.reason || '')}">
+              <strong>${escapeHtml(reportLabels[period] || period)}</strong>
+              <span>${gate.enabled ? '可生成' : '不可用'}</span>
+            </div>`;
+          }).join('');
+          return `<article class="algorithm-catalog-card ${selected ? 'selected' : ''}">
+            <div class="algorithm-catalog-head">
+              <div>
+                <div class="algorithm-catalog-title">${escapeHtml(item.label || item.key)}</div>
+                <div class="algorithm-catalog-version">版本 ${escapeHtml(item.version || '-')} · ${escapeHtml(item.key || '-')}</div>
+              </div>
+              <div class="algorithm-catalog-badges">
+                ${item.key === algorithmState.default ? '<span class="algorithm-badge default">默认算法</span>' : ''}
+                <span class="algorithm-badge ${item.production_ready ? 'ready' : 'research'}">${item.production_ready ? '当前可用' : '研究观察'}</span>
+              </div>
+            </div>
+            <div class="algorithm-catalog-description">${escapeHtml(item.description || '使用当前策略参数生成推荐。')}</div>
+            <div class="algorithm-periods">${periods}</div>
+            <div class="algorithm-catalog-source">${escapeHtml(algorithmSourceDescription(item))}</div>
+            ${unavailableReasons.length ? `<div class="algorithm-availability-note">${escapeHtml(unavailableReasons.join('；'))}</div>` : ''}
+            <button class="algorithm-select-button ${selected ? '' : 'primary'}" data-current-algorithm="${escapeHtml(item.key)}" ${selected ? 'disabled' : ''}>${selected ? '已在顶部选中' : '选用此算法'}</button>
+          </article>`;
+        }).join('');
+      }
+
+      function applySelectedAlgorithm(key, options = {}) {
+        const item = algorithmState.algorithms.find((row) => row.key === key);
+        if (!item) return false;
+        document.getElementById('algorithmSelect').value = key;
+        document.getElementById('reportViewAlgorithm').value = key;
+        document.getElementById('portfolioAlgorithm').value = key;
+        ensureSelectedReportPeriodSupported();
+        renderAlgorithmHint();
+        renderReportGenerationSelection();
+        syncReportPanelControls();
+        renderCurrentAlgorithms();
+        if (options.refreshReport !== false) loadReport(currentReport).catch(() => {});
+        if (options.scrollToCommand) document.getElementById('commandPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return true;
+      }
+
       async function loadAlgorithms(options = {}) {
         const previous = selectedAlgorithm();
-        const historicalSelect = document.getElementById('historicalAlgorithms');
-        const previousHistorical = historicalSelect ? [...historicalSelect.selectedOptions].map((option) => option.value) : [];
         const data = await api('/api/algorithms');
         algorithmState.default = data.default || 'balanced';
         algorithmState.algorithms = data.algorithms || [];
@@ -3791,13 +4171,6 @@
         select.innerHTML = optionsHtml;
         reportSelect.innerHTML = optionsHtml;
         portfolioSelect.innerHTML = optionsHtml;
-        if (historicalSelect) {
-          historicalSelect.innerHTML = algorithmState.algorithms.filter((item) => !item.parameters?.ml_required).map((item) => {
-            const selected = !previousHistorical.length || previousHistorical.includes(item.key);
-            return `<option value="${escapeHtml(item.key)}" ${selected ? 'selected' : ''}>${escapeHtml(item.label)} (${escapeHtml(item.key)})</option>`;
-          }).join('');
-          refreshMultiSelect('historicalAlgorithms');
-        }
         const next = algorithmState.algorithms.some((item) => item.key === previous) ? previous : algorithmState.default;
         select.value = next;
         reportSelect.value = next;
@@ -3805,6 +4178,7 @@
         ensureSelectedReportPeriodSupported();
         renderAlgorithmHint();
         renderReportGenerationSelection();
+        renderCurrentAlgorithms();
         if (options.refreshReport) loadReport(currentReport);
         return data;
       }
@@ -4013,18 +4387,12 @@
           const algorithmLabel = `${row.algorithm_label || row.algorithm_key || '-'} v${row.algorithm_version || '-'}`;
           const reportName = row.report_name || (row.report_exists ? 'Markdown 报告' : '文件不存在');
           const reportPath = row.report_path || '-';
-          const metricClass = Number(row.avg_return_pct) > 0 ? 'positive-text' : Number(row.avg_return_pct) < 0 ? 'negative-text' : '';
           return `
             <tr>
               <td class="nowrap">${escapeHtml(row.created_at || '-')}</td>
               <td class="nowrap">${escapeHtml(reportLabel)}</td>
               <td class="nowrap">${escapeHtml(algorithmLabel)}</td>
               <td class="nowrap">候选 ${formatCount(row.base_candidate_count)}<br>推荐 ${formatCount(row.recommendation_count)}</td>
-              <td class="algorithm-metrics">
-                <span class="${escapeHtml(metricClass)}">${escapeHtml(row.backtest_status || '待回测')} · 平均 ${escapeHtml(formatPct(row.avg_return_pct, 2, true))}</span><br>
-                完成 ${formatCount(row.evaluated_count)} · 持仓 ${formatCount(row.open_count)} · 等待 ${formatCount(row.pending_count)} · 未成交 ${formatCount(row.not_filled_count)}<br>
-                胜率 ${escapeHtml(formatPct(row.win_rate, 2))}
-              </td>
               <td class="code nowrap">${escapeHtml(row.config_hash_short || '-')}</td>
               <td class="algorithm-file">
                 <div>${escapeHtml(reportName)}</div>
@@ -4038,11 +4406,11 @@
               </td>
             </tr>
           `;
-        }).join('') : '<tr><td colspan="8" class="muted">还没有算法实验记录，生成任意报告后会自动出现。</td></tr>';
+        }).join('') : '<tr><td colspan="7" class="muted">还没有报告生成记录，生成任意报告后会自动出现。</td></tr>';
         document.getElementById('algorithmRunsTable').innerHTML = `
           <thead><tr>
-            <th>运行时间</th><th>报告/范围</th><th>算法</th><th>候选/推荐</th>
-            <th>真实收益与进度</th><th>参数哈希</th><th>报告文件</th><th>操作</th>
+            <th>生成时间</th><th>报告/范围</th><th>算法</th><th>候选/推荐</th>
+            <th>参数版本</th><th>报告文件</th><th>操作</th>
           </tr></thead><tbody>${body}</tbody>
         `;
       }
@@ -4062,14 +4430,14 @@
           <button data-algorithm-page="${current - 1}" ${current <= 1 ? 'disabled' : ''}>上一页</button>
           ${pageButtons}
           <button data-algorithm-page="${current + 1}" ${current >= totalPages ? 'disabled' : ''}>下一页</button>
-          <span class="pager-info">第 ${formatCount(current)} / ${formatCount(totalPages)} 页，共 ${formatCount(algorithmRunsState.total)} 次实验</span>
+          <span class="pager-info">第 ${formatCount(current)} / ${formatCount(totalPages)} 页，共 ${formatCount(algorithmRunsState.total)} 次生成</span>
         `;
       }
 
       async function loadAlgorithmRuns(options = {}) {
         if (Number.isFinite(Number(options.page))) algorithmRunsState.page = Math.max(1, Number(options.page));
         const serial = ++algorithmRunsState.requestSerial;
-        document.getElementById('algorithmRunsStatus').textContent = '正在加载实验记录';
+        document.getElementById('algorithmRunsStatus').textContent = '正在加载生成记录';
         const query = new URLSearchParams({
           page: String(algorithmRunsState.page),
           page_size: String(algorithmRunsState.pageSize),
@@ -4086,22 +4454,21 @@
           const summaries = data.summary || [];
           const runCount = summaries.reduce((sum, item) => sum + Number(item.run_count || 0), 0);
           const recommendationCount = summaries.reduce((sum, item) => sum + Number(item.recommendation_count || 0), 0);
-          const evaluatedCount = summaries.reduce((sum, item) => sum + Number(item.evaluated_count || 0), 0);
           document.getElementById('algorithmSummaryStats').innerHTML = [
-            { label: '已配置算法', value: algorithmState.algorithms.length || summaries.length },
-            { label: '实验运行', value: runCount },
+            { label: '当前可选算法', value: algorithmState.algorithms.length || summaries.length },
+            { label: '累计报告生成', value: runCount },
             { label: '累计推荐记录', value: recommendationCount },
-            { label: '已回测推荐', value: evaluatedCount },
-          ].map((item) => `<div class="stat"><div class="stat-label">${escapeHtml(item.label)}</div><div class="stat-value">${formatCount(item.value)}</div></div>`).join('');
+            { label: '当前默认算法', value: algorithmState.algorithms.find((item) => item.key === algorithmState.default)?.label || algorithmState.default || '-', text: true },
+          ].map((item) => `<div class="stat"><div class="stat-label">${escapeHtml(item.label)}</div><div class="stat-value${item.text ? ' small' : ''}">${item.text ? escapeHtml(item.value) : formatCount(item.value)}</div></div>`).join('');
           renderAlgorithmRunsTable();
           renderAlgorithmRunsPager();
           document.getElementById('algorithmRunsStatus').textContent = algorithmRunsState.total
-            ? `当前第 ${algorithmRunsState.page} 页，共 ${algorithmRunsState.total} 次实验；可查看报告、删除记录和对应报告文件。`
-            : '还没有算法实验记录，生成任意报告后会自动出现。';
+            ? `当前第 ${algorithmRunsState.page} 页，共 ${algorithmRunsState.total} 次生成；可查看报告、删除记录和对应报告文件。`
+            : '还没有报告生成记录，生成任意报告后会自动出现。';
           return data;
         } catch (err) {
           if (serial === algorithmRunsState.requestSerial) {
-            document.getElementById('algorithmRunsStatus').textContent = `实验记录加载失败：${String(err)}`;
+            document.getElementById('algorithmRunsStatus').textContent = `生成记录加载失败：${String(err)}`;
           }
           throw err;
         }
@@ -4129,7 +4496,7 @@
         setReportViewMode('document', 'algorithm');
         document.getElementById('algorithmReportTitle').textContent = `${row.algorithm_label || row.algorithm_key || '算法'} · ${reportLabels[row.period] || row.period || '报告'}`;
         document.getElementById('algorithmReportStatus').textContent = row.report_path || 'Markdown 报告';
-        document.getElementById('algorithmReportTableStatus').textContent = '切换到表格视图后，将实时同步并加载本次实验的结构化推荐数据。';
+        document.getElementById('algorithmReportTableStatus').textContent = '切换到表格视图后，将实时同步并加载本次生成的结构化推荐数据。';
         document.getElementById('algorithmRunReportFrame').src = `/api/algorithm-run-report?run_id=${encodeURIComponent(runId)}`;
         document.getElementById('algorithmReportModal').classList.add('open');
       }
@@ -4145,16 +4512,16 @@
         if (!row) return;
         algorithmRunsState.pendingDelete = row;
         const label = `${row.created_at || '-'} 的 ${row.algorithm_label || row.algorithm_key || '算法'} ${reportLabels[row.period] || row.period || '报告'}`;
-        document.getElementById('algorithmDeleteMessage').textContent = `确定删除“${label}”的实验记录、${formatCount(row.recommendation_count)} 条推荐明细和对应 Markdown 报告文件吗？`;
-        document.getElementById('algorithmDeleteTitle').textContent = '确认删除实验记录';
+        document.getElementById('algorithmDeleteMessage').textContent = `确定删除“${label}”的生成记录、${formatCount(row.recommendation_count)} 条推荐明细和对应 Markdown 报告文件吗？`;
+        document.getElementById('algorithmDeleteTitle').textContent = '确认删除生成记录';
         document.getElementById('algorithmDeleteModal').classList.add('open');
       }
 
       function openAlgorithmDeleteAll() {
         if (!algorithmRunsState.total) return;
         algorithmRunsState.pendingDelete = { deleteAll: true };
-        document.getElementById('algorithmDeleteTitle').textContent = '确认全部删除实验记录';
-        document.getElementById('algorithmDeleteMessage').textContent = `确定删除全部 ${formatCount(algorithmRunsState.total)} 次算法实验记录、推荐明细和不再引用的 Markdown 报告文件吗？`;
+        document.getElementById('algorithmDeleteTitle').textContent = '确认全部删除生成记录';
+        document.getElementById('algorithmDeleteMessage').textContent = `确定删除全部 ${formatCount(algorithmRunsState.total)} 次报告生成记录、推荐明细和不再引用的 Markdown 报告文件吗？`;
         document.getElementById('algorithmDeleteModal').classList.add('open');
       }
 
@@ -4164,7 +4531,7 @@
         const confirmButton = document.getElementById('confirmAlgorithmDeleteBtn');
         confirmButton.disabled = true;
         document.getElementById('algorithmDeleteMessage').textContent = '正在删除记录和报告文件，请稍候…';
-        beginOperation(row.deleteAll ? '全部删除算法实验记录' : '删除算法实验记录', row.run_id || '全部记录');
+        beginOperation(row.deleteAll ? '全部删除报告生成记录' : '删除报告生成记录', row.run_id || '全部记录');
         try {
           const result = await api('/api/algorithm-runs/delete', {
             method: 'POST',
@@ -4172,82 +4539,15 @@
             body: JSON.stringify(row.deleteAll ? { delete_all: true } : { run_id: row.run_id }),
           });
           closeAlgorithmDelete();
-          completeOperation(row.deleteAll ? '全部删除算法实验记录' : '删除算法实验记录', `已删除 ${formatCount(result.deleted_runs || 0)} 次实验、${formatCount(result.deleted_items)} 条推荐明细、${formatCount(result.deleted_report_files || 0)} 份报告文件。`);
+          completeOperation(row.deleteAll ? '全部删除报告生成记录' : '删除报告生成记录', `已删除 ${formatCount(result.deleted_runs || 0)} 次生成记录、${formatCount(result.deleted_items)} 条推荐明细、${formatCount(result.deleted_report_files || 0)} 份报告文件。`);
           if (algorithmRunsState.rows.length === 1 && algorithmRunsState.page > 1) algorithmRunsState.page -= 1;
           if (row.deleteAll) algorithmRunsState.page = 1;
-          await Promise.all([loadAlgorithmRuns(), loadBacktest(), loadMarkdownList().catch(() => {})]);
+          await Promise.all([loadAlgorithmRuns(), loadMarkdownList().catch(() => {})]);
         } catch (err) {
           document.getElementById('algorithmDeleteMessage').textContent = `删除失败：${String(err)}`;
           confirmButton.disabled = false;
-          failOperation('删除算法实验记录', err);
+          failOperation('删除报告生成记录', err);
         }
-      }
-
-      function setBacktestSelectOptions(id, emptyLabel, options, selectedValue, labelBuilder) {
-        const select = document.getElementById(id);
-        const rows = Array.isArray(options) ? options : [];
-        select.innerHTML = `<option value="">${escapeHtml(emptyLabel)}</option>${rows.map((row) => `
-          <option value="${escapeHtml(row.value)}">${escapeHtml(labelBuilder(row))}</option>
-        `).join('')}`;
-        select.value = rows.some((row) => String(row.value) === String(selectedValue)) ? String(selectedValue) : '';
-        return select.value;
-      }
-
-      function renderBacktestFilterOptions(data) {
-        const options = data.options || {};
-        const filters = data.filters || {};
-        backtestState.filters.period = setBacktestSelectOptions(
-          'backtestPeriodFilter', '全部周期', options.periods, filters.period,
-          (row) => `${row.label}（${formatCount(row.count)}）`,
-        );
-        backtestState.filters.algorithm = setBacktestSelectOptions(
-          'backtestAlgorithmFilter', '全部算法', options.algorithms, filters.algorithm,
-          (row) => `${row.label || row.value} v${row.version || '-'}（${Number(row.count || 0) ? formatCount(row.count) : '尚未生成'}）`,
-        );
-        backtestState.filters.scope = setBacktestSelectOptions(
-          'backtestScopeFilter', '全部范围', options.scopes, filters.scope,
-          (row) => `${row.value === 'all' ? '全市场报告' : row.label}（${formatCount(row.count)}）`,
-        );
-        backtestState.filters.assetType = setBacktestSelectOptions(
-          'backtestAssetFilter', '个股与 ETF', options.assets, filters.asset_type,
-          (row) => `${row.label}（${formatCount(row.count)}）`,
-        );
-        backtestState.filters.outcomeStatus = setBacktestSelectOptions(
-          'backtestOutcomeFilter', '全部状态', options.outcomes, filters.outcome_status,
-          (row) => `${row.label}（${formatCount(row.count)}）`,
-        );
-        backtestState.filters.symbol = String(filters.symbol || '');
-        backtestState.filters.sort = String(filters.sort || 'report_date_desc');
-        document.getElementById('backtestSymbolFilter').value = backtestState.filters.symbol;
-        document.getElementById('backtestSortFilter').value = backtestState.filters.sort;
-        document.getElementById('backtestPageSize').value = String(backtestState.pageSize);
-        document.getElementById('backtestSymbolOptions').innerHTML = (options.symbols || []).map((row) => `
-          <option value="${escapeHtml(row.value)}">${escapeHtml(`${row.name || '未命名'} · ${row.asset_type === 'etf' ? 'ETF' : '个股'} · ${formatCount(row.count)} 次推荐`)}</option>
-        `).join('');
-      }
-
-      function renderSignedMetricChart(id, rows, labelBuilder, valueKey, countLabel = '笔') {
-        const el = document.getElementById(id);
-        const validRows = (rows || []).filter((row) => row[valueKey] !== null && row[valueKey] !== undefined && row[valueKey] !== '' && Number.isFinite(Number(row[valueKey])));
-        if (!validRows.length) {
-          el.innerHTML = '<div class="backtest-chart-empty">暂无已完成交易，更新真实行情后这里会显示收益对比。</div>';
-          return;
-        }
-        const maxAbs = Math.max(0.01, ...validRows.map((row) => Math.abs(Number(row[valueKey]))));
-        el.innerHTML = `<div class="metric-bar-list">${validRows.map((row) => {
-          const value = Number(row[valueKey]);
-          const width = Math.min(50, Math.abs(value) / maxAbs * 50);
-          const left = value >= 0 ? 50 : 50 - width;
-          return `
-            <div class="metric-bar-row">
-              <div class="metric-bar-label" title="${escapeHtml(labelBuilder(row))}">${escapeHtml(labelBuilder(row))}</div>
-              <div class="signed-bar-track">
-                <span class="signed-bar-zero"></span>
-                <span class="signed-bar-fill ${value >= 0 ? 'positive' : 'negative'}" style="left:${left}%;width:${width}%;"></span>
-              </div>
-              <div class="metric-bar-value ${valueClass(value)}">${escapeHtml(formatPct(value))} · ${formatCount(row.evaluated_count)} ${escapeHtml(countLabel)}</div>
-            </div>`;
-        }).join('')}</div>`;
       }
 
       function renderRateMetricChart(id, rows, labelBuilder, valueKey, countLabel = '笔') {
@@ -4268,616 +4568,91 @@
         }).join('')}</div>`;
       }
 
-      function renderCountMetricChart(id, rows, className = 'distribution-bar-fill') {
-        const el = document.getElementById(id);
-        const maxCount = Math.max(0, ...(rows || []).map((row) => Number(row.count || 0)));
-        if (!maxCount) {
-          el.innerHTML = '<div class="backtest-chart-empty">当前筛选条件下暂无可统计数据。</div>';
-          return;
-        }
-        el.innerHTML = `<div class="metric-bar-list">${rows.map((row) => {
-          const count = Number(row.count || 0);
-          return `
-            <div class="metric-bar-row">
-              <div class="metric-bar-label">${escapeHtml(row.label)}</div>
-              <div class="rate-bar-track"><span class="rate-bar-fill ${escapeHtml(className)}" style="left:0;width:${count / maxCount * 100}%;"></span></div>
-              <div class="metric-bar-value">${formatCount(count)}</div>
-            </div>`;
-        }).join('')}</div>`;
-      }
-
-      function renderBacktestTrend(rows) {
-        const el = document.getElementById('backtestTrendChart');
-        const validRows = (rows || []).filter((row) => row.date && Number.isFinite(Number(row.avg_return_pct)));
-        if (!validRows.length) {
-          el.innerHTML = '<div class="backtest-chart-empty">暂无已完成交易的历史趋势。当前推荐仍在等待未来行情时不会绘制虚构收益。</div>';
-          return;
-        }
-        const keyOf = (row) => `${row.algorithm_key || ''}:${row.algorithm_version || ''}`;
-        const seriesCounts = new Map();
-        validRows.forEach((row) => seriesCounts.set(keyOf(row), (seriesCounts.get(keyOf(row)) || 0) + Number(row.evaluated_count || 0)));
-        const seriesKeys = [...seriesCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([key]) => key);
-        const chartRows = validRows.filter((row) => seriesKeys.includes(keyOf(row)));
-        const dates = [...new Set(chartRows.map((row) => row.date))].sort();
-        const values = chartRows.map((row) => Number(row.avg_return_pct));
-        let minValue = Math.min(0, ...values);
-        let maxValue = Math.max(0, ...values);
-        const padding = Math.max(0.5, (maxValue - minValue || 1) * 0.12);
-        minValue -= padding;
-        maxValue += padding;
-        const width = 900;
-        const height = 270;
-        const left = 52;
-        const right = 18;
-        const top = 18;
-        const bottom = 38;
-        const plotWidth = width - left - right;
-        const plotHeight = height - top - bottom;
-        const x = (date) => dates.length === 1 ? left + plotWidth / 2 : left + dates.indexOf(date) / (dates.length - 1) * plotWidth;
-        const y = (value) => top + (maxValue - Number(value)) / (maxValue - minValue) * plotHeight;
-        const colors = ['#1769aa', '#11845b', '#9a6700', '#b42318', '#7c3aed', '#0891b2'];
-        const ticks = Array.from({ length: 5 }, (_, index) => maxValue - index * (maxValue - minValue) / 4);
-        const grid = ticks.map((tick) => `
-          <line class="${Math.abs(tick) < (maxValue - minValue) / 100 ? 'trend-zero-line' : 'trend-grid-line'}" x1="${left}" y1="${y(tick)}" x2="${width - right}" y2="${y(tick)}"></line>
-          <text class="trend-axis-label" x="${left - 7}" y="${y(tick) + 4}" text-anchor="end">${escapeHtml(formatPct(tick, 1))}</text>
-        `).join('');
-        const labelIndexes = [...new Set([0, Math.floor((dates.length - 1) / 2), dates.length - 1])];
-        const xLabels = labelIndexes.map((index) => `<text class="trend-axis-label" x="${x(dates[index])}" y="${height - 12}" text-anchor="middle">${escapeHtml(dates[index])}</text>`).join('');
-        const seriesMeta = seriesKeys.map((seriesKey, index) => {
-          const points = chartRows.filter((row) => keyOf(row) === seriesKey).sort((a, b) => String(a.date).localeCompare(String(b.date)));
-          const label = points[0]?.algorithm_label || points[0]?.algorithm_key || seriesKey;
-          const color = colors[index % colors.length];
-          const path = points.map((row, pointIndex) => `${pointIndex ? 'L' : 'M'} ${x(row.date).toFixed(2)} ${y(row.avg_return_pct).toFixed(2)}`).join(' ');
-          const pointSvg = points.map((row) => `
-            <circle cx="${x(row.date)}" cy="${y(row.avg_return_pct)}" r="3.5" fill="${color}">
-              <title>${escapeHtml(`${row.date} · ${label} · 平均净收益 ${formatPct(row.avg_return_pct)} · ${formatCount(row.evaluated_count)} 笔`)}</title>
-            </circle>
-          `).join('');
-          return { label, color, svg: `<path d="${path}" fill="none" stroke="${color}" stroke-width="2"></path>${pointSvg}` };
+      function renderMLModelStatus(data) {
+        const payload = data || {};
+        mlModelState.payload = payload;
+        const revalidation = payload.data_revalidation || {};
+        const phase = String(revalidation.phase || '').toLowerCase();
+        const terminal = ['complete', 'error', 'failed'].includes(phase);
+        const percent = Math.max(0, Math.min(100, Number(revalidation.percent || 0)));
+        const result = revalidation.result || {};
+        const details = [
+          revalidation.message || '',
+          result.data_through ? `数据截止 ${result.data_through}` : '',
+          result.training_run_id ? `验证编号 ${result.training_run_id}` : '',
+          Number(result.validation_rows || 0) > 0 ? `验证样本 ${formatCount(result.validation_rows)} 条` : '',
+          result.conclusion || '',
+        ].filter(Boolean).join('；');
+        document.querySelectorAll('[data-today-ml-revalidate]').forEach((button) => {
+          button.disabled = Boolean(revalidation.running);
+          button.textContent = revalidation.running
+            ? `正在更新并验证${percent > 0 ? ` ${formatNumber(percent, 0)}%` : ''}`
+            : '数据更新并重新验证';
         });
-        el.innerHTML = `
-          <svg class="backtest-trend-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="各算法历史平均真实净收益趋势">
-            ${grid}${xLabels}${seriesMeta.map((item) => item.svg).join('')}
-          </svg>
-          <div class="trend-legend">${seriesMeta.map((item) => `
-            <span class="trend-legend-item"><span class="trend-legend-swatch" style="background:${item.color};"></span>${escapeHtml(item.label)}</span>
-          `).join('')}</div>`;
-      }
-
-      function renderBacktestDetailPager(items) {
-        const current = Number(items.page || 1);
-        const totalPages = Math.max(1, Number(items.total_pages || 1));
-        const pageSet = new Set([1, totalPages, current - 1, current, current + 1]);
-        const pages = [...pageSet].filter((page) => page >= 1 && page <= totalPages).sort((a, b) => a - b);
-        let previousPage = 0;
-        const pageButtons = pages.map((page) => {
-          const gap = previousPage && page - previousPage > 1 ? '<span class="pager-info">…</span>' : '';
-          previousPage = page;
-          return `${gap}<button data-backtest-page="${page}" class="${page === current ? 'primary' : ''}" ${page === current ? 'disabled' : ''}>${page}</button>`;
-        }).join('');
-        document.getElementById('backtestDetailPager').innerHTML = `
-          <button data-backtest-page="${current - 1}" ${current <= 1 ? 'disabled' : ''}>上一页</button>
-          ${pageButtons}
-          <button data-backtest-page="${current + 1}" ${current >= totalPages ? 'disabled' : ''}>下一页</button>
-          <span class="pager-info">第 ${formatCount(current)} / ${formatCount(totalPages)} 页，共 ${formatCount(items.total || 0)} 条回测明细</span>
-        `;
-      }
-
-      function renderBacktest(data) {
-        backtestState.payload = data;
-        const latest = data.latest_update || null;
-        const summaryData = data.summary || {};
-        const items = data.items || { rows: [], page: 1, page_size: backtestState.pageSize, total: 0, total_pages: 1 };
-        backtestState.page = Number(items.page || 1);
-        backtestState.pageSize = Number(items.page_size || backtestState.pageSize);
-        renderBacktestFilterOptions(data);
-
-        const summary = [
-          { label: '筛选后的推荐', value: formatCount(summaryData.recommendation_count || 0) },
-          { label: '已完成交易', value: formatCount(summaryData.evaluated_count || 0) },
-          { label: '平均真实净收益', value: formatPct(summaryData.avg_return_pct), className: valueClass(summaryData.avg_return_pct) },
-          { label: '胜率', value: formatPct(summaryData.win_rate) },
-          { label: '当前持仓', value: formatCount(summaryData.open_count || 0) },
-          { label: '持仓平均浮盈亏', value: formatPct(summaryData.open_avg_return_pct), className: valueClass(summaryData.open_avg_return_pct) },
-          { label: '成交率', value: formatPct(summaryData.fill_rate) },
-          { label: '平均最大回撤', value: formatPct(summaryData.avg_max_drawdown_pct), className: valueClass(summaryData.avg_max_drawdown_pct) },
-        ];
-        document.getElementById('backtestSummaryStats').innerHTML = summary.map((item) => `
-          <div class="stat"><div class="stat-label">${escapeHtml(item.label)}</div><div class="stat-value small ${escapeHtml(item.className || '')}">${escapeHtml(item.value)}</div></div>
-        `).join('');
-
-        if (latest) {
-          document.getElementById('backtestStatus').textContent = `最近更新 ${latest.created_at} · 回测日 ${latest.as_of_date} · 行情截至 ${latest.data_through || '暂无可用行情'}`;
-        } else {
-          document.getElementById('backtestStatus').textContent = '尚未执行回测更新；生成报告后点击“一键更新回测结果”。';
-        }
-
-        const cleanFilterLabel = (id, fallback) => (document.getElementById(id).selectedOptions[0]?.textContent || fallback).replace(/（[\d,]+）$/, '');
-        const filterLabels = [
-          cleanFilterLabel('backtestPeriodFilter', '全部周期'),
-          cleanFilterLabel('backtestAlgorithmFilter', '全部算法'),
-          cleanFilterLabel('backtestAssetFilter', '个股与 ETF'),
-          cleanFilterLabel('backtestOutcomeFilter', '全部状态'),
-        ];
-        if (backtestState.filters.symbol) filterLabels.push(`标的：${backtestState.filters.symbol}`);
-        document.getElementById('backtestFilterStatus').textContent = `${filterLabels.join(' · ')} · 共 ${formatCount(items.total || 0)} 条明细；图表、排名和明细均按当前条件联动。`;
-
-        const method = data.methodology || {};
-        const costText = `佣金每边 ${formatPct(Number(method.commission_pct || 0) * 100, 3)}，滑点每边 ${formatPct(Number(method.slippage_pct || 0) * 100, 3)}，个股卖出印花税 ${formatPct(Number(method.stock_stamp_duty_pct || 0) * 100, 3)}，ETF 卖出印花税 ${formatPct(Number(method.etf_stamp_duty_pct || 0) * 100, 3)}`;
-        document.getElementById('backtestMethodology').textContent = `${method.entry_rule_label || '按买入窗口判断成交'}；${method.exit_rule_label || '按卖出窗口、目标位和保护位退出'}。成本口径：${costText}。对比口径：${method.ranking_rule_label || '按筛选后的真实收益和风险指标比较'}；少于 ${formatCount(method.ranking_min_samples || 5)} 笔完成交易时请谨慎解读。`;
-
-        const algorithms = data.algorithm_comparison || [];
-        renderSignedMetricChart('backtestAlgorithmReturnChart', algorithms, (row) => `${row.algorithm_label || row.algorithm_key} v${row.algorithm_version || '-'}`, 'avg_return_pct');
-        renderRateMetricChart('backtestAlgorithmWinChart', algorithms, (row) => `${row.algorithm_label || row.algorithm_key} v${row.algorithm_version || '-'}`, 'win_rate');
-        renderSignedMetricChart('backtestPeriodReturnChart', data.period_comparison || [], (row) => row.period_label || reportLabels[row.period] || row.period, 'avg_return_pct');
-        renderSignedMetricChart('backtestAssetReturnChart', data.asset_comparison || [], (row) => row.asset_type_label || row.asset_type, 'avg_return_pct');
-        renderBacktestTrend(data.trend || []);
-        renderCountMetricChart('backtestDistributionChart', data.distribution || [], 'distribution-bar-fill');
-        renderCountMetricChart('backtestOutcomeChart', [
-          { label: '已完成', count: summaryData.evaluated_count || 0 },
-          { label: '持仓中', count: summaryData.open_count || 0 },
-          { label: '等待行情', count: summaryData.pending_count || 0 },
-          { label: '买入未成交', count: summaryData.not_filled_count || 0 },
-          { label: '缺少数据', count: summaryData.no_data_count || 0 },
-        ], 'outcome-bar-fill');
-
-        const rankingRows = algorithms.map((row) => ({
-          ...row,
-          rank_display: row.comparison_rank || '待排名',
-          algorithm_display: `${row.algorithm_label || row.algorithm_key} v${row.algorithm_version || '-'}`,
-          ml_display: row.ml_used ? `${row.ml_model_label || row.ml_model_key || 'ML'} · ${formatPct(row.ml_expected_return_pct, 2, true)} · 胜率${formatPct(Number(row.ml_win_probability || 0) * 100)}` : '规则回退',
-          samples_display: `${formatCount(row.evaluated_count)} / ${formatCount(row.recommendation_count)}`,
-          fill_rate_display: formatPct(row.fill_rate),
-          avg_return_display: formatPct(row.avg_return_pct),
-          win_rate_display: formatPct(row.win_rate),
-          drawdown_display: formatPct(row.avg_max_drawdown_pct),
-          open_return_display: formatPct(row.open_avg_return_pct),
-          range_display: `${formatPct(row.best_return_pct)} / ${formatPct(row.worst_return_pct)}`,
-          sample_display: row.data_status || (Number(row.evaluated_count || 0) >= Number(method.ranking_min_samples || 5) ? '样本充足' : '样本不足'),
-        }));
-        renderTable(document.getElementById('backtestRankingTable'), rankingRows, [
-          { key: 'rank_display', label: '对比排名', className: 'nowrap' },
-          { key: 'algorithm_display', label: '算法', className: 'nowrap' },
-          { key: 'ml_display', label: '机器学习预测', className: 'nowrap' },
-          { key: 'samples_display', label: '完成 / 推荐', className: 'nowrap' },
-          { key: 'fill_rate_display', label: '成交率', className: 'nowrap' },
-          { key: 'avg_return_display', label: '平均真实净收益', className: (row) => `nowrap ${valueClass(row.avg_return_pct)}` },
-          { key: 'win_rate_display', label: '胜率', className: 'nowrap' },
-          { key: 'drawdown_display', label: '平均最大回撤', className: (row) => `nowrap ${valueClass(row.avg_max_drawdown_pct)}` },
-          { key: 'open_return_display', label: '持仓浮盈亏', className: (row) => `nowrap ${valueClass(row.open_avg_return_pct)}` },
-          { key: 'range_display', label: '最好 / 最差', className: 'nowrap' },
-          { key: 'sample_display', label: '样本判断', className: (row) => row.sample_display === '样本充足' ? 'success-text nowrap' : 'warning-text nowrap' },
-        ]);
-
-        const detailRows = (items.rows || []).map((row) => ({
-          ...row,
-          changed_display: row.last_backtest_changed ? '本次有变化' : '-',
-          report_display: `${row.report_date || '-'} · ${row.period_label || reportLabels[row.period] || row.period || '-'} · ${row.scope_label || scopeLabels[row.scope] || row.scope || '-'}`,
-          algorithm_display: `${row.algorithm_label || row.algorithm_key} v${row.algorithm_version || '-'}`,
-          symbol_display: `${row.symbol || '-'} ${row.name || ''}`.trim(),
-          entry_display: row.entry_date ? `${row.entry_date} @ ${formatNumber(row.entry_fill_price, 3)}` : '-',
-          exit_display: row.exit_date ? `${row.exit_date} @ ${formatNumber(row.exit_price, 3)}` : row.mark_date ? `${row.mark_date} @ ${formatNumber(row.mark_price, 3)}（持仓）` : '-',
-          return_display: formatPct(row.display_return_pct),
-          excursion_display: `${formatPct(row.max_gain_pct)} / ${formatPct(row.max_drawdown_pct)}`,
-          holding_display: row.holding_trade_days === null || row.holding_trade_days === undefined ? '-' : `${formatCount(row.holding_trade_days)} 日`,
-          reason_display: row.exit_reason_label || '-',
-        }));
-        renderTable(document.getElementById('backtestDetailTable'), detailRows, [
-          { key: 'changed_display', label: '本次变化', className: (row) => row.last_backtest_changed ? 'warning-text nowrap' : 'muted nowrap' },
-          { key: 'report_display', label: '推荐批次', className: 'nowrap' },
-          { key: 'algorithm_display', label: '算法', className: 'nowrap' },
-          { key: 'asset_type_label', label: '类型', className: 'nowrap' },
-          { key: 'symbol_display', label: '标的', className: 'nowrap' },
-          { key: 'outcome_label', label: '状态', className: 'nowrap' },
-          { key: 'entry_display', label: '真实买入', className: 'nowrap' },
-          { key: 'exit_display', label: '真实卖出 / 持仓价', className: 'nowrap' },
-          { key: 'return_display', label: '净收益 / 浮盈亏', className: (row) => `nowrap ${valueClass(row.display_return_pct)}` },
-          { key: 'excursion_display', label: '最大浮盈 / 回撤', className: 'nowrap' },
-          { key: 'holding_display', label: '持有交易日', className: 'nowrap' },
-          { key: 'reason_display', label: '退出原因' },
-        ]);
-        renderBacktestDetailPager(items);
-
-        const runRows = (data.update_history || []).map((row) => ({
-          ...row,
-          date_display: `${row.as_of_date || '-'} / ${row.data_through || '-'}`,
-          new_display: `完成 +${formatCount(row.newly_evaluated)} / 持仓 +${formatCount(row.newly_open)} / 未成交 +${formatCount(row.newly_not_filled)}`,
-          totals_display: `完成 ${formatCount(row.evaluated_total)} / 持仓 ${formatCount(row.open_total)} / 等待 ${formatCount(row.pending_total)}`,
-          config_display: String(row.config_hash || '').slice(0, 12) || '-',
-        }));
-        renderTable(document.getElementById('backtestRunsTable'), runRows, [
-          { key: 'created_at', label: '更新时间', className: 'nowrap' },
-          { key: 'date_display', label: '回测日 / 行情截至', className: 'nowrap' },
-          { key: 'processed_items', label: '扫描推荐', format: formatCount, className: 'nowrap' },
-          { key: 'changed_items', label: '结果变化', format: formatCount, className: 'nowrap' },
-          { key: 'new_display', label: '本次新增', className: 'nowrap' },
-          { key: 'totals_display', label: '更新后累计', className: 'nowrap' },
-          { key: 'config_display', label: '回测参数哈希', className: 'code nowrap' },
-        ]);
-      }
-
-      function readBacktestFilters() {
-        return {
-          period: document.getElementById('backtestPeriodFilter').value,
-          algorithm: document.getElementById('backtestAlgorithmFilter').value,
-          scope: document.getElementById('backtestScopeFilter').value,
-          assetType: document.getElementById('backtestAssetFilter').value,
-          outcomeStatus: document.getElementById('backtestOutcomeFilter').value,
-          symbol: document.getElementById('backtestSymbolFilter').value.trim(),
-          sort: document.getElementById('backtestSortFilter').value || 'report_date_desc',
-        };
-      }
-
-      function resetBacktestFilters() {
-        document.getElementById('backtestPeriodFilter').value = '';
-        document.getElementById('backtestAlgorithmFilter').value = '';
-        document.getElementById('backtestScopeFilter').value = '';
-        document.getElementById('backtestAssetFilter').value = '';
-        document.getElementById('backtestOutcomeFilter').value = '';
-        document.getElementById('backtestSymbolFilter').value = '';
-        document.getElementById('backtestSortFilter').value = 'report_date_desc';
-        document.getElementById('backtestPageSize').value = '20';
-        backtestState.page = 1;
-        backtestState.pageSize = 20;
-        return loadBacktest({ page: 1 });
-      }
-
-      async function loadBacktest(options = {}) {
-        if (Number.isFinite(Number(options.page))) backtestState.page = Math.max(1, Number(options.page));
-        if (options.readControls !== false) backtestState.filters = readBacktestFilters();
-        backtestState.pageSize = Number(document.getElementById('backtestPageSize').value || backtestState.pageSize || 20);
-        const serial = ++backtestState.requestSerial;
-        backtestState.loading = true;
-        document.getElementById('backtestStatus').textContent = '正在按筛选条件加载回测结果';
-        const query = new URLSearchParams({
-          period: backtestState.filters.period,
-          algorithm: backtestState.filters.algorithm,
-          scope: backtestState.filters.scope,
-          asset_type: backtestState.filters.assetType,
-          outcome_status: backtestState.filters.outcomeStatus,
-          symbol: backtestState.filters.symbol,
-          sort: backtestState.filters.sort,
-          page: String(backtestState.page),
-          page_size: String(backtestState.pageSize),
-          history_limit: '30',
+        const shouldRefresh = Boolean(
+          asyncOperationWatch.mlRevalidation?.armed && !revalidation.running && terminal
+        );
+        settleAsyncOperation('mlRevalidation', {
+          running: Boolean(revalidation.running),
+          phase: revalidation.phase,
+          error: revalidation.error,
+          message: revalidation.message,
+          detail: details || revalidation.message,
         });
+        renderTodayBrief(latestStatus);
+        if (shouldRefresh) {
+          Promise.all([
+            loadStatus({ refreshReport: false }),
+            loadAlgorithms(),
+          ]).catch((error) => appendSystemLog('提示', '刷新机器学习模型重新验证结果', String(error)));
+        }
+      }
+
+      async function loadMLModelStatus() {
+        const serial = ++mlModelState.requestSerial;
         try {
-          const data = await api(`/api/backtest-analysis?${query.toString()}`);
-          if (serial !== backtestState.requestSerial) return data;
-          renderBacktest(data);
+          const data = await api('/api/ml/status');
+          if (serial !== mlModelState.requestSerial) return data;
+          renderMLModelStatus(data);
+          if (mlModelState.pollTimer) clearTimeout(mlModelState.pollTimer);
+          if (data.data_revalidation?.running) {
+            mlModelState.pollTimer = setTimeout(() => loadMLModelStatus().catch(() => {}), 1800);
+          }
           return data;
         } catch (err) {
-          if (serial === backtestState.requestSerial) document.getElementById('backtestStatus').textContent = `回测结果加载失败：${String(err)}`;
+          if (serial === mlModelState.requestSerial) {
+            appendSystemLog('提示', '读取机器学习模型状态', String(err));
+          }
           throw err;
-        } finally {
-          if (serial === backtestState.requestSerial) backtestState.loading = false;
         }
       }
 
-      async function updateBacktest() {
-        if (backtestState.loading) return;
-        setDashboardModule('algorithms', { scroll: true });
-        backtestState.loading = true;
-        const buttons = [...document.querySelectorAll('button[data-command], button[data-report-period], #runSelectedAlgorithmBtn, #backtestUpdateBtn, #backtestUpdatePanelBtn, #backtestRefreshBtn, #backtestApplyFiltersBtn, #backtestResetFiltersBtn')];
-        buttons.forEach((btn) => btn.disabled = true);
-        document.getElementById('backtestStatus').textContent = '正在读取真实日线、回填收益并重算算法排名';
-        const taskId = beginOperation('一键更新回测结果', '开始按真实历史日线判断成交与退出，并扣除交易成本。');
+      async function startMLDataRevalidation() {
+        const label = '数据更新并重新验证机器学习模型';
+        if (mlModelState.payload?.data_revalidation?.running || asyncOperationWatch.mlRevalidation?.armed) return;
+        document.querySelectorAll('[data-today-ml-revalidate]').forEach((button) => {
+          button.disabled = true;
+          button.textContent = '正在更新并验证';
+        });
+        const taskId = armAsyncOperation(
+          'mlRevalidation',
+          label,
+          '先检查并补齐最新增量数据；成功后使用本地完整历史数据，按全部模型、全部周期和最大样本上限重新训练并时序验证',
+        );
         try {
-          if (configState.dirty) {
-            appendSystemLog('执行中', '一键更新回测结果', '检测到回测参数有修改，正在校验并保存参数。');
-            await saveConfigs({ silent: true });
-          }
-          const data = await api('/api/backtest/update', {
+          await api('/api/ml/update-and-revalidate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ task_id: taskId }),
           });
-          const update = data.update || data.latest_update || {};
-          const autoML = update.automatic_ml_training || {};
-          const portfolioUpdate = update.portfolio_validation || {};
-          const completionDetail = [
-            `扫描推荐：${formatCount(update.processed_items)}`,
-            `结果变化：${formatCount(update.changed_items)}`,
-            `新增已完成：${formatCount(update.newly_evaluated)}`,
-            `新增持仓：${formatCount(update.newly_open)}`,
-            `新增未成交：${formatCount(update.newly_not_filled)}`,
-            `机器学习结果同步：${formatCount(update.ml_predictions_synced || 0)}`,
-            `可执行组合验证：处理 ${formatCount(portfolioUpdate.processed_trades || 0)} 笔，新完成 ${formatCount(portfolioUpdate.newly_completed || 0)} 笔`,
-            `自动模型升级：${autoML.started ? '已在后台启动' : (autoML.reason || autoML.error || '未触发')}`,
-            `行情截至：${update.data_through || '暂无可用行情'}`,
-          ].join('\n');
-          completeOperation('一键更新回测结果', completionDetail);
-          await Promise.all([loadAlgorithmRuns(), loadBacktest({ page: 1 }), loadMLTrainingStatus(), loadPortfolioValidation({ page: 1 }), loadModelGovernance()]);
-          document.getElementById('backtestPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+          await loadMLModelStatus();
         } catch (err) {
-          document.getElementById('backtestStatus').textContent = `回测更新失败：${String(err)}`;
-          failOperation('一键更新回测结果', err);
-        } finally {
-          backtestState.loading = false;
-          buttons.forEach((btn) => btn.disabled = false);
-          renderReportGenerationSelection();
-        }
-      }
-
-      function renderModelGovernance(data) {
-        modelGovernanceState.payload = data;
-        const promotion = data.promotion || {};
-        const champion = data.champion || {};
-        const challenger = data.challenger || {};
-        const calibration = data.calibration || {};
-        const filters = data.filters || {};
-        const rank = data.cross_sectional || {};
-        document.getElementById('modelGovernanceStatus').textContent =
-          `治理状态更新时间：${data.generated_at || '-'}；${promotion.decision || '等待评估'}`;
-        document.getElementById('modelGovernanceCapabilities').innerHTML = (data.capabilities || []).map((item) => `
-          <div class="stat">
-            <div class="stat-label">${escapeHtml(item.label)}</div>
-            <div class="stat-value small ${item.enabled ? 'positive-text' : 'negative-text'}">${item.enabled ? '已启用' : '已关闭'}</div>
-            <div class="status" style="margin-top:6px;line-height:1.45;">${escapeHtml(item.description || '')}</div>
-          </div>
-        `).join('');
-        const regime = data.market_regime || {};
-        document.getElementById('modelGovernanceRegime').textContent =
-          `当前市场路由：${regime.bucket || '-'}；${regime.route || '-'}。原始判断：${regime.raw || '-'}；建议总仓位：${regime.position_pct === null || regime.position_pct === undefined ? '-' : formatPct(Number(regime.position_pct) * 100)}。`;
-        document.getElementById('modelGovernanceStats').innerHTML = [
-          { label: '横截面真实 Rank IC', value: rank.rank_ic === null || rank.rank_ic === undefined ? '等待真实样本' : formatNumber(rank.rank_ic, 4) },
-          { label: 'Meta-label 通过 / 拒绝', value: `${formatCount(filters.meta_passed)} / ${formatCount(filters.meta_rejected)}` },
-          { label: '不确定性自动拒绝', value: `${formatCount(filters.uncertainty_rejected)} 次` },
-          { label: '概率 Brier / ECE', value: `${formatNumber(calibration.brier_score, 4)} / ${formatNumber(calibration.ece, 4)}` },
-        ].map((item) => `<div class="stat"><div class="stat-label">${escapeHtml(item.label)}</div><div class="stat-value small">${escapeHtml(item.value)}</div></div>`).join('');
-        const comparison = [
-          { role: '现役 Champion', version: champion.training_run_id || '-', available: Boolean(champion.training_run_id), ...champion },
-          { role: '影子 Challenger', version: challenger.training_run_id || '-', ...challenger },
-        ];
-        renderTable(document.getElementById('modelGovernanceComparison'), comparison, [
-          { key: 'role', label: '角色' },
-          { key: 'version', label: '训练版本' },
-          { key: 'completed', label: '完成交易', format: formatCount },
-          { key: 'days', label: '覆盖交易日', format: formatCount },
-          { key: 'average_return_pct', label: '平均净收益', format: (value) => formatPct(value, 3, true) },
-          { key: 'win_rate', label: '胜率', format: (value) => value === null || value === undefined ? '-' : formatPct(Number(value) * 100) },
-          { key: 'brier_score', label: 'Brier（越低越好）', format: (value) => formatNumber(value, 4) },
-          { key: 'ece', label: 'ECE（越低越好）', format: (value) => formatNumber(value, 4) },
-        ]);
-        renderTable(document.getElementById('modelGovernanceCalibration'), calibration.reliability_bins || [], [
-          { key: 'range', label: '预测概率区间' },
-          { key: 'count', label: '真实样本', format: formatCount },
-          { key: 'predicted_probability', label: '平均预测上涨概率', format: (value) => formatPct(Number(value) * 100) },
-          { key: 'actual_win_rate', label: '实际胜率', format: (value) => formatPct(Number(value) * 100) },
-        ]);
-        const thresholds = promotion.thresholds || {};
-        document.getElementById('modelGovernanceDecision').textContent =
-          `${promotion.decision || '继续观察'}。门槛：至少 ${formatCount(thresholds.completed)} 笔完成交易、${formatCount(thresholds.days)} 个交易日、平均净收益领先 ${formatPct(thresholds.excess_return_pct || 0)}、胜率领先 ${formatPct(Number(thresholds.win_rate_improvement || 0) * 100)}。原因：${(promotion.reasons || []).join('；')}`;
-      }
-
-      async function loadModelGovernance() {
-        const serial = ++modelGovernanceState.requestSerial;
-        modelGovernanceState.loading = true;
-        try {
-          const data = await api('/api/model-governance');
-          if (serial === modelGovernanceState.requestSerial) renderModelGovernance(data);
-          return data;
-        } catch (err) {
-          if (serial === modelGovernanceState.requestSerial) document.getElementById('modelGovernanceStatus').textContent = `模型治理状态加载失败：${String(err)}`;
-          throw err;
-        } finally {
-          if (serial === modelGovernanceState.requestSerial) modelGovernanceState.loading = false;
-        }
-      }
-
-      async function evaluateModelGovernance() {
-        if (modelGovernanceState.loading) return;
-        modelGovernanceState.loading = true;
-        document.getElementById('modelGovernanceEvaluateBtn').disabled = true;
-        beginOperation('重新评估影子模型', '正在用真实完成交易检查样本数、覆盖天数、净收益和胜率门槛。');
-        try {
-          const data = await api('/api/model-governance/evaluate', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+          document.querySelectorAll('[data-today-ml-revalidate]').forEach((button) => {
+            button.disabled = false;
+            button.textContent = '数据更新并重新验证';
           });
-          renderModelGovernance(data);
-          completeOperation('重新评估影子模型', data.message || data.promotion?.decision || '评估完成');
-          if (data.promoted) await Promise.all([loadMLTrainingStatus(), loadAlgorithms()]);
-        } catch (err) {
-          failOperation('重新评估影子模型', err);
-          document.getElementById('modelGovernanceStatus').textContent = `影子模型评估失败：${String(err)}`;
-        } finally {
-          modelGovernanceState.loading = false;
-          document.getElementById('modelGovernanceEvaluateBtn').disabled = false;
-        }
-      }
-
-      function mlTrainingConfigPayload() {
-        const models = [...document.getElementById('mlModels').selectedOptions].map((option) => option.value);
-        const periods = [...document.getElementById('mlPeriods').selectedOptions].map((option) => option.value);
-        if (!models.length) throw new Error('请至少选择一种机器学习方法');
-        if (!periods.length) throw new Error('请至少选择一个预测周期');
-        return {
-          models,
-          periods,
-          validation_folds: Number(document.getElementById('mlValidationFolds').value || 2),
-          max_training_rows: Number(document.getElementById('mlMaxTrainingRows').value || 90000),
-          max_validation_rows: Number(document.getElementById('mlMaxValidationRows').value || 30000),
-        };
-      }
-
-      function applyMLFullSamplePreset() {
-        [...document.getElementById('mlModels').options].forEach((option) => { option.selected = true; });
-        [...document.getElementById('mlPeriods').options].forEach((option) => { option.selected = true; });
-        refreshMultiSelect('mlModels');
-        refreshMultiSelect('mlPeriods');
-        document.getElementById('mlValidationFolds').value = '2';
-        document.getElementById('mlMaxTrainingRows').value = '500000';
-        document.getElementById('mlMaxValidationRows').value = '200000';
-        document.getElementById('mlStatus').textContent = '已填入全量参数：全部模型、全部周期、全部可用训练与验证样本。';
-      }
-
-      function renderMLTrainingRuns(rows) {
-        const body = (rows || []).length ? rows.map((row) => {
-          const summary = row.summary || {};
-          const champions = (summary.periods || []).map((period) => `${period.period_label || period.period}：${period.champion_model_label || '-'}`).join('<br>') || '-';
-          const report = row.status === 'complete'
-            ? `<a class="button-link" href="/api/ml/training-report?training_run_id=${encodeURIComponent(row.training_run_id)}" target="_blank" rel="noopener">训练报告</a>`
-            : '-';
-          const actions = `<div class="algorithm-actions">${report}<button class="danger" data-ml-delete="${escapeHtml(row.training_run_id || '')}">删除</button></div>`;
-          return `<tr>
-            <td class="nowrap">${escapeHtml(row.created_at || '-')}</td>
-            <td class="code nowrap">${escapeHtml(row.training_run_id || '-')}</td>
-            <td class="nowrap">${escapeHtml(row.status || '-')}</td>
-            <td class="nowrap">${formatCount(row.training_rows || summary.history_rows || 0)}<br>结果 ${formatCount(row.outcome_rows || summary.outcome_rows || 0)}</td>
-            <td>${champions}</td>
-            <td class="code">${escapeHtml(row.output_dir || '-')}</td>
-            <td>${actions}</td>
-          </tr>`;
-        }).join('') : '<tr><td colspan="7" class="muted">还没有机器学习训练记录。</td></tr>';
-        document.getElementById('mlRunsTable').innerHTML = `
-          <thead><tr><th>训练时间</th><th>训练编号</th><th>状态</th><th>行情/结果样本</th><th>各周期冠军</th><th>本地目录</th><th>报告</th></tr></thead>
-          <tbody>${body}</tbody>`;
-      }
-
-      function renderMLTrainingStatus(data) {
-        mlTrainingState.payload = data;
-        const task = data.task || {};
-        mlTrainingState.running = Boolean(task.running);
-        const modelSelect = document.getElementById('mlModels');
-        const periodSelect = document.getElementById('mlPeriods');
-        const previousModels = [...modelSelect.selectedOptions].map((option) => option.value);
-        const previousPeriods = [...periodSelect.selectedOptions].map((option) => option.value);
-        if (!modelSelect.options.length) {
-          modelSelect.innerHTML = (data.model_catalog || []).map((row) => `<option value="${escapeHtml(row.key)}" selected>${escapeHtml(row.label)} (${escapeHtml(row.key)})</option>`).join('');
-        } else if (previousModels.length) {
-          [...modelSelect.options].forEach((option) => option.selected = previousModels.includes(option.value));
-        }
-        if (!periodSelect.options.length) {
-          periodSelect.innerHTML = (data.period_catalog || []).map((row) => `<option value="${escapeHtml(row.key)}" selected>${escapeHtml(row.label)}（未来 ${formatCount(row.horizon)} 个交易日）</option>`).join('');
-        } else if (previousPeriods.length) {
-          [...periodSelect.options].forEach((option) => option.selected = previousPeriods.includes(option.value));
-        }
-        refreshMultiSelect('mlModels');
-        refreshMultiSelect('mlPeriods');
-        const percent = Math.max(0, Math.min(100, Number(task.percent || 0)));
-        document.getElementById('mlProgressFill').style.width = `${percent}%`;
-        document.getElementById('mlTrainBtn').disabled = Boolean(task.running);
-        document.getElementById('mlStatus').textContent = task.error
-          ? `${task.message || '训练失败'}：${task.error}`
-          : task.running
-            ? `${task.message || '正在训练'}（${formatNumber(percent, 1)}%）`
-            : data.active
-              ? `当前活动版本 ${data.manifest?.training_run_id || '-'}；${task.phase && task.phase !== 'idle' ? (task.message || '训练任务已结束') : '模型可用于推荐。'}`
-              : task.message || '尚未训练机器学习模型。';
-        const outputPath = task.output_dir || (data.training_runs || [])[0]?.output_dir || '';
-        document.getElementById('mlOutputPath').textContent = outputPath ? `本地模型：${outputPath}` : '';
-        settleAsyncOperation('ml', {
-          running: Boolean(task.running),
-          phase: task.phase,
-          error: task.error,
-          message: task.message,
-          detail: `${task.message || '机器学习训练已完成'}${outputPath ? `\n本地模型：${outputPath}` : ''}`,
-        });
-
-        const evaluationPeriods = (data.latest_periods || []).length ? data.latest_periods : (data.periods || []);
-        const ranking = evaluationPeriods.flatMap((period) => (period.models || []).map((model) => ({
-          ...model,
-          period: period.period,
-          period_label: period.period_label,
-          champion_model_key: period.champion_model_key,
-          composite_display: Number(model.composite_score || 0) * 100,
-          evaluated_count: Number(model.validation_rows || 0),
-        })));
-        const usableCount = ranking.filter((row) => row.is_usable).length;
-        const championText = (data.periods || []).map((row) => `${row.period_label}:${row.champion_model_label || '-'}`).join(' / ') || '规则基线';
-        document.getElementById('mlSummaryStats').innerHTML = [
-          { label: '当前活动版本', value: data.manifest?.training_run_id || '尚未训练' },
-          { label: '最近评估版本', value: data.manifest?.last_evaluated_training_run_id || data.training_runs?.[0]?.training_run_id || '-' },
-          { label: '已训练预测周期', value: formatCount((data.periods || []).length) },
-          { label: '通过质量门槛模型', value: formatCount(usableCount) },
-          { label: '各周期冠军', value: championText },
-        ].map((item) => `<div class="stat"><div class="stat-label">${escapeHtml(item.label)}</div><div class="stat-value small">${escapeHtml(item.value)}</div></div>`).join('');
-        renderSignedMetricChart('mlModelScoreChart', ranking, (row) => `${row.period_label} · ${row.model_label}`, 'composite_display', '样本');
-        renderSignedMetricChart('mlTopReturnChart', ranking, (row) => `${row.period_label} · ${row.model_label}`, 'top_quantile_return', '样本');
-        renderTable(document.getElementById('mlRankingTable'), ranking, [
-          { key: 'period_label', label: '周期' },
-          { key: 'model_label', label: '模型' },
-          { key: 'is_champion', label: '冠军', format: (value) => value ? '是' : '-' },
-          { key: 'is_usable', label: '可用于推荐', format: (value) => value ? '通过' : '未通过' },
-          { key: 'usable_capabilities', label: '已验证能力', format: (value) => Array.isArray(value) && value.length ? value.join('、') : '未通过' },
-          { key: 'training_rows', label: '训练样本', format: (value) => formatCount(value) },
-          { key: 'validation_rows', label: '验证样本', format: (value) => formatCount(value) },
-          { key: 'mae', label: 'MAE', format: (value) => formatNumber(value, 4) },
-          { key: 'rank_ic', label: 'Rank IC', format: (value) => formatNumber(value, 4) },
-          { key: 'auc', label: 'AUC', format: (value) => formatNumber(value, 4) },
-          { key: 'directional_accuracy', label: '方向准确率', format: (value) => formatPct(Number(value || 0) * 100) },
-          { key: 'top_quantile_return', label: 'Top10%净收益', format: (value) => formatPct(value, 2, true) },
-          { key: 'long_short_spread', label: '多空差', format: (value) => formatPct(value, 2, true) },
-          { key: 'activation_quality_score', label: '激活质量', format: (value) => formatNumber(value, 4) },
-          { key: 'composite_score', label: '综合分', format: (value) => formatNumber(value, 4) },
-        ]);
-        renderMLTrainingRuns(data.training_runs || []);
-      }
-
-      async function loadMLTrainingStatus(options = {}) {
-        const serial = ++mlTrainingState.requestSerial;
-        try {
-          const data = await api('/api/ml/status');
-          if (serial !== mlTrainingState.requestSerial) return data;
-          renderMLTrainingStatus(data);
-          if (mlTrainingState.pollTimer) clearTimeout(mlTrainingState.pollTimer);
-          if (data.task?.running) {
-            mlTrainingState.pollTimer = setTimeout(() => loadMLTrainingStatus().catch(() => {}), 1800);
-          } else if (options.refreshAlgorithms) {
-            await loadAlgorithms();
-          }
-          return data;
-        } catch (err) {
-          if (serial === mlTrainingState.requestSerial) document.getElementById('mlStatus').textContent = `模型状态加载失败：${String(err)}`;
-          throw err;
-        }
-      }
-
-      async function startMLTraining() {
-        let config;
-        try {
-          config = mlTrainingConfigPayload();
-        } catch (err) {
-          document.getElementById('mlStatus').textContent = String(err);
-          failOperation('机器学习训练', err);
-          return;
-        }
-        document.getElementById('mlTrainBtn').disabled = true;
-        document.getElementById('mlProgressFill').style.width = '0%';
-        document.getElementById('mlStatus').textContent = '正在校验训练参数并启动后台多模型训练';
-        const taskId = armAsyncOperation('ml', '机器学习训练', `模型：${config.models.join('、')}；周期：${config.periods.join('、')}`);
-        try {
-          await api('/api/ml/train', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ config, task_id: taskId }),
-          });
-          await loadMLTrainingStatus();
-        } catch (err) {
-          document.getElementById('mlStatus').textContent = `机器学习训练启动失败：${String(err)}`;
-          document.getElementById('mlTrainBtn').disabled = false;
-          asyncOperationWatch.ml.armed = false;
-          failOperation('机器学习训练', err);
-        }
-      }
-
-      async function deleteMLTrainingRun(trainingRunId, deleteAll = false) {
-        const label = deleteAll ? '全部机器学习训练记录' : `机器学习训练记录 ${trainingRunId}`;
-        const total = mlTrainingState.payload?.training_runs?.length || 0;
-        if (!deleteAll && !trainingRunId) return;
-        if (deleteAll && !total) return;
-        if (!confirm(deleteAll ? `确定删除全部 ${formatCount(total)} 条机器学习训练记录、模型文件和训练报告吗？` : `确定删除 ${trainingRunId} 的训练记录、模型文件和训练报告吗？`)) return;
-        beginOperation('删除机器学习训练记录', label);
-        try {
-          const result = await api('/api/ml-training/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(deleteAll ? { delete_all: true } : { training_run_id: trainingRunId }),
-          });
-          completeOperation('删除机器学习训练记录', `已删除 ${formatCount(result.deleted_runs || 0)} 条训练记录、${formatCount(result.deleted_dirs || 0)} 个本地目录。`);
-          await Promise.all([loadMLTrainingStatus({ refreshAlgorithms: true }), loadMarkdownList().catch(() => {})]);
-        } catch (err) {
-          failOperation('删除机器学习训练记录', err);
+          asyncOperationWatch.mlRevalidation.armed = false;
+          failOperation(label, err);
         }
       }
 
@@ -5026,8 +4801,19 @@
         const firstLoad = !cycleTrainingState.payload;
         cycleTrainingState.payload = data;
         const task = data.task || {};
+        const revalidation = data.data_revalidation || {};
+        const revalidationPhase = String(revalidation.phase || '').toLowerCase();
+        const revalidationTerminal = ['complete', 'error', 'failed'].includes(revalidationPhase);
+        const revalidationCompletedAt = Date.parse(String(revalidation.completed_at || '').replace(' ', 'T')) || 0;
+        const trainingCompletedAt = Date.parse(String(task.completed_at || '').replace(' ', 'T')) || 0;
+        const showRevalidation = Boolean(
+          revalidation.running
+          || asyncOperationWatch.cycleRevalidation?.armed
+          || (!task.running && revalidationTerminal && revalidationCompletedAt >= trainingCompletedAt)
+        );
+        const combinedRunning = Boolean(task.running || revalidation.running);
         const config = data.config || {};
-        cycleTrainingState.running = Boolean(task.running);
+        cycleTrainingState.running = combinedRunning;
         const modelSelect = document.getElementById('cycleModels');
         const cycleSelect = document.getElementById('cycleCycles');
         const previousModels = [...modelSelect.selectedOptions].map((option) => option.value);
@@ -5070,20 +4856,41 @@
             if (value !== undefined && value !== null) document.getElementById(id).value = value;
           });
         }
-        const percent = Math.max(0, Math.min(100, Number(task.percent || 0)));
+        const visibleTask = showRevalidation ? revalidation : task;
+        const percent = Math.max(0, Math.min(100, Number(visibleTask.percent || 0)));
+        const revalidationResult = revalidation.result || {};
+        const revalidationDetails = [
+          revalidation.message || '',
+          revalidationResult.data_through ? `数据截止 ${revalidationResult.data_through}` : '',
+          revalidationResult.training_run_id ? `训练编号 ${revalidationResult.training_run_id}` : '',
+          Number(revalidationResult.validated_cycles || 0) > 0 ? `验证周期 ${formatCount(revalidationResult.validated_cycles)} 个` : '',
+          Number(revalidationResult.validation_rows || 0) > 0 ? `验证样本 ${formatCount(revalidationResult.validation_rows)} 条` : '',
+          Number(revalidationResult.usable_models || 0) > 0 ? `通过门槛模型 ${formatCount(revalidationResult.usable_models)} 个` : '',
+          revalidationResult.conclusion || '',
+        ].filter(Boolean).join('；');
         document.getElementById('cycleProgressFill').style.width = `${percent}%`;
-        document.getElementById('cycleTrainBtn').disabled = Boolean(task.running);
-        document.getElementById('cycleTrainingStatus').textContent = task.error
-          ? `${task.message || '训练失败'}：${task.error}`
-          : task.running
-            ? `${task.message || '正在训练'}（${formatNumber(percent, 1)}%）`
-            : task.message || '可修改参数后启动本地小批量训练。';
+        document.getElementById('cycleTrainBtn').disabled = combinedRunning;
+        document.querySelectorAll('[data-today-cycle-revalidate]').forEach((button) => {
+          button.disabled = Boolean(revalidation.running);
+          button.textContent = revalidation.running ? '正在更新并验证' : '数据更新并重新验证';
+        });
+        document.getElementById('cycleTrainingStatus').textContent = showRevalidation
+          ? revalidation.error
+            ? `${revalidation.message || '数据更新并重新验证失败'}：${revalidation.error}`
+            : revalidation.running
+              ? `${revalidation.message || '正在更新数据并重新验证'}（${formatNumber(percent, 1)}%）`
+              : revalidationDetails || '最新数据更新和周期顶底模型重新验证已完成。'
+          : task.error
+            ? `${task.message || '训练失败'}：${task.error}`
+            : task.running
+              ? `${task.message || '正在训练'}（${formatNumber(percent, 1)}%）`
+              : task.message || '可修改参数后启动本地小批量训练。';
         const activeCycles = Object.values(data.active_manifest?.cycles || {});
         const activeText = activeCycles.length
           ? activeCycles.map((row) => `${row.cycle_label || row.cycle_key}:${row.model_label || row.model_key}`).join(' / ')
           : '暂无合格ML模型，周期规则回退仍可扫描';
         document.getElementById('cycleStatus').textContent = `当前活动：${activeText}`;
-        const outputPath = task.output_dir || (data.training_runs || [])[0]?.output_dir || '';
+        const outputPath = revalidationResult.output_dir || task.output_dir || (data.training_runs || [])[0]?.output_dir || '';
         document.getElementById('cycleOutputPath').textContent = outputPath ? `本地产物：${outputPath}` : '';
         settleAsyncOperation('cycle', {
           running: Boolean(task.running),
@@ -5092,6 +4899,22 @@
           message: task.message,
           detail: `${task.message || '周期顶底训练已完成'}${outputPath ? `\n本地产物：${outputPath}` : ''}`,
         });
+        const shouldRefreshAfterRevalidation = Boolean(
+          asyncOperationWatch.cycleRevalidation?.armed && !revalidation.running && revalidationTerminal
+        );
+        settleAsyncOperation('cycleRevalidation', {
+          running: Boolean(revalidation.running),
+          phase: revalidation.phase,
+          error: revalidation.error,
+          message: revalidation.message,
+          detail: revalidationDetails || revalidation.message,
+        });
+        if (shouldRefreshAfterRevalidation) {
+          Promise.all([
+            loadStatus({ refreshReport: false }),
+            loadAlgorithms(),
+          ]).catch((error) => appendSystemLog('提示', '刷新周期顶底重新验证结果', String(error)));
+        }
         const ranking = data.ranking || [];
         document.getElementById('cycleSummaryStats').innerHTML = [
           { label: '当前活动版本', value: data.active_manifest?.training_run_id || '规则回退' },
@@ -5112,13 +4935,46 @@
           if (serial !== cycleTrainingState.requestSerial) return data;
           renderCycleTrainingStatus(data);
           if (cycleTrainingState.pollTimer) clearTimeout(cycleTrainingState.pollTimer);
-          if (data.task?.running) {
+          if (data.task?.running || data.data_revalidation?.running) {
             cycleTrainingState.pollTimer = setTimeout(() => loadCycleTrainingStatus().catch(() => {}), 1800);
           }
           return data;
         } catch (err) {
           if (serial === cycleTrainingState.requestSerial) document.getElementById('cycleStatus').textContent = `周期顶底状态加载失败：${String(err)}`;
           throw err;
+        }
+      }
+
+      async function startCycleDataRevalidation() {
+        const label = '数据更新并重新验证周期顶底模型';
+        document.querySelectorAll('[data-today-cycle-revalidate]').forEach((button) => {
+          button.disabled = true;
+          button.textContent = '正在更新并验证';
+        });
+        document.getElementById('cycleTrainBtn').disabled = true;
+        document.getElementById('cycleProgressFill').style.width = '0%';
+        document.getElementById('cycleTrainingStatus').textContent = '正在启动：先检查并补齐最新增量数据，成功后使用本地完整历史数据训练全部模型，并验证短中长周期、个股和 ETF';
+        const taskId = armAsyncOperation(
+          'cycleRevalidation',
+          label,
+          '先检查并补齐最新增量数据；成功后使用本地完整历史数据训练全部周期模型，并验证短中长周期、个股和 ETF',
+        );
+        try {
+          await api('/api/cycle/update-and-revalidate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ task_id: taskId }),
+          });
+          await loadCycleTrainingStatus();
+        } catch (err) {
+          document.getElementById('cycleTrainingStatus').textContent = `数据更新并重新验证启动失败：${String(err)}`;
+          document.getElementById('cycleTrainBtn').disabled = false;
+          document.querySelectorAll('[data-today-cycle-revalidate]').forEach((button) => {
+            button.disabled = false;
+            button.textContent = '数据更新并重新验证';
+          });
+          asyncOperationWatch.cycleRevalidation.armed = false;
+          failOperation(label, err);
         }
       }
 
@@ -5219,208 +5075,6 @@
         }
       }
 
-      function historicalExperimentConfigPayload() {
-        const period = document.getElementById('historicalPeriod').value;
-        const assetType = document.getElementById('historicalAssetType').value;
-        const algorithms = [...document.getElementById('historicalAlgorithms').selectedOptions].map((option) => option.value);
-        if (!algorithms.length) throw new Error('请至少选择一个推荐算法');
-        return {
-          rounds: Number(document.getElementById('historicalRounds').value || 50),
-          training_trade_days: Number(document.getElementById('historicalTrainingDays').value || 180),
-          stock_sample_size: Number(document.getElementById('historicalStockSample').value || 0),
-          etf_sample_size: Number(document.getElementById('historicalEtfSample').value || 0),
-          periods: period === 'all' ? ['daily', 'weekly', 'monthly'] : [period],
-          algorithms,
-          asset_types: assetType === 'all' ? ['stock', 'etf'] : [assetType],
-          scope: document.getElementById('historicalScope').value || 'all',
-          random_seed: Number(document.getElementById('historicalSeed').value || 20260729),
-        };
-      }
-
-      function renderHistoricalExperimentRuns(rows) {
-        const body = (rows || []).length ? rows.map((row) => {
-          const config = row.config || {};
-          const periods = (config.periods || []).map((period) => reportLabels[period] || period).join('、') || '-';
-          const selected = historicalExperimentState.selectedId === row.experiment_id;
-          return `
-            <tr>
-              <td class="nowrap">${escapeHtml(row.completed_at || row.created_at || '-')}</td>
-              <td class="code">${escapeHtml(row.experiment_id || '-')}</td>
-              <td>${formatCount(row.completed_rounds)} 轮<br><span class="muted">${escapeHtml(periods)}</span></td>
-              <td>${escapeHtml(row.cutoff_min || '-')}<br>至 ${escapeHtml(row.cutoff_max || '-')}</td>
-              <td>推荐 ${formatCount(row.trade_count)}<br>完成 ${formatCount(row.evaluated_trade_count)}</td>
-              <td>${escapeHtml(row.winner || '暂无排名')}<br><span class="muted">综合分 ${escapeHtml(formatNumber(row.winner_score, 4))}</span></td>
-              <td class="algorithm-file">${escapeHtml(row.output_dir_relative || row.output_dir || '-')}</td>
-              <td>
-                <div class="historical-result-actions">
-                  <button data-historical-action="load" data-experiment-id="${escapeHtml(row.experiment_id)}" ${selected ? 'disabled' : ''}>${selected ? '当前结果' : '加载对比'}</button>
-                  <a class="button-link" href="/api/historical-experiments/report?experiment_id=${encodeURIComponent(row.experiment_id)}" target="_blank" rel="noopener">查看报告</a>
-                  <button class="danger" data-historical-action="delete" data-experiment-id="${escapeHtml(row.experiment_id)}">删除</button>
-                </div>
-              </td>
-            </tr>
-          `;
-        }).join('') : '<tr><td colspan="8" class="muted">还没有历史随机截点盲测结果。</td></tr>';
-        document.getElementById('historicalRunsTable').innerHTML = `
-          <thead><tr><th>完成时间</th><th>实验编号</th><th>轮数/周期</th><th>随机截点范围</th><th>推荐/完成</th><th>第一名</th><th>本地文件夹</th><th>操作</th></tr></thead>
-          <tbody>${body}</tbody>
-        `;
-      }
-
-      function renderHistoricalExperimentResult(result) {
-        if (!result) return;
-        historicalExperimentState.result = result;
-        historicalExperimentState.selectedId = result.experiment_id || '';
-        const ranking = result.algorithm_ranking || [];
-        const winner = ranking.find((row) => Number(row.rank) === 1) || ranking[0] || {};
-        document.getElementById('historicalSummaryStats').innerHTML = [
-          { label: '随机历史截点', value: result.completed_rounds || 0, suffix: '轮' },
-          { label: '推荐结果', value: result.trade_count || 0, suffix: '条' },
-          { label: '已完成交易', value: result.evaluated_trade_count || 0, suffix: '条' },
-          { label: '盲测第一名', value: winner.algorithm_label || '-', suffix: winner.comparison_score === null || winner.comparison_score === undefined ? '' : ` · ${formatNumber(winner.comparison_score, 4)}` },
-        ].map((item) => `<div class="stat"><div class="stat-label">${escapeHtml(item.label)}</div><div class="stat-value ${typeof item.value === 'string' ? 'small' : ''}">${typeof item.value === 'number' ? formatCount(item.value) : escapeHtml(item.value)}${escapeHtml(item.suffix || '')}</div></div>`).join('');
-        renderSignedMetricChart('historicalAlgorithmReturnChart', ranking, (row) => `${row.algorithm_label || row.algorithm_key} v${row.algorithm_version || '-'}`, 'avg_return_pct');
-        renderRateMetricChart('historicalAlgorithmStabilityChart', ranking, (row) => `${row.algorithm_label || row.algorithm_key} · 波动 ${formatPct(row.case_return_std_pct, 2)}`, 'profitable_case_rate');
-
-        renderTable(document.getElementById('historicalRankingTable'), ranking, [
-          { key: 'rank', label: '排名' },
-          { key: 'algorithm_label', label: '算法' },
-          { key: 'tested_cases', label: '测试案例', format: (value) => formatCount(value) },
-          { key: 'recommendation_count', label: '推荐数', format: (value) => formatCount(value) },
-          { key: 'evaluated_count', label: '完成交易', format: (value) => formatCount(value) },
-          { key: 'avg_return_pct', label: '平均净收益', format: (value) => formatPct(value, 2, true), className: (row) => valueClass(row.avg_return_pct) },
-          { key: 'median_return_pct', label: '中位收益', format: (value) => formatPct(value, 2, true), className: (row) => valueClass(row.median_return_pct) },
-          { key: 'win_rate', label: '交易胜率', format: (value) => formatPct(value, 2) },
-          { key: 'profitable_case_rate', label: '盈利截点率', format: (value) => formatPct(value, 2) },
-          { key: 'case_return_std_pct', label: '截点收益波动', format: (value) => formatPct(value, 2) },
-          { key: 'avg_max_drawdown_pct', label: '平均最大回撤', format: (value) => formatPct(value, 2), className: 'negative-text' },
-          { key: 'comparison_score', label: '综合分', format: (value) => formatNumber(value, 4) },
-        ]);
-
-        renderTable(document.getElementById('historicalPairwiseTable'), result.pairwise_comparison || [], [
-          { key: 'left_label', label: '算法 A' },
-          { key: 'right_label', label: '算法 B' },
-          { key: 'matched_cases', label: '同期案例', format: (value) => formatCount(value) },
-          { key: 'left_wins', label: 'A 胜', format: (value) => formatCount(value) },
-          { key: 'ties', label: '持平', format: (value) => formatCount(value) },
-          { key: 'right_wins', label: 'B 胜', format: (value) => formatCount(value) },
-          { key: 'avg_return_difference_pct', label: '平均收益差(A-B)', format: (value) => formatPct(value, 2, true), className: (row) => valueClass(row.avg_return_difference_pct) },
-          { key: 'winner_label', label: '优胜算法' },
-        ]);
-
-        renderTable(document.getElementById('historicalPeriodTable'), result.period_ranking || [], [
-          { key: 'period_label', label: '报告周期' },
-          { key: 'algorithm_label', label: '算法' },
-          { key: 'recommendation_count', label: '推荐数', format: (value) => formatCount(value) },
-          { key: 'evaluated_count', label: '完成交易', format: (value) => formatCount(value) },
-          { key: 'avg_return_pct', label: '平均净收益', format: (value) => formatPct(value, 2, true), className: (row) => valueClass(row.avg_return_pct) },
-          { key: 'win_rate', label: '胜率', format: (value) => formatPct(value, 2) },
-          { key: 'avg_max_drawdown_pct', label: '平均最大回撤', format: (value) => formatPct(value, 2), className: 'negative-text' },
-          { key: 'ranking_score', label: '周期评分', format: (value) => formatNumber(value, 4) },
-        ]);
-        document.getElementById('historicalOutputPath').textContent = `本地结果：${result.output_dir_relative || result.output_dir || '-'}`;
-      }
-
-      function renderHistoricalExperimentStatus(data) {
-        historicalExperimentState.payload = data;
-        historicalExperimentState.running = Boolean(data.running);
-        const percent = Math.max(0, Math.min(100, Number(data.percent || 0)));
-        document.getElementById('historicalProgressFill').style.width = `${percent}%`;
-        document.getElementById('historicalStatus').textContent = data.error
-          ? `${data.message || '历史盲测失败'}：${data.error}`
-          : `${data.message || '历史盲测空闲'}${data.running || data.phase === 'complete' ? ` · ${formatNumber(percent, 1)}%` : ''}`;
-        document.getElementById('historicalRunBtn').disabled = Boolean(data.running);
-        if (data.output_dir) document.getElementById('historicalOutputPath').textContent = `本地结果：${data.output_dir}`;
-        if (data.result) renderHistoricalExperimentResult(data.result);
-        renderHistoricalExperimentRuns(data.experiments || []);
-        settleAsyncOperation('historical', {
-          running: Boolean(data.running),
-          phase: data.phase,
-          error: data.error,
-          message: data.message,
-          detail: `${data.message || '历史随机截点盲测已完成'}${data.output_dir ? `\n本地结果：${data.output_dir}` : ''}`,
-        });
-      }
-
-      async function loadHistoricalExperimentResult(experimentId) {
-        if (!experimentId) return null;
-        const result = await api(`/api/historical-experiments/result?experiment_id=${encodeURIComponent(experimentId)}`);
-        renderHistoricalExperimentResult(result);
-        renderHistoricalExperimentRuns(historicalExperimentState.payload?.experiments || []);
-        return result;
-      }
-
-      async function loadHistoricalExperimentStatus(options = {}) {
-        const serial = ++historicalExperimentState.requestSerial;
-        try {
-          const data = await api('/api/historical-experiments/status');
-          if (serial !== historicalExperimentState.requestSerial) return data;
-          renderHistoricalExperimentStatus(data);
-          if (!data.result && options.loadLatest && !historicalExperimentState.selectedId && (data.experiments || []).length) {
-            await loadHistoricalExperimentResult(data.experiments[0].experiment_id);
-          }
-          if (historicalExperimentState.pollTimer) clearTimeout(historicalExperimentState.pollTimer);
-          if (data.running) {
-            historicalExperimentState.pollTimer = setTimeout(() => loadHistoricalExperimentStatus().catch(() => {}), 1500);
-          }
-          return data;
-        } catch (err) {
-          if (serial === historicalExperimentState.requestSerial) document.getElementById('historicalStatus').textContent = `历史盲测状态加载失败：${String(err)}`;
-          throw err;
-        }
-      }
-
-      async function startHistoricalExperiment() {
-        let config;
-        try {
-          config = historicalExperimentConfigPayload();
-        } catch (err) {
-          document.getElementById('historicalStatus').textContent = String(err);
-          failOperation('历史随机截点盲测', err);
-          return;
-        }
-        document.getElementById('historicalRunBtn').disabled = true;
-        document.getElementById('historicalStatus').textContent = '正在校验实验规模并启动后台历史盲测';
-        document.getElementById('historicalProgressFill').style.width = '0%';
-        const taskId = armAsyncOperation('historical', '历史随机截点盲测', `随机轮数：${config.rounds}；周期：${config.periods.join('、')}；算法：${config.algorithms.join('、')}`);
-        try {
-          await api('/api/historical-experiments/run', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ config, task_id: taskId }),
-          });
-          historicalExperimentState.result = null;
-          historicalExperimentState.selectedId = '';
-          await loadHistoricalExperimentStatus();
-        } catch (err) {
-          document.getElementById('historicalStatus').textContent = `历史盲测启动失败：${String(err)}`;
-          document.getElementById('historicalRunBtn').disabled = false;
-          asyncOperationWatch.historical.armed = false;
-          failOperation('历史随机截点盲测', err);
-        }
-      }
-
-      async function deleteHistoricalExperiment(experimentId, deleteAll = false) {
-        const rows = historicalExperimentState.payload?.experiments || [];
-        if (!deleteAll && !experimentId) return;
-        if (deleteAll && !rows.length) return;
-        if (!confirm(deleteAll ? `确定删除全部 ${formatCount(rows.length)} 条历史盲测记录和本地报告目录吗？` : `确定删除历史盲测 ${experimentId} 及其本地报告目录吗？`)) return;
-        beginOperation('删除历史盲测记录', deleteAll ? '全部记录' : experimentId);
-        try {
-          const result = await api('/api/historical-experiments/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(deleteAll ? { delete_all: true } : { experiment_id: experimentId }),
-          });
-          historicalExperimentState.result = null;
-          historicalExperimentState.selectedId = '';
-          completeOperation('删除历史盲测记录', `已删除 ${formatCount(result.deleted_experiments || 0)} 条历史盲测记录。`);
-          await Promise.all([loadHistoricalExperimentStatus({ loadLatest: true }), loadMarkdownList().catch(() => {})]);
-        } catch (err) {
-          failOperation('删除历史盲测记录', err);
-        }
-      }
-
       function renderOverview(data) {
         const freshnessByKey = Object.fromEntries((data.freshness?.items || []).map((item) => [item.key, item]));
         document.getElementById('overviewStats').innerHTML = (data.overview || []).map((item) => `
@@ -5474,18 +5128,35 @@
         const el = document.getElementById('dataUpdateStatus');
         if (!el) return;
         const schedule = update.enabled
-          ? `自动更新：${(update.times || []).join('、') || '未设置时间'}（${update.timezone || 'Asia/Shanghai'}）`
-          : '自动更新：已关闭';
+          ? `自动增量检查：${(update.times || []).join('、') || '未设置时间'}（${update.timezone || 'Asia/Shanghai'}）`
+          : '自动增量检查：已关闭';
         const next = update.next_scheduled_at ? `下次 ${update.next_scheduled_at.replace('T', ' ')}` : '暂无下次任务';
         const last = update.last_success_at ? `最近成功 ${update.last_success_at.replace('T', ' ')}` : '尚无成功记录';
         const portfolio = update.portfolio_refresh_at ? `模拟成交已刷新 ${String(update.portfolio_refresh_at).replace('T', ' ').slice(0, 19)}` : '模拟成交尚未刷新';
+        const history = update.incremental_summary || {};
+        const stock = history.stock_history || {};
+        const etf = history.etf_history || {};
+        const checked = Number(stock.total || 0) + Number(etf.total || 0);
+        const planned = Number(stock.planned_requests || 0) + Number(etf.planned_requests || 0);
+        const current = Number(stock.already_current || 0) + Number(etf.already_current || 0);
+        const noHistory = Number(stock.skipped_checked_no_history || 0) + Number(etf.skipped_checked_no_history || 0)
+          + Number(stock.checked_no_history || 0) + Number(etf.checked_no_history || 0);
+        const unresolved = ['failed', 'incomplete', 'skipped_retry_cooldown', 'skipped_checked_incomplete']
+          .reduce((sum, key) => sum + Number(stock[key] || 0) + Number(etf[key] || 0), 0);
+        const target = update.target_trade_date ? `数据检查到 ${update.target_trade_date}` : '';
+        const issueText = update.last_update_summary_ok === false
+          ? `；上次检查尚未完成：${(update.last_update_summary_errors || []).join('；') || '仍有数据等待重试'}`
+          : '';
+        const batch = checked
+          ? `本轮检查 ${formatCount(checked)} 个标的，仅 ${formatCount(planned)} 个需要联网，${formatCount(current)} 个已是最新${noHistory ? `，${formatCount(noHistory)} 个已确认暂无历史` : ''}${unresolved ? `，${formatCount(unresolved)} 个等待重试或补齐` : ''}${issueText}`
+          : `尚无增量检查摘要${issueText}`;
         if (update.running) {
           const trigger = String(update.trigger || '').startsWith('scheduled@') ? '自动任务' : '人工任务';
           const queue = Number(update.waiting_manual || 0) > 0 ? `，另有 ${formatCount(update.waiting_manual)} 个人工任务排队` : '';
-          el.textContent = `数据更新正在运行：${trigger} · ${update.started_at || '-'}${queue}。人工点击会排队并在当前任务结束后再完整拉取一次。`;
+          el.textContent = `正在检查并补齐缺失数据：${trigger} · ${update.started_at || '-'}${queue}。已是最新的标的会直接跳过，不会重复下载。`;
           return;
         }
-        el.textContent = `${schedule} · ${next} · ${last} · ${portfolio}。人工点击“一键更新全部数据”始终强制再拉取一次。`;
+        el.textContent = `${schedule} · ${next} · ${last} · ${portfolio}${target ? ` · ${target}` : ''}。${batch}。人工点击只会重新检查缺口。`;
       }
 
       async function loadStatus(options = {}) {
@@ -5575,7 +5246,10 @@
             loadAlgorithmRuns(),
             loadExecutablePortfolio(),
           ]);
-          await refreshOpenPortfolioTradeDetail();
+          await Promise.all([
+            refreshOpenPortfolioTradeDetail(),
+            refreshOpenRankingModals(),
+          ]);
         } finally {
           backgroundRefreshRunning = false;
         }
@@ -5717,7 +5391,7 @@
       }
 
       async function runCommand(command) {
-        const buttons = [...document.querySelectorAll('button[data-command], button[data-report-period], #runSelectedAlgorithmBtn, #backtestUpdateBtn, #backtestUpdatePanelBtn')];
+        const buttons = [...document.querySelectorAll('button[data-command], button[data-report-period], #runSelectedAlgorithmBtn')];
         const reportKind = reportByCommand[command];
         const allReports = command === 'run_all_reports';
         const scope = document.getElementById('reportScope').value;
@@ -5758,8 +5432,13 @@
           if (reportKind) setActiveReport(reportKind);
           try {
             await loadStatus({ refreshReport: true });
-            if (reportKind || allReports || autoReports) await Promise.all([loadAlgorithmRuns(), loadBacktest(), loadExecutablePortfolio()]);
-            if (['update_all_data', 'update_history_cache'].includes(command)) await loadPortfolioValidation({ page: 1 });
+            if (reportKind || allReports || autoReports) await Promise.all([loadAlgorithmRuns(), loadExecutablePortfolio()]);
+            if (['update_all_data', 'update_history_cache'].includes(command)) {
+              await Promise.all([
+                loadPortfolioValidation({ page: 1 }),
+                refreshOpenRankingModals(),
+              ]);
+            }
           } catch (refreshError) {
             appendSystemLog('失败', `${operationLabel}后的页面刷新`, refreshError);
           }
@@ -5914,9 +5593,9 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ path }),
           });
-          completeOperation('删除 Markdown 文档', `已删除 ${result.path || path}；关联实验 ${formatCount(result.linked_runs_deleted || 0)} 条。`);
+          completeOperation('删除 Markdown 文档', `已删除 ${result.path || path}；关联生成记录 ${formatCount(result.linked_runs_deleted || 0)} 条。`);
           if (mdState.selectedPath === path) clearMarkdownEditor();
-          await Promise.all([loadMarkdownList(), loadAlgorithmRuns().catch(() => {}), loadBacktest().catch(() => {})]);
+          await Promise.all([loadMarkdownList(), loadAlgorithmRuns().catch(() => {})]);
         } catch (err) {
           failOperation('删除 Markdown 文档', err);
         }
@@ -5936,8 +5615,8 @@
             body: JSON.stringify({ category }),
           });
           clearMarkdownEditor();
-          completeOperation('删除 Markdown 分类', `已删除 ${formatCount(result.deleted_files || 0)} 份 Markdown；关联实验 ${formatCount(result.linked_runs_deleted || 0)} 条。`);
-          await Promise.all([loadMarkdownList(), loadAlgorithmRuns().catch(() => {}), loadBacktest().catch(() => {})]);
+          completeOperation('删除 Markdown 分类', `已删除 ${formatCount(result.deleted_files || 0)} 份 Markdown；关联生成记录 ${formatCount(result.linked_runs_deleted || 0)} 条。`);
+          await Promise.all([loadMarkdownList(), loadAlgorithmRuns().catch(() => {})]);
         } catch (err) {
           failOperation('删除 Markdown 分类', err);
         }
@@ -5990,6 +5669,14 @@
           selectedReportPeriod = button.dataset.todayReport;
           renderReportGenerationSelection();
           document.getElementById('commandPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+          return;
+        }
+        if (button.hasAttribute('data-today-ml-revalidate')) {
+          startMLDataRevalidation();
+          return;
+        }
+        if (button.hasAttribute('data-today-cycle-revalidate')) {
+          startCycleDataRevalidation();
           return;
         }
         if (button.dataset.todayTarget) setDashboardModule(button.dataset.todayTarget, { scroll: true });
@@ -6052,6 +5739,66 @@
       document.getElementById('portfolioValidationAnalyticsModal').addEventListener('click', (event) => {
         if (event.target.id === 'portfolioValidationAnalyticsModal') document.getElementById('portfolioValidationAnalyticsModal').classList.remove('open');
       });
+      document.getElementById('portfolioPnlCalendarBtn').addEventListener('click', () => openPortfolioPnlCalendar().catch((error) => failOperation('读取盈亏日历', error)));
+      document.getElementById('portfolioPnlCalendarRefreshBtn').addEventListener('click', () => runRefreshAction('刷新盈亏日历', loadPortfolioPnlCalendar).catch(() => {}));
+      document.getElementById('portfolioPnlCalendarViewTabs').addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-pnl-calendar-view]');
+        if (button) loadPortfolioPnlCalendar({ view: button.dataset.pnlCalendarView }).catch((error) => failOperation('切换盈亏日历周期', error));
+      });
+      document.getElementById('portfolioPnlCalendarStatusTabs').addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-pnl-calendar-status]');
+        if (button) loadPortfolioPnlCalendar({ status: button.dataset.pnlCalendarStatus }).catch((error) => failOperation('筛选盈亏明细', error));
+      });
+      document.getElementById('portfolioPnlCalendarGrid').addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-pnl-period-anchor]');
+        if (button) {
+          loadPortfolioPnlCalendar({ anchor: button.dataset.pnlPeriodAnchor })
+            .then(() => document.getElementById('portfolioPnlCalendarDetailsTitle').scrollIntoView({ behavior: 'smooth', block: 'start' }))
+            .catch((error) => failOperation('读取时期盈亏详情', error));
+        }
+      });
+      ['portfolioPnlCalendarPrevBtn', 'portfolioPnlCalendarNextBtn', 'portfolioPnlCalendarTodayBtn'].forEach((id) => {
+        document.getElementById(id).addEventListener('click', (event) => {
+          const anchor = event.currentTarget.dataset.pnlCalendarAnchor || '';
+          if (anchor) loadPortfolioPnlCalendar({ anchor }).catch((error) => failOperation('切换盈亏日历日期', error));
+        });
+      });
+      document.getElementById('portfolioPnlCalendarDetails').addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-pnl-trade-id]');
+        if (button) openPortfolioTradeDetail(button.dataset.pnlTradeId);
+      });
+      document.getElementById('closePortfolioPnlCalendarBtn').addEventListener('click', () => document.getElementById('portfolioPnlCalendarModal').classList.remove('open'));
+      document.getElementById('portfolioPnlCalendarModal').addEventListener('click', (event) => {
+        if (event.target.id === 'portfolioPnlCalendarModal') document.getElementById('portfolioPnlCalendarModal').classList.remove('open');
+      });
+      document.getElementById('portfolioProfitRankingBtn').addEventListener('click', () => openPortfolioProfitRanking().catch((error) => failOperation('读取盈利排行榜', error)));
+      document.getElementById('portfolioProfitRankingRefreshBtn').addEventListener('click', () => runRefreshAction('刷新盈利排行榜', loadPortfolioProfitRanking).catch(() => {}));
+      document.getElementById('portfolioProfitRankingAlgorithm').addEventListener('change', (event) => {
+        portfolioProfitRankingState.algorithm = event.target.value || '';
+        loadPortfolioProfitRanking().catch((error) => failOperation('筛选盈利排行榜', error));
+      });
+      document.getElementById('portfolioProfitRankingAssetType').addEventListener('change', (event) => {
+        portfolioProfitRankingState.assetType = event.target.value || '';
+        loadPortfolioProfitRanking().catch((error) => failOperation('筛选盈利排行榜', error));
+      });
+      document.getElementById('portfolioProfitRankingTable').addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-profit-trade-id]');
+        if (button) openPortfolioTradeDetail(button.dataset.profitTradeId);
+      });
+      document.getElementById('closePortfolioProfitRankingBtn').addEventListener('click', () => document.getElementById('portfolioProfitRankingModal').classList.remove('open'));
+      document.getElementById('portfolioProfitRankingModal').addEventListener('click', (event) => {
+        if (event.target.id === 'portfolioProfitRankingModal') document.getElementById('portfolioProfitRankingModal').classList.remove('open');
+      });
+      document.getElementById('industryVolumeRankingBtn').addEventListener('click', () => openIndustryVolumeRanking().catch((error) => failOperation('读取行业成交量排行榜', error)));
+      document.getElementById('industryVolumeRankingRefreshBtn').addEventListener('click', () => runRefreshAction('刷新行业成交量排行榜', loadIndustryVolumeRanking).catch(() => {}));
+      document.getElementById('industryVolumeRankingTabs').addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-industry-volume-view]');
+        if (button) setIndustryVolumeRankingView(button.dataset.industryVolumeView);
+      });
+      document.getElementById('closeIndustryVolumeRankingBtn').addEventListener('click', () => document.getElementById('industryVolumeRankingModal').classList.remove('open'));
+      document.getElementById('industryVolumeRankingModal').addEventListener('click', (event) => {
+        if (event.target.id === 'industryVolumeRankingModal') document.getElementById('industryVolumeRankingModal').classList.remove('open');
+      });
       document.getElementById('portfolioValidationPager').addEventListener('click', (event) => {
         const button = event.target.closest('button[data-validation-page]');
         if (!button || button.disabled) return;
@@ -6070,7 +5817,27 @@
         if (button) deleteHolding(button.dataset.holdingDelete);
       });
       document.getElementById('runSelectedAlgorithmBtn').addEventListener('click', () => runCommand(commandByReport[selectedReportPeriod] || 'run_daily'));
-      document.getElementById('algorithmRunsRefreshBtn').addEventListener('click', () => runRefreshAction('刷新算法实验记录', loadAlgorithmRuns).catch(() => {}));
+      document.getElementById('currentAlgorithmsRefreshBtn').addEventListener('click', () => runRefreshAction('刷新当前推荐算法', loadAlgorithms).catch(() => {}));
+      document.getElementById('currentAlgorithmsHelpBtn').addEventListener('click', () => {
+        document.getElementById('helpModal').classList.add('open');
+        setHelpTab('algorithms').catch((error) => failOperation('打开算法说明', error));
+      });
+      document.getElementById('currentAlgorithmGenerateBtn').addEventListener('click', () => {
+        document.getElementById('commandPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+      document.getElementById('currentAlgorithmPortfolioBtn').addEventListener('click', () => {
+        setDashboardModule('portfolio', { scroll: true });
+        loadExecutablePortfolio().catch((error) => failOperation('刷新今日可执行组合', error));
+      });
+      document.getElementById('currentAlgorithmCycleBtn').addEventListener('click', () => {
+        setDashboardModule('cycles', { scroll: true });
+      });
+      document.getElementById('currentAlgorithmCards').addEventListener('click', (event) => {
+        const button = event.target.closest('[data-current-algorithm]');
+        if (!button || button.disabled) return;
+        applySelectedAlgorithm(button.dataset.currentAlgorithm, { scrollToCommand: true });
+      });
+      document.getElementById('algorithmRunsRefreshBtn').addEventListener('click', () => runRefreshAction('刷新报告生成记录', loadAlgorithmRuns).catch(() => {}));
       document.getElementById('algorithmRunsDeleteAllBtn').addEventListener('click', openAlgorithmDeleteAll);
       document.getElementById('algorithmRunsPageSize').addEventListener('change', (event) => {
         algorithmRunsState.pageSize = Number(event.target.value || 10);
@@ -6088,20 +5855,6 @@
         if (button.dataset.algorithmAction === 'view') openAlgorithmRunReport(button.dataset.runId);
         if (button.dataset.algorithmAction === 'delete') openAlgorithmDelete(button.dataset.runId);
       });
-      document.getElementById('backtestUpdateBtn').addEventListener('click', updateBacktest);
-      document.getElementById('backtestUpdatePanelBtn').addEventListener('click', updateBacktest);
-      document.getElementById('backtestRefreshBtn').addEventListener('click', () => runRefreshAction('刷新回测结果', loadBacktest).catch(() => {}));
-      document.getElementById('mlTrainBtn').addEventListener('click', startMLTraining);
-      document.getElementById('mlFullSampleBtn').addEventListener('click', applyMLFullSamplePreset);
-      document.getElementById('mlRefreshBtn').addEventListener('click', () => runRefreshAction('刷新机器学习模型状态', () => loadMLTrainingStatus({ refreshAlgorithms: true })).catch(() => {}));
-      document.getElementById('mlDeleteAllBtn').addEventListener('click', () => deleteMLTrainingRun('', true));
-      document.getElementById('mlRunsTable').addEventListener('click', (event) => {
-        const button = event.target.closest('button[data-ml-delete]');
-        if (!button || button.disabled) return;
-        deleteMLTrainingRun(button.dataset.mlDelete);
-      });
-      document.getElementById('modelGovernanceRefreshBtn').addEventListener('click', () => runRefreshAction('刷新模型治理状态', loadModelGovernance).catch(() => {}));
-      document.getElementById('modelGovernanceEvaluateBtn').addEventListener('click', evaluateModelGovernance);
       document.getElementById('cycleTrainBtn').addEventListener('click', startCycleTraining);
       document.getElementById('cycleFullSampleBtn').addEventListener('click', applyCycleFullSamplePreset);
       document.getElementById('cycleRefreshBtn').addEventListener('click', () => runRefreshAction('刷新周期顶底模型状态', loadCycleTrainingStatus).catch(() => {}));
@@ -6116,57 +5869,15 @@
       ['cycleRunFilter', 'cycleRankCycleFilter', 'cycleRankModelFilter', 'cycleRankUsableFilter'].forEach((id) => {
         document.getElementById(id).addEventListener('change', renderCycleRanking);
       });
-      document.getElementById('historicalRunBtn').addEventListener('click', startHistoricalExperiment);
-      document.getElementById('historicalRefreshBtn').addEventListener('click', () => runRefreshAction('刷新历史盲测结果', () => loadHistoricalExperimentStatus({ loadLatest: true })).catch(() => {}));
-      document.getElementById('historicalDeleteAllBtn').addEventListener('click', () => deleteHistoricalExperiment('', true));
-      document.getElementById('historicalRunsTable').addEventListener('click', (event) => {
-        const button = event.target.closest('button[data-historical-action]');
-        if (!button || button.disabled) return;
-        if (button.dataset.historicalAction === 'delete') {
-          deleteHistoricalExperiment(button.dataset.experimentId);
-          return;
-        }
-        if (button.dataset.historicalAction !== 'load') return;
-        loadHistoricalExperimentResult(button.dataset.experimentId).catch((err) => {
-          document.getElementById('historicalStatus').textContent = `历史实验结果加载失败：${String(err)}`;
-        });
-      });
-      ['backtestPeriodFilter', 'backtestAlgorithmFilter', 'backtestScopeFilter', 'backtestAssetFilter', 'backtestOutcomeFilter', 'backtestSortFilter', 'backtestPageSize'].forEach((id) => {
-        document.getElementById(id).addEventListener('change', () => {
-          backtestState.page = 1;
-          loadBacktest({ page: 1 }).catch(() => {});
-        });
-      });
-      document.getElementById('backtestApplyFiltersBtn').addEventListener('click', () => loadBacktest({ page: 1 }).catch(() => {}));
-      document.getElementById('backtestResetFiltersBtn').addEventListener('click', () => resetBacktestFilters().catch(() => {}));
-      document.getElementById('backtestSymbolFilter').addEventListener('change', () => loadBacktest({ page: 1 }).catch(() => {}));
-      document.getElementById('backtestSymbolFilter').addEventListener('keydown', (event) => {
-        if (event.key !== 'Enter') return;
-        event.preventDefault();
-        loadBacktest({ page: 1 }).catch(() => {});
-      });
-      document.getElementById('backtestDetailPager').addEventListener('click', (event) => {
-        const button = event.target.closest('button[data-backtest-page]');
-        if (!button || button.disabled) return;
-        loadBacktest({ page: Number(button.dataset.backtestPage), readControls: false }).catch(() => {});
-      });
-      document.getElementById('algorithmSelect').addEventListener('change', () => {
-        ensureSelectedReportPeriodSupported();
-        renderAlgorithmHint();
-        renderReportGenerationSelection();
-        syncReportPanelControls();
-        loadReport(currentReport);
+      document.getElementById('algorithmSelect').addEventListener('change', (event) => {
+        applySelectedAlgorithm(event.target.value);
       });
       document.getElementById('reportViewScope').addEventListener('change', (event) => {
         document.getElementById('reportScope').value = event.target.value;
         loadReport(currentReport);
       });
       document.getElementById('reportViewAlgorithm').addEventListener('change', (event) => {
-        document.getElementById('algorithmSelect').value = event.target.value;
-        ensureSelectedReportPeriodSupported();
-        renderAlgorithmHint();
-        renderReportGenerationSelection();
-        loadReport(currentReport);
+        applySelectedAlgorithm(event.target.value);
       });
       bindReportViewerControls('center');
       bindReportViewerControls('algorithm');
@@ -6206,7 +5917,7 @@
         document.getElementById('overviewModal').classList.add('open');
         await loadStatus({ refreshReport: false });
       });
-      document.getElementById('overviewRefreshBtn').addEventListener('click', () => runRefreshAction('刷新当前全量信息', () => loadStatus({ refreshReport: false })).catch(() => {}));
+      document.getElementById('overviewRefreshBtn').addEventListener('click', () => runRefreshAction('刷新当前数据概况', () => loadStatus({ refreshReport: false })).catch(() => {}));
       document.getElementById('closeOverviewBtn').addEventListener('click', () => document.getElementById('overviewModal').classList.remove('open'));
       document.getElementById('overviewModal').addEventListener('click', (event) => {
         if (event.target.id === 'overviewModal') document.getElementById('overviewModal').classList.remove('open');
@@ -6267,11 +5978,8 @@
         await Promise.all([
           loadStatus({ refreshReport: true }),
           loadAlgorithmRuns(),
-          loadBacktest(),
-          loadMLTrainingStatus(),
-          loadModelGovernance(),
+          loadMLModelStatus(),
           loadCycleTrainingStatus(),
-          loadHistoricalExperimentStatus({ loadLatest: true }),
           loadConfigs(),
           loadExecutablePortfolio(),
         ]);

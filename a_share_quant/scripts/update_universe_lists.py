@@ -186,13 +186,15 @@ def classify_etf(name: str) -> tuple[str, str, str]:
     return "主题", "其他", name.replace("ETF", "")
 
 
-def update_stocks(ak, root: Path = ROOT) -> pd.DataFrame:
+def update_stocks(ak, root: Path = ROOT, *, require_fresh_snapshot: bool = False) -> pd.DataFrame:
     spot_path = root / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv"
     raw, source_func, source_error = _try_call(ak, [
         "stock_zh_a_spot_em",
         "stock_zh_a_spot_tx",
         "stock_zh_a_spot",
     ])
+    if raw.empty and require_fresh_snapshot:
+        raise RuntimeError(f"个股全市场快照接口失败：{source_error or 'empty response'}")
     if raw.empty and spot_path.exists():
         try:
             cached_spot = pd.read_csv(spot_path, dtype={"代码": str, "code": str})
@@ -287,15 +289,19 @@ def update_stocks(ak, root: Path = ROOT) -> pd.DataFrame:
     return out
 
 
-def update_etfs(ak, root: Path = ROOT) -> pd.DataFrame:
+def update_etfs(ak, root: Path = ROOT, *, require_fresh_snapshot: bool = False) -> pd.DataFrame:
     spot_path = root / "data" / "cache" / "spot" / "fund_etf_spot_em.csv"
     from_cache = False
     try:
         raw = ak.fund_etf_spot_em()
-    except Exception:
+    except Exception as exc:
+        if require_fresh_snapshot:
+            raise RuntimeError(f"ETF全市场快照接口失败：{type(exc).__name__}: {exc}") from exc
         raw = pd.read_csv(spot_path, dtype={"代码": str}) if spot_path.exists() else pd.DataFrame()
         from_cache = True
     if raw.empty:
+        if require_fresh_snapshot:
+            raise RuntimeError("ETF全市场快照接口返回空数据")
         raise RuntimeError("ETF实时行情和全市场行情缓存均不可用")
     spot_path.parent.mkdir(parents=True, exist_ok=True)
     if not from_cache:
@@ -360,16 +366,51 @@ def write_markdown(stocks: pd.DataFrame, etfs: pd.DataFrame, root: Path = ROOT) 
 
 
 if __name__ == "__main__":
+    # 命令行入口也遵守统一时间桶；底层 update_stocks/update_etfs 仅供已经
+    # 判断“确有新时段”的更新协调器调用，避免人工连续执行时重复拉全市场。
+    import datetime as dt
     import akshare as ak
 
-    stocks = update_stocks(ak)
-    etfs = update_etfs(ak)
-    write_markdown(stocks, etfs)
-    etf_100b = int((etfs["scale"] >= MIN_ETF_SCALE).sum())
-    print(f"stock_list_updated={len(stocks)}")
-    print(f"stock_min_market_cap={stocks['market_cap'].min():.0f}")
-    print(f"etf_list_updated={len(etfs)}")
-    print(f"etf_scale_100b_or_above={etf_100b}")
-    print(f"stocks_csv={ROOT / 'lists' / 'stocks.csv'}")
-    print(f"etfs_csv={ROOT / 'lists' / 'etfs.csv'}")
-    print(f"detail_md={ROOT / 'lists' / '名单明细.md'}")
+    from scripts.update_all_data import refresh_market_snapshots, refresh_trade_calendar
+    from src.incremental_update import latest_complete_trade_date
+
+    now = dt.datetime.now().replace(tzinfo=None)
+    trading_dates, calendar_coverage, calendar_summary = refresh_trade_calendar(
+        ak,
+        now,
+        root=ROOT,
+    )
+    target_trade_date = latest_complete_trade_date(
+        now,
+        trading_dates,
+        calendar_complete_through=calendar_coverage,
+    )
+    print(
+        f"trade_calendar_status={calendar_summary.get('status', '')};"
+        f"rows={calendar_summary.get('rows', 0)};"
+        f"error={calendar_summary.get('error', '')}"
+    )
+    if not trading_dates or target_trade_date not in set(trading_dates):
+        detail = calendar_summary.get("error") or "本地和数据源均无可用交易日历"
+        print(f"incremental_update_error=无法确认最近交易日，本轮未继续检查，避免制造虚假缺口：{detail}")
+        raise SystemExit(1)
+    stocks, etfs, results = refresh_market_snapshots(
+        ak,
+        now,
+        target_trade_date,
+        root=ROOT,
+        is_trading_day=now.date() in set(trading_dates) if trading_dates else None,
+    )
+    for asset_type, item in results.items():
+        print(
+            f"{asset_type}_snapshot_status={item.get('status', '')};"
+            f"rows={item.get('rows', 0)};bucket={item.get('bucket', '')};"
+            f"error={item.get('error', '')}"
+        )
+    print(f"stock_list_rows={len(stocks)}")
+    print(f"etf_list_rows={len(etfs)}")
+    if (
+        calendar_summary.get("status") in {"failed", "skipped_retry_cooldown"}
+        or any(not item.get("ok", False) for item in results.values())
+    ):
+        raise SystemExit(1)

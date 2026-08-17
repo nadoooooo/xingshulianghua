@@ -31,6 +31,8 @@ from src.backtest_engine import (
 )
 from src.cycle_engine import (
     CYCLE_FEATURE_COLUMNS,
+    CYCLE_LABELS,
+    CYCLE_MODEL_LABELS,
     active_cycle_manifest,
     cycle_status_payload as cycle_engine_status_payload,
     load_cycle_config,
@@ -47,12 +49,15 @@ from src.historical_experiment import (
 )
 from src.ml_engine import (
     FEATURE_COLUMNS,
+    MODEL_LABELS,
+    PERIOD_HORIZONS,
     active_ml_manifest,
     load_ml_config,
     ml_status_payload as ml_engine_status_payload,
     run_ml_training,
     validate_ml_training_config,
 )
+from src.incremental_update import parse_date_value, read_json
 from src.model_governance import evaluate_challenger_promotion, model_governance_payload
 from src.portfolio_engine import (
     build_executable_portfolio,
@@ -62,6 +67,9 @@ from src.portfolio_engine import (
     upsert_portfolio_holding,
 )
 from src.portfolio_validation import (
+    industry_volume_ranking_payload,
+    portfolio_pnl_calendar_payload,
+    portfolio_profit_ranking_payload,
     portfolio_trade_detail_payload,
     portfolio_validation_payload,
     update_portfolio_validation,
@@ -130,6 +138,22 @@ ML_TRAINING_STATE = {
     "result": None,
     "automatic": False,
 }
+ML_DATA_REVALIDATION_RUN_LOCK = threading.Lock()
+ML_DATA_REVALIDATION_STATE_LOCK = threading.Lock()
+ML_DATA_REVALIDATION_STATE = {
+    "running": False,
+    "phase": "idle",
+    "message": "尚未启动数据更新并重新验证",
+    "percent": 0.0,
+    "started_at": None,
+    "completed_at": None,
+    "task_id": None,
+    "data_update_run_id": None,
+    "training_run_id": None,
+    "error": None,
+    "config": None,
+    "result": None,
+}
 CYCLE_TRAINING_RUN_LOCK = threading.Lock()
 CYCLE_TRAINING_STATE_LOCK = threading.Lock()
 CYCLE_TRAINING_STATE = {
@@ -145,8 +169,27 @@ CYCLE_TRAINING_STATE = {
     "config": None,
     "result": None,
 }
+CYCLE_DATA_REVALIDATION_RUN_LOCK = threading.Lock()
+CYCLE_DATA_REVALIDATION_STATE_LOCK = threading.Lock()
+CYCLE_DATA_REVALIDATION_STATE = {
+    "running": False,
+    "phase": "idle",
+    "message": "尚未启动周期顶底数据更新并重新验证",
+    "percent": 0.0,
+    "started_at": None,
+    "completed_at": None,
+    "task_id": None,
+    "data_update_run_id": None,
+    "training_run_id": None,
+    "error": None,
+    "config": None,
+    "result": None,
+}
 PROJECT_PYTHON = ROOT / ".venv" / "bin" / "python"
 PYTHON = PROJECT_PYTHON if PROJECT_PYTHON.exists() else Path(sys.executable)
+FULL_TRAINING_MAX_ROWS = 500_000
+FULL_VALIDATION_MAX_ROWS = 200_000
+
 COMMANDS = {
     "update_all_data": [str(PYTHON), "-B", str(ROOT / "scripts" / "update_all_data.py")],
     "update_history_cache": [str(PYTHON), "-B", str(ROOT / "scripts" / "update_history_cache.py")],
@@ -157,8 +200,8 @@ COMMANDS = {
     "test_gateway": [str(PYTHON), "-B", str(ROOT / "scripts" / "test_vnpy_gateway.py")],
 }
 COMMAND_LABELS = {
-    "update_all_data": "一键更新全部数据",
-    "update_history_cache": "更新历史缓存",
+    "update_all_data": "检查并更新增量数据",
+    "update_history_cache": "检查历史增量",
     "run_daily": "生成日报",
     "run_weekly": "生成周报",
     "run_monthly": "生成月报",
@@ -393,24 +436,38 @@ def validate_config_values(parsed: dict[str, dict]) -> None:
         number(data_cfg["history_request_retries"], "data.history_request_retries", minimum=1, maximum=10)
     if "history_retry_delay_seconds" in data_cfg:
         number(data_cfg["history_retry_delay_seconds"], "data.history_retry_delay_seconds", minimum=0, maximum=30)
-    schedule_cfg = data_cfg.get("scheduled_full_update", {})
+    for cooldown_key in [
+        "history_retry_cooldown_minutes",
+        "aux_retry_cooldown_minutes",
+        "fundamental_retry_cooldown_minutes",
+        "calendar_retry_cooldown_minutes",
+        "snapshot_retry_cooldown_minutes",
+    ]:
+        if cooldown_key in data_cfg:
+            number(data_cfg[cooldown_key], f"data.{cooldown_key}", minimum=0, maximum=1440)
+    schedule_key = (
+        "scheduled_incremental_update"
+        if "scheduled_incremental_update" in data_cfg
+        else "scheduled_full_update"
+    )
+    schedule_cfg = data_cfg.get(schedule_key, {})
     if not isinstance(schedule_cfg, dict):
-        errors.append("data.scheduled_full_update必须是键值对")
+        errors.append(f"data.{schedule_key}必须是键值对")
     else:
         schedule_times = schedule_cfg.get("times", [])
         if not isinstance(schedule_times, list):
-            errors.append("data.scheduled_full_update.times必须是时间列表")
+            errors.append(f"data.{schedule_key}.times必须是时间列表")
         else:
             for raw_time in schedule_times:
                 value = str(raw_time).strip()
                 match = re.fullmatch(r"(\d{2}):(\d{2})", value)
                 if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
-                    errors.append(f"data.scheduled_full_update.times包含无效时间：{value}")
+                    errors.append(f"data.{schedule_key}.times包含无效时间：{value}")
         timezone_name = str(schedule_cfg.get("timezone", "Asia/Shanghai")).strip()
         try:
             ZoneInfo(timezone_name)
         except Exception:
-            errors.append(f"data.scheduled_full_update.timezone无效：{timezone_name}")
+            errors.append(f"data.{schedule_key}.timezone无效：{timezone_name}")
     for key, default, label in [
         ("stock_pool_file", "lists/stocks.csv", "个股池文件"),
         ("etf_pool_file", "lists/etfs.csv", "ETF 池文件"),
@@ -1242,7 +1299,7 @@ def add_pool_instrument(
             "pool_path": display_project_path(path),
             "database_table": POOL_ASSETS[key]["pool_table"],
             "manual_preserved": True,
-            "update_hint": "下次点击“更新历史缓存”或“一键更新全部数据”时会自动更新该标的行情；自动重建基础名单也不会移除它。",
+            "update_hint": "下次点击“检查历史增量”或“检查并更新增量数据”时会自动补齐该标的行情；自动重建基础名单也不会移除它。",
             "warning": markdown_warning,
         }
 
@@ -4032,18 +4089,33 @@ def _update_ml_training_state(values: dict) -> None:
         ML_TRAINING_STATE.update(values)
 
 
+def _update_ml_data_revalidation_state(values: dict) -> None:
+    with ML_DATA_REVALIDATION_STATE_LOCK:
+        ML_DATA_REVALIDATION_STATE.update(values)
+
+
+def ml_data_revalidation_status_payload() -> dict:
+    with ML_DATA_REVALIDATION_STATE_LOCK:
+        return json.loads(json.dumps(ML_DATA_REVALIDATION_STATE, ensure_ascii=False, default=str))
+
+
 def ml_training_status_payload() -> dict:
     with ML_TRAINING_STATE_LOCK:
         state = json.loads(json.dumps(ML_TRAINING_STATE, ensure_ascii=False, default=str))
     engine = ml_engine_status_payload(ROOT, DB_PATH)
-    return {**engine, "task": state}
+    return {
+        **engine,
+        "task": state,
+        "data_revalidation": ml_data_revalidation_status_payload(),
+    }
 
 
-def start_ml_training(raw_config: dict | None = None, automatic: bool = False, task_id: str = "") -> dict:
-    config = load_ml_config(ROOT, raw_config)
-    validate_ml_training_config(config)
-    if not ML_TRAINING_RUN_LOCK.acquire(blocking=False):
-        return {"ok": False, "status": 409, "error": "已有机器学习训练正在运行，请等待当前训练完成"}
+def _begin_ml_training(
+    config: dict,
+    automatic: bool = False,
+    task_id: str = "",
+    db_path: Path | None = None,
+) -> tuple[str, str]:
     started_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
     history_task_id = str(task_id or "").strip() or f"ml-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
     record_task_event({
@@ -4051,7 +4123,7 @@ def start_ml_training(raw_config: dict | None = None, automatic: bool = False, t
         "category": "training", "source": "automatic" if automatic else "web",
         "detail": "自动重训" if automatic else "后台训练已启动",
         "current_step": "准备历史行情、结果样本和时序验证",
-    })
+    }, db_path)
     _update_ml_training_state({
         "running": True,
         "phase": "preparing",
@@ -4066,57 +4138,95 @@ def start_ml_training(raw_config: dict | None = None, automatic: bool = False, t
         "result": None,
         "automatic": bool(automatic),
     })
+    return started_at, history_task_id
 
+
+def _execute_ml_training(
+    root: Path,
+    db_path: Path,
+    config: dict,
+    history_task_id: str,
+    progress_hook=None,
+) -> dict:
     def progress(values: dict) -> None:
         clean = dict(values or {})
         result = clean.get("result")
         if isinstance(result, dict):
             clean["output_dir"] = result.get("output_dir")
         _update_ml_training_state(clean)
+        if progress_hook is not None:
+            try:
+                progress_hook(clean)
+            except Exception:
+                # 组合任务的展示/日志同步失败不应中断已经开始的模型训练。
+                pass
         message = str(clean.get("message") or "").strip()
         if message:
             record_task_event({
                 "action": "step", "task_id": history_task_id, "label": "机器学习训练",
                 "category": "training", "current_step": message,
-            })
+            }, db_path)
+
+    try:
+        result = run_ml_training(root, db_path, config, progress=progress)
+        completed_at = result.get("completed_at") or pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+        _update_ml_training_state({
+            "running": False,
+            "phase": "complete",
+            "message": "多模型训练、时序验证和冠军模型注册已完成",
+            "percent": 100.0,
+            "completed_at": completed_at,
+            "training_run_id": result.get("training_run_id"),
+            "output_dir": result.get("output_dir"),
+            "error": None,
+            "result": result,
+        })
+        record_task_event({
+            "action": "complete", "task_id": history_task_id, "label": "机器学习训练",
+            "category": "training", "detail": "多模型训练、时序验证和冠军模型注册已完成",
+        }, db_path)
+        return {"ok": True, "result": result, "completed_at": completed_at}
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        completed_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+        _update_ml_training_state({
+            "running": False,
+            "phase": "error",
+            "message": "机器学习训练运行失败",
+            "percent": 100.0,
+            "completed_at": completed_at,
+            "error": error,
+        })
+        record_task_event({
+            "action": "failed", "task_id": history_task_id, "label": "机器学习训练",
+            "category": "training", "detail": error, "error": error,
+        }, db_path)
+        return {"ok": False, "error": error, "completed_at": completed_at}
+
+
+def start_ml_training(raw_config: dict | None = None, automatic: bool = False, task_id: str = "") -> dict:
+    config = load_ml_config(ROOT, raw_config)
+    validate_ml_training_config(config)
+    if not ML_TRAINING_RUN_LOCK.acquire(blocking=False):
+        return {"ok": False, "status": 409, "error": "已有机器学习训练或数据更新验证正在运行，请等待当前任务完成"}
+    try:
+        started_at, history_task_id = _begin_ml_training(config, automatic, task_id, DB_PATH)
+    except Exception:
+        ML_TRAINING_RUN_LOCK.release()
+        raise
 
     def worker() -> None:
         try:
-            result = run_ml_training(ROOT, DB_PATH, config, progress=progress)
-            _update_ml_training_state({
-                "running": False,
-                "phase": "complete",
-                "message": "多模型训练、时序验证和冠军模型注册已完成",
-                "percent": 100.0,
-                "completed_at": result.get("completed_at") or pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "training_run_id": result.get("training_run_id"),
-                "output_dir": result.get("output_dir"),
-                "error": None,
-                "result": result,
-            })
-            record_task_event({
-                "action": "complete", "task_id": history_task_id, "label": "机器学习训练",
-                "category": "training", "detail": "多模型训练、时序验证和冠军模型注册已完成",
-            })
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            _update_ml_training_state({
-                "running": False,
-                "phase": "error",
-                "message": "机器学习训练运行失败",
-                "percent": 100.0,
-                "completed_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "error": error,
-            })
-            record_task_event({
-                "action": "failed", "task_id": history_task_id, "label": "机器学习训练",
-                "category": "training", "detail": error, "error": error,
-            })
+            _execute_ml_training(ROOT, DB_PATH, config, history_task_id)
         finally:
             ML_TRAINING_RUN_LOCK.release()
 
-    thread = threading.Thread(target=worker, name="ml-training", daemon=True)
-    thread.start()
+    try:
+        thread = threading.Thread(target=worker, name="ml-training", daemon=True)
+        thread.start()
+    except Exception:
+        ML_TRAINING_RUN_LOCK.release()
+        raise
     return {
         "ok": True,
         "started": True,
@@ -4133,25 +4243,39 @@ def _update_cycle_training_state(values: dict) -> None:
         CYCLE_TRAINING_STATE.update(values)
 
 
+def _update_cycle_data_revalidation_state(values: dict) -> None:
+    with CYCLE_DATA_REVALIDATION_STATE_LOCK:
+        CYCLE_DATA_REVALIDATION_STATE.update(values)
+
+
+def cycle_data_revalidation_status_payload() -> dict:
+    with CYCLE_DATA_REVALIDATION_STATE_LOCK:
+        return json.loads(json.dumps(CYCLE_DATA_REVALIDATION_STATE, ensure_ascii=False, default=str))
+
+
 def cycle_training_status_payload() -> dict:
     with CYCLE_TRAINING_STATE_LOCK:
         state = json.loads(json.dumps(CYCLE_TRAINING_STATE, ensure_ascii=False, default=str))
     engine = cycle_engine_status_payload(ROOT, DB_PATH)
-    return {**engine, "task": state}
+    return {
+        **engine,
+        "task": state,
+        "data_revalidation": cycle_data_revalidation_status_payload(),
+    }
 
 
-def start_cycle_training(raw_config: dict | None = None, task_id: str = "") -> dict:
-    config = load_cycle_config(ROOT, raw_config)
-    validate_cycle_training_config(config)
-    if not CYCLE_TRAINING_RUN_LOCK.acquire(blocking=False):
-        return {"ok": False, "status": 409, "error": "已有周期顶底训练正在运行，请等待当前训练完成"}
+def _begin_cycle_training(
+    config: dict,
+    task_id: str = "",
+    db_path: Path | None = None,
+) -> tuple[str, str]:
     started_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
     history_task_id = str(task_id or "").strip() or f"cycle-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
     record_task_event({
         "action": "begin", "task_id": history_task_id, "label": "周期顶底训练",
         "category": "training", "source": "web", "detail": "后台训练已启动",
         "current_step": "准备周期标签和时序验证",
-    })
+    }, db_path)
     _update_cycle_training_state({
         "running": True,
         "phase": "preparing",
@@ -4165,57 +4289,94 @@ def start_cycle_training(raw_config: dict | None = None, task_id: str = "") -> d
         "config": config,
         "result": None,
     })
+    return started_at, history_task_id
 
+
+def _execute_cycle_training(
+    root: Path,
+    db_path: Path,
+    config: dict,
+    history_task_id: str,
+    progress_hook=None,
+) -> dict:
     def progress(values: dict) -> None:
         clean = dict(values or {})
         result = clean.get("result")
         if isinstance(result, dict):
             clean["output_dir"] = result.get("output_dir")
         _update_cycle_training_state(clean)
+        if progress_hook is not None:
+            try:
+                progress_hook(clean)
+            except Exception:
+                # 组合任务的展示/日志同步失败不应中断已经开始的周期模型训练。
+                pass
         message = str(clean.get("message") or "").strip()
         if message:
             record_task_event({
                 "action": "step", "task_id": history_task_id, "label": "周期顶底训练",
                 "category": "training", "current_step": message,
-            })
+            }, db_path)
+
+    try:
+        result = run_cycle_training(root, db_path, config, progress=progress)
+        completed_at = result.get("completed_at") or pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+        _update_cycle_training_state({
+            "running": False,
+            "phase": "complete",
+            "message": "周期顶底小批量训练、时序验证、模型筛选和本地报告已完成",
+            "percent": 100.0,
+            "completed_at": completed_at,
+            "training_run_id": result.get("training_run_id"),
+            "output_dir": result.get("output_dir"),
+            "error": None,
+            "result": result,
+        })
+        record_task_event({
+            "action": "complete", "task_id": history_task_id, "label": "周期顶底训练",
+            "category": "training", "detail": "周期顶底训练、时序验证、模型筛选和本地报告已完成",
+        }, db_path)
+        return {"ok": True, "result": result, "completed_at": completed_at}
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        completed_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+        _update_cycle_training_state({
+            "running": False,
+            "phase": "error",
+            "message": "周期顶底训练运行失败",
+            "percent": 100.0,
+            "completed_at": completed_at,
+            "error": error,
+        })
+        record_task_event({
+            "action": "failed", "task_id": history_task_id, "label": "周期顶底训练",
+            "category": "training", "detail": error, "error": error,
+        }, db_path)
+        return {"ok": False, "error": error, "completed_at": completed_at}
+
+
+def start_cycle_training(raw_config: dict | None = None, task_id: str = "") -> dict:
+    config = validate_cycle_training_config(load_cycle_config(ROOT, raw_config))
+    if not CYCLE_TRAINING_RUN_LOCK.acquire(blocking=False):
+        return {"ok": False, "status": 409, "error": "已有周期顶底训练或数据更新验证正在运行，请等待当前任务完成"}
+    try:
+        started_at, history_task_id = _begin_cycle_training(config, task_id, DB_PATH)
+    except Exception:
+        CYCLE_TRAINING_RUN_LOCK.release()
+        raise
 
     def worker() -> None:
         try:
-            result = run_cycle_training(ROOT, DB_PATH, config, progress=progress)
-            _update_cycle_training_state({
-                "running": False,
-                "phase": "complete",
-                "message": "周期顶底小批量训练、模型筛选、排名和本地报告已完成",
-                "percent": 100.0,
-                "completed_at": result.get("completed_at") or pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "training_run_id": result.get("training_run_id"),
-                "output_dir": result.get("output_dir"),
-                "error": None,
-                "result": result,
-            })
-            record_task_event({
-                "action": "complete", "task_id": history_task_id, "label": "周期顶底训练",
-                "category": "training", "detail": "周期顶底训练、模型筛选和本地报告已完成",
-            })
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            _update_cycle_training_state({
-                "running": False,
-                "phase": "error",
-                "message": "周期顶底训练运行失败",
-                "percent": 100.0,
-                "completed_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "error": error,
-            })
-            record_task_event({
-                "action": "failed", "task_id": history_task_id, "label": "周期顶底训练",
-                "category": "training", "detail": error, "error": error,
-            })
+            _execute_cycle_training(ROOT, DB_PATH, config, history_task_id)
         finally:
             CYCLE_TRAINING_RUN_LOCK.release()
 
-    thread = threading.Thread(target=worker, name="cycle-training", daemon=True)
-    thread.start()
+    try:
+        thread = threading.Thread(target=worker, name="cycle-training", daemon=True)
+        thread.start()
+    except Exception:
+        CYCLE_TRAINING_RUN_LOCK.release()
+        raise
     return {
         "ok": True,
         "started": True,
@@ -4255,7 +4416,7 @@ def _data_update_config(root: Path | None = None) -> dict:
         data_cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except Exception:
         data_cfg = {}
-    raw = data_cfg.get("scheduled_full_update", {})
+    raw = data_cfg.get("scheduled_incremental_update", data_cfg.get("scheduled_full_update", {}))
     if not isinstance(raw, dict):
         raw = {}
     times = []
@@ -4561,7 +4722,7 @@ def _startup_catchup_batch(
     db_path: Path | None = None,
     now: dt.datetime | None = None,
 ) -> dict | None:
-    """启动时仅补最近一批；同批或更晚的成功全量更新都视为已经完成。"""
+    """启动时仅补最近一批；同批或更晚的成功增量检查都视为已经完成。"""
     if not config.get("run_missed_after_start"):
         return None
     batch = _latest_scheduled_data_update(config, now)
@@ -4738,6 +4899,7 @@ def execute_data_update(
     root: Path | None = None,
     runner=None,
     retry_failed_schedule: bool = False,
+    auto_generate_reports: bool = True,
 ) -> dict:
     """串行执行数据更新；每个手工请求都会排队后独立执行一次。"""
     if command not in {"update_all_data", "update_history_cache"}:
@@ -4806,7 +4968,7 @@ def execute_data_update(
         record_task_event({
             "action": "step", "task_id": history_task_id,
             "label": COMMAND_LABELS.get(command, command), "category": "data",
-            "current_step": "执行数据拉取与本地入库脚本",
+            "current_step": "检查缺失增量并写入本地数据库",
         }, selected_db)
         with sqlite3.connect(selected_db, timeout=30) as conn:
             conn.execute(
@@ -4830,13 +4992,14 @@ def execute_data_update(
         auto_reports = None
         portfolio_refresh = None
         if ok:
-            production_full_update = (
-                command == "update_all_data"
+            production_incremental_update = (
+                auto_generate_reports
+                and command == "update_all_data"
                 and runner is None
                 and selected_root.resolve() == ROOT.resolve()
                 and selected_db.resolve() == DB_PATH.resolve()
             )
-            if production_full_update:
+            if production_incremental_update:
                 record_task_event({
                     "action": "step",
                     "task_id": history_task_id,
@@ -4847,7 +5010,7 @@ def execute_data_update(
                 auto_reports = generate_all_reports(
                     task_id=f"{history_task_id}:reports",
                     source="scheduler" if str(trigger).startswith("scheduled@") else "web",
-                    detail_prefix="一键更新全部数据完成后自动执行",
+                    detail_prefix="检查并更新增量数据完成后自动执行",
                 )
                 record_task_event({
                     "action": "step",
@@ -4891,7 +5054,7 @@ def execute_data_update(
             "category": "data",
             "source": "scheduler" if str(trigger).startswith("scheduled@") else "web",
             "detail": output or ("数据更新完成" if ok else "数据更新失败"),
-            "failure_step": "执行数据拉取与本地入库脚本" if not ok else "",
+            "failure_step": "检查缺失增量并写入本地数据库" if not ok else "",
             "error": error or "",
         }, selected_db)
         return {
@@ -4942,12 +5105,575 @@ def execute_data_update(
         DATA_UPDATE_LOCK.release()
 
 
+
+def _cycle_revalidation_result_summary(data_update: dict, training: dict) -> dict:
+    validation_rows = 0
+    usable_models = 0
+    validated_cycles = 0
+    usable_cycles = 0
+    for cycle in training.get("cycles") or []:
+        validated_cycles += 1
+        models = cycle.get("models") or []
+        validation_rows += max((int(row.get("validation_rows") or 0) for row in models), default=0)
+        usable_models += sum(1 for row in models if row.get("is_usable"))
+        if any(row.get("is_usable") for row in models):
+            usable_cycles += 1
+    promotion = training.get("promotion") if isinstance(training.get("promotion"), dict) else {}
+    decisions = promotion.get("decisions") if isinstance(promotion.get("decisions"), list) else []
+    promoted_cycles = sum(
+        1 for row in decisions
+        if str((row or {}).get("status") or "") in {"晋级上线", "首次上线"}
+    )
+    if promotion.get("promoted_any"):
+        conclusion = f"{promoted_cycles or usable_cycles} 个周期模型通过验证并更新"
+    elif usable_models:
+        conclusion = "周期模型重新验证完成，现役版本继续保留"
+    else:
+        conclusion = "周期模型重新验证完成，本轮没有模型通过质量门槛"
+    return {
+        "data_update_run_id": data_update.get("run_id"),
+        "data_updated_at": data_update.get("completed_at"),
+        "training_run_id": training.get("training_run_id"),
+        "data_through": training.get("data_end"),
+        "validated_cycles": validated_cycles,
+        "usable_cycles": usable_cycles,
+        "validation_rows": validation_rows,
+        "usable_models": usable_models,
+        "conclusion": conclusion,
+        "promotion": promotion,
+        "output_dir": training.get("output_dir"),
+    }
+
+
+def _full_cycle_revalidation_config(root: Path, raw_config: dict | None = None) -> dict:
+    """构造一键重新验证专用的全量周期训练配置。"""
+    config = load_cycle_config(root, raw_config)
+    config.update({
+        # “数据更新并重新验证”不是实验室里的抽样训练：固定覆盖全部候选模型、
+        # 短中长周期、正式个股池与 ETF 池，并使用引擎允许的最大样本上限。
+        "models": list(CYCLE_MODEL_LABELS),
+        "cycles": list(CYCLE_LABELS),
+        "asset_types": ["stock", "etf"],
+        "stock_sample_size": 0,
+        "etf_sample_size": 0,
+        "max_training_rows": FULL_TRAINING_MAX_ROWS,
+        "max_validation_rows": FULL_VALIDATION_MAX_ROWS,
+        "random_validation_cutoffs": False,
+        "evaluation_only": False,
+        "training_scope": "full",
+    })
+    return validate_cycle_training_config(config)
+
+
+def start_cycle_data_revalidation(
+    raw_config: dict | None = None,
+    task_id: str = "",
+    root: Path | None = None,
+    db_path: Path | None = None,
+) -> dict:
+    """补齐缺失增量后，使用本地完整历史数据和全量配置重新训练并验证周期顶底模型。"""
+    selected_root = Path(root or ROOT).resolve()
+    selected_db = Path(
+        db_path
+        or (DB_PATH if selected_root == ROOT.resolve() else selected_root / "data" / "quant_data.sqlite")
+    ).resolve()
+    config = _full_cycle_revalidation_config(selected_root, raw_config)
+
+    if not CYCLE_DATA_REVALIDATION_RUN_LOCK.acquire(blocking=False):
+        return {"ok": False, "status": 409, "error": "已有周期顶底数据更新并重新验证任务正在运行，请等待当前任务完成"}
+    if not CYCLE_TRAINING_RUN_LOCK.acquire(blocking=False):
+        CYCLE_DATA_REVALIDATION_RUN_LOCK.release()
+        return {"ok": False, "status": 409, "error": "已有周期顶底训练正在运行，请等待当前训练完成"}
+
+    started_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+    history_task_id = str(task_id or "").strip() or f"cycle-revalidate-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    label = "数据更新并重新验证周期顶底模型"
+    _update_cycle_data_revalidation_state({
+        "running": True,
+        "phase": "updating_data",
+        "message": "正在检查正式名单、行情、历史日线和辅助数据，只补齐缺失增量并写入数据库",
+        "percent": 2.0,
+        "started_at": started_at,
+        "completed_at": None,
+        "task_id": history_task_id,
+        "data_update_run_id": None,
+        "training_run_id": None,
+        "error": None,
+        "config": config,
+        "result": None,
+    })
+    try:
+        record_task_event({
+            "action": "begin",
+            "task_id": history_task_id,
+            "label": label,
+            "category": "training",
+            "source": "web",
+            "detail": "先检查并补齐最新增量数据，成功后使用本地完整历史数据训练全部周期模型，并验证短中长周期、个股和 ETF",
+            "current_step": "正在检查并补齐缺失增量数据",
+        }, selected_db)
+    except Exception as exc:
+        _update_cycle_data_revalidation_state({
+            "running": False,
+            "phase": "error",
+            "message": "数据更新并重新验证启动失败",
+            "percent": 100.0,
+            "completed_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "error": f"{type(exc).__name__}: {exc}",
+        })
+        CYCLE_TRAINING_RUN_LOCK.release()
+        CYCLE_DATA_REVALIDATION_RUN_LOCK.release()
+        raise
+
+    def fail_combined_task(message: str, error: str, result: dict | None = None) -> None:
+        completed_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+        _update_cycle_data_revalidation_state({
+            "running": False,
+            "phase": "error",
+            "message": message,
+            "percent": 100.0,
+            "completed_at": completed_at,
+            "error": error,
+            "result": result,
+        })
+        record_task_event({
+            "action": "failed",
+            "task_id": history_task_id,
+            "label": label,
+            "category": "training",
+            "detail": error,
+            "failure_step": message,
+            "error": error,
+        }, selected_db)
+
+    def worker() -> None:
+        try:
+            data_result = execute_data_update(
+                command="update_all_data",
+                trigger="manual_cycle_revalidation",
+                task_id=f"{history_task_id}:data",
+                db_path=selected_db,
+                root=selected_root,
+                auto_generate_reports=False,
+            )
+            data_run_id = str(data_result.get("run_id") or "")
+            _update_cycle_data_revalidation_state({"data_update_run_id": data_run_id or None})
+            if not data_result.get("ok"):
+                data_error = str(data_result.get("output") or data_result.get("error") or "最新数据更新失败")
+                fail_combined_task(
+                    "增量数据检查未完成，未启动周期顶底模型训练与验证",
+                    data_error,
+                    {"data_update_run_id": data_run_id or None},
+                )
+                return
+
+            _update_cycle_data_revalidation_state({
+                "phase": "preparing_training",
+                "message": "最新增量数据已检查并入库，正在用本地完整历史数据准备全部周期模型的训练和时序验证",
+                "percent": 20.0,
+            })
+            record_task_event({
+                "action": "step",
+                "task_id": history_task_id,
+                "label": label,
+                "category": "training",
+                "current_step": "最新增量数据已入库，开始使用本地完整历史数据训练全部周期模型、短中长周期、个股和 ETF",
+            }, selected_db)
+            _, training_history_task_id = _begin_cycle_training(
+                config,
+                task_id=f"{history_task_id}:training",
+                db_path=selected_db,
+            )
+
+            def sync_training_progress(values: dict) -> None:
+                training_percent = max(0.0, min(100.0, float(values.get("percent") or 0.0)))
+                message = str(values.get("message") or "正在重新训练并验证周期顶底模型")
+                update = {
+                    "phase": "training",
+                    "message": f"最新增量数据已入库，{message}",
+                    "percent": 20.0 + training_percent * 0.8,
+                }
+                if values.get("training_run_id"):
+                    update["training_run_id"] = values.get("training_run_id")
+                _update_cycle_data_revalidation_state(update)
+                record_task_event({
+                    "action": "step",
+                    "task_id": history_task_id,
+                    "label": label,
+                    "category": "training",
+                    "current_step": update["message"],
+                }, selected_db)
+
+            training_outcome = _execute_cycle_training(
+                selected_root,
+                selected_db,
+                config,
+                training_history_task_id,
+                progress_hook=sync_training_progress,
+            )
+            if not training_outcome.get("ok"):
+                fail_combined_task(
+                    "最新增量数据已入库，但周期顶底模型训练与验证失败",
+                    str(training_outcome.get("error") or "周期顶底训练失败"),
+                    {"data_update_run_id": data_run_id or None},
+                )
+                return
+
+            training_result = training_outcome.get("result") or {}
+            summary = _cycle_revalidation_result_summary(data_result, training_result)
+            completed_at = training_outcome.get("completed_at") or pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+            detail_parts = ["最新增量数据已入库，全部周期顶底模型重新训练和时序验证已完成"]
+            if summary.get("data_through"):
+                detail_parts.append(f"数据截止 {summary['data_through']}")
+            if summary.get("training_run_id"):
+                detail_parts.append(f"训练编号 {summary['training_run_id']}")
+            if summary.get("validated_cycles"):
+                detail_parts.append(f"验证周期 {summary['validated_cycles']} 个")
+            if summary.get("validation_rows"):
+                detail_parts.append(f"验证样本 {summary['validation_rows']} 条")
+            if summary.get("conclusion"):
+                detail_parts.append(summary["conclusion"])
+            _update_cycle_data_revalidation_state({
+                "running": False,
+                "phase": "complete",
+                "message": "增量数据检查、全部周期顶底模型训练和时序验证已完成",
+                "percent": 100.0,
+                "completed_at": completed_at,
+                "data_update_run_id": data_run_id or None,
+                "training_run_id": training_result.get("training_run_id"),
+                "error": None,
+                "result": summary,
+            })
+            record_task_event({
+                "action": "complete",
+                "task_id": history_task_id,
+                "label": label,
+                "category": "training",
+                "detail": "；".join(detail_parts),
+                "current_step": "数据更新和周期顶底模型重新验证已完成",
+            }, selected_db)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            try:
+                fail_combined_task("周期顶底数据更新并重新验证运行失败", error)
+            except Exception:
+                _update_cycle_data_revalidation_state({
+                    "running": False,
+                    "phase": "error",
+                    "message": "周期顶底数据更新并重新验证运行失败",
+                    "percent": 100.0,
+                    "completed_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "error": error,
+                })
+        finally:
+            CYCLE_TRAINING_RUN_LOCK.release()
+            CYCLE_DATA_REVALIDATION_RUN_LOCK.release()
+
+    try:
+        thread = threading.Thread(target=worker, name="cycle-data-revalidation", daemon=True)
+        thread.start()
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        try:
+            fail_combined_task("数据更新并重新验证启动失败", error)
+        finally:
+            CYCLE_TRAINING_RUN_LOCK.release()
+            CYCLE_DATA_REVALIDATION_RUN_LOCK.release()
+        return {"ok": False, "status": 500, "error": error}
+
+    return {
+        "ok": True,
+        "started": True,
+        "started_at": started_at,
+        "task_id": history_task_id,
+        "config": config,
+        "message": "增量数据检查与全部周期顶底模型训练验证已在后台启动",
+    }
+
+def _ml_revalidation_result_summary(data_update: dict, training: dict) -> dict:
+    validation_rows = 0
+    usable_models = 0
+    for period in training.get("periods") or []:
+        models = period.get("models") or []
+        period_validation_rows = [int(row.get("validation_rows") or 0) for row in models]
+        validation_rows += max(period_validation_rows, default=0)
+        usable_models += sum(1 for row in models if row.get("is_usable"))
+    promotion = training.get("promotion") if isinstance(training.get("promotion"), dict) else {}
+    conclusion = str(
+        promotion.get("calibrator_status")
+        or promotion.get("reason")
+        or ("新模型已通过验证并更新" if promotion.get("promoted_any") else "模型验证已完成")
+    )
+    return {
+        "data_update_run_id": data_update.get("run_id"),
+        "data_updated_at": data_update.get("completed_at"),
+        "training_run_id": training.get("training_run_id"),
+        "data_through": training.get("data_end"),
+        "validation_rows": validation_rows,
+        "usable_models": usable_models,
+        "conclusion": conclusion,
+        "promotion": promotion,
+        "output_dir": training.get("output_dir"),
+    }
+
+
+def _full_ml_revalidation_config(root: Path, raw_config: dict | None = None) -> dict:
+    """构造一键重新验证专用的全量机器学习配置。"""
+    config = load_ml_config(root, raw_config)
+    config.update({
+        # 一键重新验证固定执行全部已注册模型和日/周/月周期，不能被页面旧值
+        # 或快速实验参数缩成小样本。500000/200000 与命令行 --full-sample 一致。
+        "models": list(MODEL_LABELS),
+        "periods": list(PERIOD_HORIZONS),
+        "max_training_rows": FULL_TRAINING_MAX_ROWS,
+        "max_validation_rows": FULL_VALIDATION_MAX_ROWS,
+        "random_validation_cutoffs": False,
+        "evaluation_only": False,
+        "training_scope": "full",
+    })
+    return validate_ml_training_config(config)
+
+
+def start_ml_data_revalidation(
+    raw_config: dict | None = None,
+    task_id: str = "",
+    root: Path | None = None,
+    db_path: Path | None = None,
+) -> dict:
+    """补齐缺失增量后，使用本地完整历史数据和全量配置重新训练并验证机器学习模型。"""
+    selected_root = Path(root or ROOT).resolve()
+    selected_db = Path(
+        db_path
+        or (DB_PATH if selected_root == ROOT.resolve() else selected_root / "data" / "quant_data.sqlite")
+    ).resolve()
+    config = _full_ml_revalidation_config(selected_root, raw_config)
+
+    if not ML_DATA_REVALIDATION_RUN_LOCK.acquire(blocking=False):
+        return {"ok": False, "status": 409, "error": "已有数据更新并重新验证任务正在运行，请等待当前任务完成"}
+    if not ML_TRAINING_RUN_LOCK.acquire(blocking=False):
+        ML_DATA_REVALIDATION_RUN_LOCK.release()
+        return {"ok": False, "status": 409, "error": "已有机器学习训练正在运行，请等待当前训练完成"}
+
+    started_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+    history_task_id = str(task_id or "").strip() or f"ml-revalidate-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    label = "数据更新并重新验证机器学习模型"
+    _update_ml_data_revalidation_state({
+        "running": True,
+        "phase": "updating_data",
+        "message": "正在检查正式名单、行情、历史日线和辅助数据，只补齐缺失增量并写入数据库",
+        "percent": 2.0,
+        "started_at": started_at,
+        "completed_at": None,
+        "task_id": history_task_id,
+        "data_update_run_id": None,
+        "training_run_id": None,
+        "error": None,
+        "config": config,
+        "result": None,
+    })
+    try:
+        record_task_event({
+            "action": "begin",
+            "task_id": history_task_id,
+            "label": label,
+            "category": "training",
+            "source": "web",
+            "detail": "先检查并补齐最新增量数据，成功后使用本地完整历史数据训练全部模型，并进行日报/周报/月报时序验证",
+            "current_step": "正在检查并补齐缺失增量数据",
+        }, selected_db)
+    except Exception as exc:
+        _update_ml_data_revalidation_state({
+            "running": False,
+            "phase": "error",
+            "message": "数据更新并重新验证启动失败",
+            "percent": 100.0,
+            "completed_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "error": f"{type(exc).__name__}: {exc}",
+        })
+        ML_TRAINING_RUN_LOCK.release()
+        ML_DATA_REVALIDATION_RUN_LOCK.release()
+        raise
+
+    def fail_combined_task(message: str, error: str, result: dict | None = None) -> None:
+        completed_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+        _update_ml_data_revalidation_state({
+            "running": False,
+            "phase": "error",
+            "message": message,
+            "percent": 100.0,
+            "completed_at": completed_at,
+            "error": error,
+            "result": result,
+        })
+        record_task_event({
+            "action": "failed",
+            "task_id": history_task_id,
+            "label": label,
+            "category": "training",
+            "detail": error,
+            "failure_step": message,
+            "error": error,
+        }, selected_db)
+
+    def worker() -> None:
+        try:
+            data_result = execute_data_update(
+                command="update_all_data",
+                trigger="manual_ml_revalidation",
+                task_id=f"{history_task_id}:data",
+                db_path=selected_db,
+                root=selected_root,
+                auto_generate_reports=False,
+            )
+            data_run_id = str(data_result.get("run_id") or "")
+            _update_ml_data_revalidation_state({"data_update_run_id": data_run_id or None})
+            if not data_result.get("ok"):
+                data_error = str(data_result.get("output") or data_result.get("error") or "最新数据更新失败")
+                fail_combined_task(
+                    "增量数据检查未完成，未启动机器学习训练与验证",
+                    data_error,
+                    {"data_update_run_id": data_run_id or None},
+                )
+                return
+
+            _update_ml_data_revalidation_state({
+                "phase": "preparing_training",
+                "message": "最新增量数据已检查并入库，正在用本地完整历史数据准备全部模型和全部报告周期的训练与时序验证",
+                "percent": 20.0,
+            })
+            record_task_event({
+                "action": "step",
+                "task_id": history_task_id,
+                "label": label,
+                "category": "training",
+                "current_step": "最新增量数据已入库，开始使用本地完整历史数据训练全部模型和日报/周报/月报",
+            }, selected_db)
+            _, training_history_task_id = _begin_ml_training(
+                config,
+                automatic=False,
+                task_id=f"{history_task_id}:training",
+                db_path=selected_db,
+            )
+
+            def sync_training_progress(values: dict) -> None:
+                training_percent = max(0.0, min(100.0, float(values.get("percent") or 0.0)))
+                message = str(values.get("message") or "正在重新训练并验证机器学习模型")
+                update = {
+                    "phase": "training",
+                    "message": f"最新增量数据已入库，{message}",
+                    "percent": 20.0 + training_percent * 0.8,
+                }
+                if values.get("training_run_id"):
+                    update["training_run_id"] = values.get("training_run_id")
+                _update_ml_data_revalidation_state(update)
+                record_task_event({
+                    "action": "step",
+                    "task_id": history_task_id,
+                    "label": label,
+                    "category": "training",
+                    "current_step": update["message"],
+                }, selected_db)
+
+            training_outcome = _execute_ml_training(
+                selected_root,
+                selected_db,
+                config,
+                training_history_task_id,
+                progress_hook=sync_training_progress,
+            )
+            if not training_outcome.get("ok"):
+                fail_combined_task(
+                    "最新增量数据已入库，但机器学习模型训练与验证失败",
+                    str(training_outcome.get("error") or "机器学习训练失败"),
+                    {"data_update_run_id": data_run_id or None},
+                )
+                return
+
+            training_result = training_outcome.get("result") or {}
+            summary = _ml_revalidation_result_summary(data_result, training_result)
+            completed_at = training_outcome.get("completed_at") or pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+            detail_parts = ["最新增量数据已入库，全部机器学习模型和报告周期的训练与时序验证已完成"]
+            if summary.get("data_through"):
+                detail_parts.append(f"数据截止 {summary['data_through']}")
+            if summary.get("training_run_id"):
+                detail_parts.append(f"训练编号 {summary['training_run_id']}")
+            if summary.get("validation_rows"):
+                detail_parts.append(f"验证样本 {summary['validation_rows']} 条")
+            if summary.get("conclusion"):
+                detail_parts.append(summary["conclusion"])
+            detail = "；".join(detail_parts)
+            _update_ml_data_revalidation_state({
+                "running": False,
+                "phase": "complete",
+                "message": "增量数据检查、全部模型训练和时序验证已完成",
+                "percent": 100.0,
+                "completed_at": completed_at,
+                "data_update_run_id": data_run_id or None,
+                "training_run_id": training_result.get("training_run_id"),
+                "error": None,
+                "result": summary,
+            })
+            record_task_event({
+                "action": "complete",
+                "task_id": history_task_id,
+                "label": label,
+                "category": "training",
+                "detail": detail,
+                "current_step": "数据更新和模型重新验证已完成",
+            }, selected_db)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            try:
+                fail_combined_task("数据更新并重新验证运行失败", error)
+            except Exception:
+                _update_ml_data_revalidation_state({
+                    "running": False,
+                    "phase": "error",
+                    "message": "数据更新并重新验证运行失败",
+                    "percent": 100.0,
+                    "completed_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "error": error,
+                })
+        finally:
+            ML_TRAINING_RUN_LOCK.release()
+            ML_DATA_REVALIDATION_RUN_LOCK.release()
+
+    try:
+        thread = threading.Thread(target=worker, name="ml-data-revalidation", daemon=True)
+        thread.start()
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        try:
+            fail_combined_task("数据更新并重新验证启动失败", error)
+        finally:
+            ML_TRAINING_RUN_LOCK.release()
+            ML_DATA_REVALIDATION_RUN_LOCK.release()
+        return {"ok": False, "status": 500, "error": error}
+
+    return {
+        "ok": True,
+        "started": True,
+        "started_at": started_at,
+        "task_id": history_task_id,
+        "config": config,
+        "message": "增量数据检查与全部机器学习模型训练验证已在后台启动",
+    }
+
+
 def data_update_status_payload(db_path: Path | None = None, root: Path | None = None) -> dict:
+    selected_root = root or ROOT
     selected_db = db_path or DB_PATH
-    config = _data_update_config(root)
+    config = _data_update_config(selected_root)
     ensure_data_update_schema(selected_db)
     with DATA_UPDATE_STATE_LOCK:
         state = dict(DATA_UPDATE_STATE)
+    summary_path = selected_root / "data" / "data_update_summary.json"
+    try:
+        update_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        if not isinstance(update_summary, dict):
+            update_summary = {}
+    except Exception:
+        update_summary = {}
     recent = []
     portfolio_refresh_at = None
     with sqlite3.connect(selected_db, timeout=30) as conn:
@@ -4978,6 +5704,13 @@ def data_update_status_payload(db_path: Path | None = None, root: Path | None = 
         "weekdays_only": config["weekdays_only"],
         "next_scheduled_at": _next_scheduled_data_update(config),
         "portfolio_refresh_at": portfolio_refresh_at,
+        "target_trade_date": update_summary.get("target_trade_date", ""),
+        "incremental_summary": update_summary.get("incremental_summary", {}),
+        "auxiliary_summary": update_summary.get("auxiliary", {}),
+        "fundamental_summary": update_summary.get("fundamentals", {}),
+        "last_update_summary_ok": update_summary.get("ok"),
+        "last_update_summary_errors": update_summary.get("errors", []),
+        "last_update_summary_at": update_summary.get("generated_at", ""),
         "recent_runs": recent,
     }
 
@@ -5052,14 +5785,45 @@ def _freshness_time(value) -> pd.Timestamp | None:
     return parsed
 
 
-def _expected_quote_date(now: dt.datetime) -> dt.date:
+def _expected_quote_date(now: dt.datetime, root: Path | None = None) -> dt.date:
+    """返回页面应看到的最近行情日，优先使用已确认的 A 股交易日历。"""
     date = now.date()
     if now.weekday() < 5 and now.time() >= dt.time(9, 45):
-        return date
-    date -= dt.timedelta(days=1)
-    while date.weekday() >= 5:
-        date -= dt.timedelta(days=1)
-    return date
+        fallback = date
+    else:
+        fallback = date - dt.timedelta(days=1)
+        while fallback.weekday() >= 5:
+            fallback -= dt.timedelta(days=1)
+
+    if root is None:
+        return fallback
+    selected_root = Path(root)
+    calendar_path = selected_root / "data" / "cache" / "calendar" / "trade_dates.csv"
+    state_path = selected_root / "data" / "cache" / "update_meta" / "trade_calendar.json"
+    try:
+        frame = pd.read_csv(calendar_path)
+    except Exception:
+        return fallback
+    date_column = next(
+        (column for column in ("trade_date", "日期", "date") if column in frame.columns),
+        None,
+    )
+    if date_column is None:
+        return fallback
+    dates = sorted({
+        value
+        for raw in frame[date_column].tolist()
+        if (value := parse_date_value(raw)) is not None
+    })
+    if not dates:
+        return fallback
+    coverage = parse_date_value(read_json(state_path).get("last_checked_through"))
+    # last_checked_through 证明“该日期不在开市日列表”确实是休市，而不是日历
+    # 文件太旧。若日历本身含有更晚开市日，也同样能证明已经覆盖 fallback。
+    if not ((coverage is not None and coverage >= fallback) or dates[-1] >= fallback):
+        return fallback
+    eligible = [value for value in dates if value <= fallback]
+    return eligible[-1] if eligible else fallback
 
 
 def _freshness_item(
@@ -5125,6 +5889,54 @@ def _latest_failed_data_update(db_path: Path | None = None) -> dict | None:
         return None
 
 
+def _latest_complete_ml_training(db_path: Path | None = None) -> dict | None:
+    selected_db = Path(db_path or DB_PATH)
+    if not selected_db.exists():
+        return None
+    try:
+        with sqlite3.connect(selected_db, timeout=30) as conn:
+            conn.row_factory = sqlite3.Row
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ml_training_runs'"
+            ).fetchone()
+            if not table:
+                return None
+            row = conn.execute("""
+                SELECT training_run_id, completed_at
+                FROM ml_training_runs
+                WHERE status = 'complete' AND completed_at IS NOT NULL
+                ORDER BY completed_at DESC, created_at DESC
+                LIMIT 1
+            """).fetchone()
+            return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def _latest_complete_cycle_training(db_path: Path | None = None) -> dict | None:
+    selected_db = Path(db_path or DB_PATH)
+    if not selected_db.exists():
+        return None
+    try:
+        with sqlite3.connect(selected_db, timeout=30) as conn:
+            conn.row_factory = sqlite3.Row
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cycle_training_runs'"
+            ).fetchone()
+            if not table:
+                return None
+            row = conn.execute("""
+                SELECT training_run_id, completed_at
+                FROM cycle_training_runs
+                WHERE status = 'complete' AND completed_at IS NOT NULL
+                ORDER BY completed_at DESC, created_at DESC
+                LIMIT 1
+            """).fetchone()
+            return dict(row) if row else None
+    except Exception:
+        return None
+
+
 def _file_mtime(path: Path) -> pd.Timestamp | None:
     return pd.Timestamp.fromtimestamp(path.stat().st_mtime) if path.exists() else None
 
@@ -5165,12 +5977,96 @@ def _update_aware_stale_message(
     if stale and completed_at is not None and completed_at.date() >= expected_date:
         return (
             stale,
-            f"最近一键更新已完成于 {completed_at.strftime('%Y-%m-%d %H:%M:%S')}，但{label}文件仍停在 {updated.strftime('%Y-%m-%d %H:%M:%S')}；通常表示数据源本次没有返回新数据，系统沿用了旧缓存。",
+            f"最近一次增量检查已完成于 {completed_at.strftime('%Y-%m-%d %H:%M:%S')}，但{label}文件仍停在 {updated.strftime('%Y-%m-%d %H:%M:%S')}；通常表示数据源本次没有返回新数据，系统沿用了旧缓存。",
             True,
         )
     return (
         stale,
         f"文件时间 {updated.strftime('%Y-%m-%d %H:%M:%S')}，当前应至少达到 {expected_date.isoformat()}。",
+        False,
+    )
+
+
+def _confirmed_snapshot_check(
+    update_summary: dict,
+    component: str,
+    expected_date: dt.date,
+) -> dict | None:
+    """返回能证明当前目标交易日已经检查过的快照摘要。
+
+    全市场快照接口本身不支持逐行增量。更新流程按上午、午间、收盘三个
+    时间桶去重，同一桶再次执行时不会重写名单或行情文件，因此不能再仅凭
+    文件修改时间判断本轮更新失败。
+    """
+    snapshots = update_summary.get("snapshots")
+    if not isinstance(snapshots, dict):
+        # 兼容升级前已经落盘的摘要字段。
+        snapshots = update_summary.get("list_refresh")
+    state = snapshots.get(component) if isinstance(snapshots, dict) else None
+    if not isinstance(state, dict):
+        return None
+    if state.get("ok") is not True or state.get("status") not in {
+        "updated",
+        "skipped_current_bucket",
+    }:
+        return None
+    target_time = _freshness_time(update_summary.get("target_trade_date"))
+    if target_time is None or target_time.date() < expected_date:
+        return None
+    return state
+
+
+def _summary_expected_quote_date(
+    update_summary: dict,
+    current: dt.datetime,
+    fallback: dt.date,
+) -> dt.date:
+    """在本轮摘要足够新时，使用交易日历确认的目标日替代工作日猜测。
+
+    这样法定节假日不会被当成缺行情；陈旧摘要不会掩盖之后交易日的数据
+    缺口。
+    """
+    target_time = _freshness_time(update_summary.get("target_trade_date"))
+    generated_at = _freshness_time(update_summary.get("generated_at"))
+    if target_time is None or generated_at is None:
+        return fallback
+    calendar = update_summary.get("calendar")
+    if isinstance(calendar, dict) and calendar.get("status") in {
+        "failed",
+        "skipped_retry_cooldown",
+    }:
+        return fallback
+    if generated_at.date() < fallback or generated_at > pd.Timestamp(current) + pd.Timedelta(days=1):
+        return fallback
+    return min(fallback, target_time.date())
+
+
+def _apply_snapshot_confirmation(
+    *,
+    label: str,
+    updated: pd.Timestamp | None,
+    stale: bool,
+    message: str,
+    stale_after_update: bool,
+    confirmation: dict | None,
+    update_summary: dict,
+) -> tuple[bool, str, bool]:
+    """把成功的时间桶检查纳入新鲜度判断，但绝不掩盖文件丢失。"""
+    if updated is None or confirmation is None:
+        return stale, message, stale_after_update
+    target = str(update_summary.get("target_trade_date") or "").strip()
+    bucket = str(confirmation.get("bucket") or "").strip()
+    checked_at = _freshness_time(update_summary.get("generated_at"))
+    checked_text = checked_at.strftime("%Y-%m-%d %H:%M:%S") if checked_at is not None else "最近一次"
+    if confirmation.get("status") == "skipped_current_bucket":
+        detail = "当前时段此前已经检查，本轮按规则未重复下载"
+    else:
+        detail = "当前时段的数据已经更新"
+    scope = f"目标交易日 {target}" if target else "当前目标交易日"
+    bucket_text = f"（检查批次 {bucket}）" if bucket else ""
+    return (
+        False,
+        f"{checked_text} 已确认{label}覆盖{scope}{bucket_text}；{detail}。",
         False,
     )
 
@@ -5187,9 +6083,16 @@ def freshness_payload(now: dt.datetime | None = None, root: Path | None = None) 
             update_summary = json.loads(summary_path.read_text(encoding="utf-8"))
         except Exception:
             update_summary = {}
-    list_refresh = update_summary.get("list_refresh") if isinstance(update_summary.get("list_refresh"), dict) else {}
+    snapshots = update_summary.get("snapshots")
+    if not isinstance(snapshots, dict):
+        snapshots = update_summary.get("list_refresh")
+    list_refresh = snapshots if isinstance(snapshots, dict) else {}
 
-    expected_quote_date = _expected_quote_date(current)
+    expected_quote_date = _summary_expected_quote_date(
+        update_summary,
+        current,
+        _expected_quote_date(current, selected_root),
+    )
     last_update = _latest_complete_data_update(DB_PATH if selected_root.resolve() == ROOT.resolve() else selected_root / "data" / "quant_data.sqlite")
     latest_failed_update = _latest_failed_data_update(DB_PATH if selected_root.resolve() == ROOT.resolve() else selected_root / "data" / "quant_data.sqlite")
 
@@ -5202,10 +6105,20 @@ def freshness_payload(now: dt.datetime | None = None, root: Path | None = None) 
         stale, message, stale_after_update = _update_aware_stale_message(
             label, updated, expected_quote_date, last_update, f"尚未找到{label}文件。"
         )
-        refresh_state = list_refresh.get("stock") if key == "stock_list" else list_refresh.get("etf")
+        component = "stock" if key == "stock_list" else "etf"
+        refresh_state = list_refresh.get(component)
+        stale, message, stale_after_update = _apply_snapshot_confirmation(
+            label=label,
+            updated=updated,
+            stale=stale,
+            message=message,
+            stale_after_update=stale_after_update,
+            confirmation=_confirmed_snapshot_check(update_summary, component, expected_quote_date),
+            update_summary=update_summary,
+        )
         item = _freshness_item(
             key, label, "pool", updated, stale, message,
-            "点击“一键更新全部数据”重新生成正式名单。", missing=updated is None,
+            "点击“检查并更新增量数据”重新检查正式名单。", missing=updated is None,
         )
         if stale and isinstance(refresh_state, dict) and not refresh_state.get("ok") and refresh_state.get("error"):
             item["message"] = f"{item['message']} 本次更新列表失败：{refresh_state['error']}"
@@ -5222,12 +6135,22 @@ def freshness_payload(now: dt.datetime | None = None, root: Path | None = None) 
         stale, message, stale_after_update = _update_aware_stale_message(
             label, updated, expected_quote_date, last_update, "尚未找到本地实时行情文件。"
         )
-        list_error = list_refresh.get("stock") if key == "stock_spot" else list_refresh.get("etf")
+        component = "stock" if key == "stock_spot" else "etf"
+        list_error = list_refresh.get(component)
+        stale, message, stale_after_update = _apply_snapshot_confirmation(
+            label=label,
+            updated=updated,
+            stale=stale,
+            message=message,
+            stale_after_update=stale_after_update,
+            confirmation=_confirmed_snapshot_check(update_summary, component, expected_quote_date),
+            update_summary=update_summary,
+        )
         if stale and isinstance(list_error, dict) and not list_error.get("ok") and list_error.get("error"):
             message = f"{message} 本次更新列表阶段失败：{list_error['error']}"
         item = _freshness_item(
             key, label, "quote", updated, stale, message,
-            "点击“一键更新全部数据”重新拉取行情。", missing=updated is None,
+            "点击“检查并更新增量数据”补齐最新行情。", missing=updated is None,
         )
         item["stale_after_latest_update"] = stale_after_update
         items.append(item)
@@ -5261,29 +6184,108 @@ def freshness_payload(now: dt.datetime | None = None, root: Path | None = None) 
             updated, stale, message, f"重新生成{REPORT_PERIOD_LABELS[kind]}。", missing=updated is None,
         ))
 
-    model_specs = [
-        ("ml_model", "推荐机器学习模型", "data/ml_models/active_manifest.json", int(load_ml_config(selected_root).get("retrain_max_age_days", 7))),
-        ("cycle_model", "周期顶底模型", "data/cycle_models/active_manifest.json", 30),
+    selected_db = DB_PATH if selected_root.resolve() == ROOT.resolve() else selected_root / "data" / "quant_data.sqlite"
+    ml_active_path = selected_root / "data" / "ml_models" / "active_manifest.json"
+    ml_challenger_path = selected_root / "data" / "ml_models" / "challenger_manifest.json"
+
+    def manifest_payload(path: Path) -> dict:
+        if not path.exists():
+            return {}
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) else {}
+        except Exception:
+            return {}
+
+    ml_active_manifest = manifest_payload(ml_active_path)
+    ml_challenger_manifest = manifest_payload(ml_challenger_path)
+    ml_active_updated = _freshness_time(
+        ml_active_manifest.get("completed_at") or ml_active_manifest.get("created_at")
+    )
+    ml_challenger_updated = _freshness_time(
+        ml_challenger_manifest.get("completed_at") or ml_challenger_manifest.get("created_at")
+    )
+    latest_training = _latest_complete_ml_training(selected_db) or {}
+    ml_database_updated = _freshness_time(latest_training.get("completed_at"))
+    validation_candidates = [
+        ("active", ml_active_updated),
+        ("challenger", ml_challenger_updated),
+        ("training_run", ml_database_updated),
     ]
-    for key, label, relative, max_age_days in model_specs:
-        path = selected_root / relative
-        manifest = {}
-        if path.exists():
-            try:
-                manifest = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
-                manifest = {}
-        updated = _freshness_time(manifest.get("completed_at") or manifest.get("created_at"))
-        age_days = max(0, (current.date() - updated.date()).days) if updated is not None else None
-        stale = updated is None or age_days >= max_age_days
-        message = (
-            f"训练完成于 {updated.strftime('%Y-%m-%d %H:%M:%S')}，模型年龄 {age_days} 天；上限 {max_age_days} 天。"
-            if updated is not None else "没有可核验的活动模型训练时间。"
+    validation_candidates = [(source, value) for source, value in validation_candidates if value is not None]
+    last_validation_source, ml_last_validated = max(
+        validation_candidates,
+        key=lambda row: row[1],
+        default=("", None),
+    )
+    ml_max_age_days = int(load_ml_config(selected_root).get("retrain_max_age_days", 7))
+    ml_age_days = max(0, (current.date() - ml_last_validated.date()).days) if ml_last_validated is not None else None
+    ml_stale = ml_last_validated is None or ml_age_days >= ml_max_age_days
+    if ml_active_updated is None:
+        ml_message = "没有可核验的活动机器学习模型；请更新数据并重新训练验证。"
+    elif ml_last_validated is not None and ml_last_validated > ml_active_updated:
+        ml_message = (
+            f"生产模型训练完成于 {ml_active_updated.strftime('%Y-%m-%d %H:%M:%S')}；"
+            f"最近一次重新验证完成于 {ml_last_validated.strftime('%Y-%m-%d %H:%M:%S')}，"
+            f"距今 {ml_age_days} 天；重新验证上限 {ml_max_age_days} 天。"
         )
-        items.append(_freshness_item(
-            key, label, "model", updated, stale, message,
-            "进入对应训练中心重新训练并验证。", missing=updated is None,
-        ))
+    else:
+        ml_message = (
+            f"生产模型最近验证于 {ml_active_updated.strftime('%Y-%m-%d %H:%M:%S')}，"
+            f"距今 {ml_age_days} 天；重新验证上限 {ml_max_age_days} 天。"
+        )
+    ml_item = _freshness_item(
+        "ml_model",
+        "推荐机器学习模型",
+        "model",
+        ml_last_validated,
+        ml_stale,
+        ml_message,
+        "更新最新数据并重新训练、时序验证模型。",
+        missing=ml_active_updated is None,
+    )
+    ml_item.update({
+        "active_updated_at": ml_active_updated.strftime("%Y-%m-%d %H:%M:%S") if ml_active_updated is not None else "",
+        "last_validated_at": ml_last_validated.strftime("%Y-%m-%d %H:%M:%S") if ml_last_validated is not None else "",
+        "last_validation_source": last_validation_source,
+    })
+    items.append(ml_item)
+
+    cycle_path = selected_root / "data" / "cycle_models" / "active_manifest.json"
+    cycle_manifest = manifest_payload(cycle_path)
+    cycle_manifest_updated = _freshness_time(
+        cycle_manifest.get("completed_at") or cycle_manifest.get("created_at")
+    )
+    latest_cycle_training = _latest_complete_cycle_training(selected_db) or {}
+    cycle_database_updated = _freshness_time(latest_cycle_training.get("completed_at"))
+    cycle_validation_candidates = [
+        ("active_manifest", cycle_manifest_updated),
+        ("training_run", cycle_database_updated),
+    ]
+    cycle_validation_candidates = [
+        (source, value) for source, value in cycle_validation_candidates if value is not None
+    ]
+    cycle_last_validation_source, cycle_updated = max(
+        cycle_validation_candidates,
+        key=lambda row: row[1],
+        default=("", None),
+    )
+    cycle_age_days = max(0, (current.date() - cycle_updated.date()).days) if cycle_updated is not None else None
+    cycle_stale = cycle_updated is None or cycle_age_days >= 30
+    cycle_message = (
+        f"最近一次训练/验证完成于 {cycle_updated.strftime('%Y-%m-%d %H:%M:%S')}，模型年龄 {cycle_age_days} 天；上限 30 天。"
+        if cycle_updated is not None else "没有可核验的活动模型训练时间。"
+    )
+    cycle_item = _freshness_item(
+        "cycle_model", "周期顶底模型", "model", cycle_updated, cycle_stale, cycle_message,
+        "更新最新数据并重新训练、时序验证周期顶底模型。", missing=cycle_updated is None,
+    )
+    cycle_item.update({
+        "active_updated_at": cycle_manifest_updated.strftime("%Y-%m-%d %H:%M:%S") if cycle_manifest_updated is not None else "",
+        "last_validated_at": cycle_updated.strftime("%Y-%m-%d %H:%M:%S") if cycle_updated is not None else "",
+        "last_validation_source": cycle_last_validation_source,
+    })
+    items.append(cycle_item)
 
     danger = [item for item in items if item["severity"] == "danger"]
     return {
@@ -5552,6 +6554,36 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
             return
+        if path == "/api/portfolio-validation/profit-ranking":
+            try:
+                self.send_json(portfolio_profit_ranking_payload(
+                    DB_PATH,
+                    algorithm=str(query.get("algorithm", [""])[0]).strip(),
+                    asset_type=str(query.get("asset_type", [""])[0]).strip().lower(),
+                ))
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+        if path == "/api/portfolio-validation/pnl-calendar":
+            try:
+                self.send_json(portfolio_pnl_calendar_payload(
+                    DB_PATH,
+                    view=str(query.get("view", ["daily"])[0]).strip().lower(),
+                    anchor=str(query.get("anchor", [""])[0]).strip(),
+                    status=str(query.get("status", ["all"])[0]).strip().lower(),
+                ))
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+        if path == "/api/industry-volume-ranking":
+            try:
+                self.send_json(industry_volume_ranking_payload(
+                    DB_PATH,
+                    as_of_date=str(query.get("as_of_date", [""])[0]).strip(),
+                ))
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
         if path == "/api/portfolio-validation/trade":
             try:
                 result = portfolio_trade_detail_payload(
@@ -5705,6 +6737,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
             return
 
+        if path == "/api/cycle/update-and-revalidate":
+            try:
+                result = start_cycle_data_revalidation(
+                    payload.get("config") if isinstance(payload, dict) else None,
+                    task_id=str(payload.get("task_id") or "") if isinstance(payload, dict) else "",
+                )
+                status = int(result.pop("status", 202 if result.get("ok") else 400))
+                self.send_json(result, status=status)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
         if path == "/api/cycle/scan":
             try:
                 result = scan_cycle_predictions(
@@ -5715,6 +6761,19 @@ class Handler(BaseHTTPRequestHandler):
                     limit=int(payload.get("limit") or 120),
                 )
                 self.send_json(result)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/ml/update-and-revalidate":
+            try:
+                result = start_ml_data_revalidation(
+                    task_id=str(payload.get("task_id") or "") if isinstance(payload, dict) else "",
+                )
+                status = int(result.pop("status", 202 if result.get("ok") else 400))
+                self.send_json(result, status=status)
             except ValueError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, status=400)
             except Exception as exc:

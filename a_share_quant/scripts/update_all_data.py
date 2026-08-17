@@ -1,3 +1,4 @@
+import datetime as dt
 import json
 import sqlite3
 import sys
@@ -9,7 +10,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pandas as pd
 
 from scripts.update_universe_lists import update_etfs, update_stocks, write_markdown
-from src.quant_app import DATABASE_DISPLAY_NAME, DEFAULT_REPORT_TITLE, PLATFORM_NAME, QuantApp
+from src.incremental_update import (
+    latest_complete_trade_date,
+    latest_frame_date,
+    parse_date_value,
+    plan_history_updates,
+    read_json,
+    snapshot_bucket,
+    snapshot_refresh_needed,
+    write_json,
+)
+from src.quant_app import (
+    DATABASE_DISPLAY_NAME,
+    DEFAULT_REPORT_TITLE,
+    PLATFORM_NAME,
+    QuantApp,
+    _normalize_code,
+)
 from src.multi_timeframe_strategy import refresh_fundamental_cache
 
 
@@ -23,6 +40,237 @@ def read_csv(path: Path) -> pd.DataFrame:
     return pd.read_csv(path, dtype={"code": str})
 
 
+def _state_datetime(value) -> dt.datetime | None:
+    parsed = pd.to_datetime(value, errors="coerce")
+    if pd.isna(parsed):
+        return None
+    result = parsed.to_pydatetime()
+    return result.replace(tzinfo=None) if result.tzinfo else result
+
+
+def refresh_trade_calendar(
+    ak,
+    now: dt.datetime,
+    *,
+    root: Path = ROOT,
+    retry_cooldown_minutes: int = 30,
+) -> tuple[list[dt.date], dt.date | None, dict]:
+    """按覆盖范围维护交易日历；源接口不支持日期参数时每天最多检查一次。"""
+    calendar_path = root / "data" / "cache" / "calendar" / "trade_dates.csv"
+    state_path = root / "data" / "cache" / "update_meta" / "trade_calendar.json"
+    state = read_json(state_path)
+    cached = read_csv(calendar_path)
+    date_column = next(
+        (column for column in ("trade_date", "日期", "date") if column in cached.columns),
+        None,
+    )
+    dates = sorted({
+        value
+        for raw in (cached[date_column].tolist() if date_column else [])
+        if (value := parse_date_value(raw)) is not None
+    })
+    coverage = parse_date_value(state.get("last_checked_through"))
+    latest = dates[-1] if dates else None
+    candidate = now.date()
+    summary = {
+        "status": "",
+        "source_mode": "source_full_series_cached",
+        "latest_available": latest.isoformat() if latest else "",
+        "last_checked_through": coverage.isoformat() if coverage else "",
+        "rows": len(dates),
+        "error": "",
+    }
+    if (latest is not None and latest >= candidate) or (coverage is not None and coverage >= candidate):
+        summary["status"] = "skipped_current"
+        return dates, coverage, summary
+
+    attempted_at = _state_datetime(state.get("last_attempted_at"))
+    if (
+        state.get("last_error")
+        and parse_date_value(state.get("last_attempted_target")) == candidate
+        and attempted_at is not None
+        and now.replace(tzinfo=None) - attempted_at
+        < dt.timedelta(minutes=max(0, int(retry_cooldown_minutes)))
+    ):
+        summary.update({"status": "skipped_retry_cooldown", "error": str(state.get("last_error"))})
+        return dates, coverage, summary
+
+    now_text = now.replace(tzinfo=None).isoformat(timespec="seconds")
+    state.update({
+        "last_attempted_at": now_text,
+        "last_attempted_target": candidate.isoformat(),
+        "source_mode": "source_full_series_cached",
+    })
+    try:
+        if ak is None or not hasattr(ak, "tool_trade_date_hist_sina"):
+            raise RuntimeError("AkShare.tool_trade_date_hist_sina unavailable")
+        incoming = ak.tool_trade_date_hist_sina()
+        if not isinstance(incoming, pd.DataFrame):
+            raise TypeError(f"invalid response type {type(incoming).__name__}")
+        incoming_column = next(
+            (column for column in ("trade_date", "日期", "date") if column in incoming.columns),
+            None,
+        )
+        if incoming_column is None:
+            raise ValueError("trade calendar response has no date column")
+        incoming_dates = {
+            value for raw in incoming[incoming_column].tolist()
+            if (value := parse_date_value(raw)) is not None
+        }
+        if not incoming_dates:
+            raise ValueError("trade calendar response is empty")
+        dates = sorted(set(dates) | incoming_dates)
+        calendar_path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame({"trade_date": [value.isoformat() for value in dates]}).to_csv(
+            calendar_path, index=False, encoding="utf-8-sig"
+        )
+        coverage = candidate
+        state.update({
+            "last_checked_at": now_text,
+            "last_checked_through": candidate.isoformat(),
+            "latest_available": dates[-1].isoformat(),
+            "rows": len(dates),
+            "last_error": "",
+        })
+        summary.update({
+            "status": "updated",
+            "latest_available": dates[-1].isoformat(),
+            "last_checked_through": candidate.isoformat(),
+            "rows": len(dates),
+        })
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        state.update({"last_error": error})
+        summary.update({"status": "failed", "error": error})
+    write_json(state_path, state)
+    return dates, coverage, summary
+
+
+def refresh_market_snapshots(
+    ak,
+    now: dt.datetime,
+    target_trade_date: dt.date,
+    *,
+    root: Path = ROOT,
+    retry_cooldown_minutes: int = 30,
+    is_trading_day: bool | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """全市场快照源不支持逐标的增量，因此按上午/午间/收盘时间桶去重。"""
+    bucket = snapshot_bucket(now, target_trade_date, is_trading_day=is_trading_day)
+    state_path = root / "data" / "cache" / "update_meta" / "snapshots.json"
+    state = read_json(state_path)
+    components = state.get("components") if isinstance(state.get("components"), dict) else {}
+    specs = {
+        "stock": {
+            "cache": root / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv",
+            "list": root / "lists" / "stocks.csv",
+            "loader": lambda: update_stocks(ak, root, require_fresh_snapshot=True),
+        },
+        "etf": {
+            "cache": root / "data" / "cache" / "spot" / "fund_etf_spot_em.csv",
+            "list": root / "lists" / "etfs.csv",
+            "loader": lambda: update_etfs(ak, root, require_fresh_snapshot=True),
+        },
+    }
+    frames: dict[str, pd.DataFrame] = {}
+    results: dict[str, dict] = {}
+    refreshed_any = False
+    current = now.replace(tzinfo=None)
+    for key, spec in specs.items():
+        component_state = components.get(key) if isinstance(components.get(key), dict) else {}
+        needed, reason = snapshot_refresh_needed(spec["cache"], {key: component_state}, key, bucket, now)
+        if not spec["list"].exists():
+            needed, reason = True, "list_missing"
+        attempted_at = _state_datetime(component_state.get("last_attempted_at"))
+        if (
+            needed
+            and component_state.get("last_error")
+            and component_state.get("last_attempted_bucket") == bucket
+            and attempted_at is not None
+            and current - attempted_at < dt.timedelta(minutes=max(0, int(retry_cooldown_minutes)))
+        ):
+            needed = False
+            reason = "retry_cooldown"
+
+        if not needed:
+            frame = read_csv(spec["list"])
+            frames[key] = frame
+            if reason == "cache_already_covers_bucket":
+                component_state.update({
+                    "last_success_bucket": bucket,
+                    "last_success_at": file_mtime(spec["cache"]),
+                    "last_error": "",
+                })
+            results[key] = {
+                "ok": reason != "retry_cooldown",
+                "status": "skipped_retry_cooldown" if reason == "retry_cooldown" else "skipped_current_bucket",
+                "refreshed": False,
+                "rows": int(len(frame)),
+                "bucket": bucket,
+                "reason": reason,
+                "error": str(component_state.get("last_error") or "") if reason == "retry_cooldown" else "",
+                "source_mode": "full_snapshot_once_per_bucket",
+            }
+            components[key] = component_state
+            continue
+
+        now_text = current.isoformat(timespec="seconds")
+        component_state.update({
+            "last_attempted_at": now_text,
+            "last_attempted_bucket": bucket,
+        })
+        try:
+            frame = spec["loader"]()
+            if not isinstance(frame, pd.DataFrame) or frame.empty:
+                raise ValueError("snapshot response produced no active rows")
+            frames[key] = frame
+            refreshed_any = True
+            component_state.update({
+                "last_success_at": now_text,
+                "last_success_bucket": bucket,
+                "last_result_rows": int(len(frame)),
+                "last_error": "",
+            })
+            results[key] = {
+                "ok": True,
+                "status": "updated",
+                "refreshed": True,
+                "rows": int(len(frame)),
+                "bucket": bucket,
+                "reason": "new_bucket",
+                "error": "",
+                "source_mode": "full_snapshot_once_per_bucket",
+            }
+        except Exception as exc:
+            frame = read_csv(spec["list"])
+            frames[key] = frame
+            error = f"{type(exc).__name__}: {exc}"
+            component_state.update({"last_result_rows": 0, "last_error": error})
+            results[key] = {
+                "ok": False,
+                "status": "failed",
+                "refreshed": False,
+                "rows": int(len(frame)),
+                "bucket": bucket,
+                "reason": "snapshot_request_failed",
+                "error": error,
+                "source_mode": "full_snapshot_once_per_bucket",
+            }
+        components[key] = component_state
+
+    state.update({
+        "updated_at": current.isoformat(timespec="seconds"),
+        "bucket": bucket,
+        "components": components,
+    })
+    write_json(state_path, state)
+    stocks = frames.get("stock", pd.DataFrame())
+    etfs = frames.get("etf", pd.DataFrame())
+    if refreshed_any and not stocks.empty and not etfs.empty:
+        write_markdown(stocks, etfs, root)
+    return stocks, etfs, results
+
+
 def normalize_for_sql(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     for col in out.columns:
@@ -34,19 +282,33 @@ def normalize_for_sql(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def write_table(conn: sqlite3.Connection, name: str, df: pd.DataFrame) -> int:
-    if df.empty:
-        pd.DataFrame().to_sql(name, conn, if_exists="replace", index=False)
+    # 接口失败或缓存尚未建立时，绝不能用空结果清掉数据库里的有效数据。
+    if not isinstance(df, pd.DataFrame) or df.empty:
+        if _table_exists(conn, name):
+            return int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0])
         return 0
     clean = normalize_for_sql(df)
     clean.to_sql(name, conn, if_exists="replace", index=False)
     return len(clean)
 
 
-def history_folder_to_frame(folder: Path) -> pd.DataFrame:
-    frames = []
+def _history_paths(folder: Path, symbols: list[str] | None = None) -> list[Path]:
     if not folder.exists():
-        return pd.DataFrame()
-    for path in sorted(folder.glob("*.csv")):
+        return []
+    if symbols is None:
+        return sorted(folder.glob("*.csv"))
+    paths = []
+    for symbol in dict.fromkeys(str(value) for value in symbols if str(value).strip()):
+        safe = symbol.replace("/", "_").replace(".", "_")
+        path = folder / f"{safe}.csv"
+        if path.exists():
+            paths.append(path)
+    return sorted(paths)
+
+
+def history_folder_to_frame(folder: Path, symbols: list[str] | None = None) -> pd.DataFrame:
+    frames = []
+    for path in _history_paths(folder, symbols):
         df = history_file_to_frame(path)
         if df.empty:
             continue
@@ -82,21 +344,37 @@ def sync_history_table(
     name: str,
     folder: Path,
     overlap_days: int = 30,
+    changed_symbols: list[str] | None = None,
+    active_symbols: list[str] | None = None,
 ) -> int:
-    """只覆盖最近增量；首次建库或字段变化时才执行完整导入。"""
-    paths = sorted(folder.glob("*.csv")) if folder.exists() else []
+    """只同步本轮发生变化的标的；首次建库或字段变化时导入当前启用名单。"""
+    table_exists = _table_exists(conn, name)
+    if changed_symbols is not None and not changed_symbols and table_exists:
+        total = int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0])
+        print(f"{name}_sync_mode=skipped_no_history_change;total_rows={total}")
+        return total
+
+    if not table_exists and active_symbols is not None:
+        # 首次建表必须导入当前启用名单，即使本轮没有历史文件发生变化。
+        paths = _history_paths(folder, active_symbols)
+    elif changed_symbols is None:
+        # 兼容旧调用：未提供变化名单时执行一次本地全目录同步。
+        paths = _history_paths(folder)
+    else:
+        paths = _history_paths(folder, changed_symbols)
     if not paths:
-        return int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]) if _table_exists(conn, name) else 0
+        return int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]) if table_exists else 0
 
     sample = next((frame for path in paths if not (frame := history_file_to_frame(path)).empty), pd.DataFrame())
     if sample.empty:
         return int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]) if _table_exists(conn, name) else 0
     expected_columns = list(sample.columns)
-    current_columns = [row[1] for row in conn.execute(f"PRAGMA table_info({name})").fetchall()] if _table_exists(conn, name) else []
+    current_columns = [row[1] for row in conn.execute(f"PRAGMA table_info({name})").fetchall()] if table_exists else []
     if current_columns != expected_columns:
-        count = write_table(conn, name, history_folder_to_frame(folder))
+        import_symbols = active_symbols if active_symbols is not None else None
+        count = write_table(conn, name, history_folder_to_frame(folder, import_symbols))
         conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{name}_symbol_trade_date ON {name}(symbol, trade_date)")
-        print(f"{name}_sync_mode=full;rows={count}")
+        print(f"{name}_sync_mode=initial_active_import;rows={count}")
         return count
 
     existing = {
@@ -105,11 +383,6 @@ def sync_history_table(
             f"SELECT symbol, MIN(trade_date), MAX(trade_date) FROM {name} GROUP BY symbol"
         ).fetchall()
     }
-    file_symbols = {path.stem.replace("_", ".") for path in paths}
-    removed_symbols = sorted(set(existing) - file_symbols)
-    if removed_symbols:
-        conn.executemany(f"DELETE FROM {name} WHERE symbol = ?", [(symbol,) for symbol in removed_symbols])
-
     delete_ranges: list[tuple[str, str]] = []
     replace_symbols: list[tuple[str]] = []
     pending: list[pd.DataFrame] = []
@@ -177,41 +450,112 @@ def _update_history_batch(app: QuantApp, symbols: list[str], asset_type: str) ->
     return success
 
 
-def _update_history_assets(app: QuantApp, universes: dict[str, list[str]]) -> dict[str, int]:
+def _update_history_assets(app: QuantApp, plans: dict[str, dict]) -> dict[str, dict]:
+    """只执行计划器选中的标的，并记录真实更新、空检查和失败结果。"""
     workers = max(1, min(32, int(app.data_cfg.get("data_update_workers", 8))))
-    target_day = app._history_start_day()
-    completed = {asset_type: 0 for asset_type in universes}
-    success = {asset_type: 0 for asset_type in universes}
-    total = {asset_type: len(symbols) for asset_type, symbols in universes.items()}
+    requested_start = app._history_start_day()
+    target_end = app._data_target_day()
+    results: dict[str, dict] = {}
+    for asset_type, plan in plans.items():
+        results[asset_type] = {
+            "planned_requests": int(plan.get("planned_requests") or 0),
+            "processed": 0,
+            "updated": 0,
+            "checked_no_rows": 0,
+            "checked_no_history": 0,
+            "failed": 0,
+            "incomplete": 0,
+            "ready_after": 0,
+            "changed_symbols": [],
+            "details": [],
+        }
 
-    def load(asset_type: str, symbol: str) -> tuple[str, str, pd.DataFrame]:
+    def load(asset_type: str, symbol: str) -> tuple[str, str, pd.DataFrame, dict, dict]:
+        before = app._read_history_coverage(asset_type, symbol)
         loader = app._get_etf_hist if asset_type == "etf" else app._get_stock_hist
-        return asset_type, symbol, loader(symbol)
+        frame = loader(symbol)
+        after = app._read_history_coverage(asset_type, symbol)
+        return asset_type, symbol, frame, before, after
 
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="history") as executor:
+    selected = [
+        (asset_type, symbol)
+        for asset_type, plan in plans.items()
+        for symbol in plan.get("selected_symbols", [])
+    ]
+    if not selected:
+        return results
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="history-increment") as executor:
         futures = {
             executor.submit(load, asset_type, symbol): (asset_type, symbol)
-            for asset_type, symbols in universes.items()
-            for symbol in symbols
+            for asset_type, symbol in selected
         }
         for future in as_completed(futures):
             asset_type, symbol = futures[future]
-            completed[asset_type] += 1
+            bucket = results[asset_type]
+            bucket["processed"] += 1
+            detail = {
+                "symbol": symbol,
+                "status": "",
+                "rows": 0,
+                "result_rows": 0,
+                "latest_available": "",
+                "error": "",
+            }
             try:
-                _, _, hist = future.result()
-                coverage_ok = app._history_range_was_requested(asset_type, symbol, target_day)
-                if isinstance(hist, pd.DataFrame) and not hist.empty and coverage_ok:
-                    success[asset_type] += 1
-                elif isinstance(hist, pd.DataFrame) and not hist.empty:
-                    print(f"{asset_type}_history_incomplete={symbol}:missing_full_range_source_confirmation")
+                _, _, hist, before, after = future.result()
+                rows = int(len(hist)) if isinstance(hist, pd.DataFrame) else 0
+                latest = parse_date_value(after.get("latest_available"))
+                checked = parse_date_value(after.get("last_checked_through"))
+                attempted_target = parse_date_value(after.get("last_attempted_target"))
+                result_rows = int(after.get("last_result_rows") or 0)
+                error = str(after.get("last_error") or "")
+                coverage_ok = app._history_range_was_requested(asset_type, symbol, requested_start)
+                detail.update({
+                    "rows": rows,
+                    "result_rows": result_rows,
+                    "latest_available": latest.isoformat() if latest else "",
+                    "error": error,
+                })
+                if error and attempted_target == target_end and (checked is None or checked < target_end):
+                    status = "failed"
+                elif checked is not None and checked >= target_end:
+                    if rows <= 0:
+                        # 新上市、已退市或源接口明确无该标的数据：当天不再重复访问。
+                        status = "checked_no_history"
+                    elif not coverage_ok:
+                        # 本地虽有近期数据，但统一历史起点尚未得到数据源确认。
+                        # 空响应不能把这种标的冒充成“完整可训练”。
+                        status = "incomplete"
+                    elif result_rows > 0:
+                        status = "updated"
+                    else:
+                        status = "checked_no_rows"
+                else:
+                    status = "incomplete"
+                detail["status"] = status
+                bucket[status] += 1
+                if result_rows > 0 and attempted_target == target_end:
+                    bucket["changed_symbols"].append(symbol)
+                if coverage_ok and rows > 0 and (
+                    (latest is not None and latest >= target_end)
+                    or (checked is not None and checked >= target_end)
+                ):
+                    bucket["ready_after"] += 1
             except Exception as exc:
-                print(f"{asset_type}_history_error={symbol}:{type(exc).__name__}:{exc}")
-            if completed[asset_type] % 50 == 0 or completed[asset_type] == total[asset_type]:
+                detail.update({"status": "failed", "error": f"{type(exc).__name__}: {exc}"})
+                bucket["failed"] += 1
+            bucket["details"].append(detail)
+            if bucket["processed"] % 50 == 0 or bucket["processed"] == bucket["planned_requests"]:
                 print(
-                    f"{asset_type}_history_progress={completed[asset_type]}/{total[asset_type]} "
-                    f"success={success[asset_type]}"
+                    f"{asset_type}_history_increment_progress={bucket['processed']}/{bucket['planned_requests']} "
+                    f"updated={bucket['updated']} checked={bucket['checked_no_rows']} failed={bucket['failed']}"
                 )
-    return success
+
+    for bucket in results.values():
+        bucket["changed_symbols"] = list(dict.fromkeys(bucket["changed_symbols"]))
+        bucket["details"].sort(key=lambda item: item["symbol"])
+    return results
 
 
 def write_history_audit(app: QuantApp, universes: dict[str, list[str]]) -> dict:
@@ -257,7 +601,8 @@ def write_history_audit(app: QuantApp, universes: dict[str, list[str]]) -> dict:
             "incomplete_list": [row["symbol"] for row in rows if not row["complete"]],
             "details": rows,
         }
-    json_path = ROOT / "data" / "history_update_summary.json"
+    audit_root = Path(getattr(app, "root", ROOT))
+    json_path = audit_root / "data" / "history_update_summary.json"
     json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     labels = {"stock": "个股", "etf": "ETF"}
     lines = [
@@ -285,83 +630,385 @@ def write_history_audit(app: QuantApp, universes: dict[str, list[str]]) -> dict:
         missing = payload["assets"].get(asset_type, {}).get("incomplete_list", [])
         if missing:
             lines.extend(["", f"## {labels[asset_type]}待重试", "", ", ".join(missing)])
-    (ROOT / "data" / "history_update_summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (audit_root / "data" / "history_update_summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return payload
 
 
-def update_history_and_aux(include_aux: bool = True) -> tuple[int, int, dict[str, int]]:
-    app = QuantApp()
-    # 更新命令必须真正访问远端数据源；即使当天已经有新鲜缓存也不能直接返回。
-    app.force_data_refresh = True
-    app.data_cfg["refresh_stock_spot"] = True
-    app.data_cfg["refresh_etf_history"] = True
-    app.data_cfg["refresh_aux_data"] = True
+def _enabled_symbols(frame: pd.DataFrame) -> list[str]:
+    """从正式名单提取启用代码，不触发任何远端查询。"""
+    if not isinstance(frame, pd.DataFrame) or frame.empty or "code" not in frame.columns:
+        return []
+    selected = frame.copy()
+    if "enabled" in selected.columns:
+        disabled = {"false", "0", "no", "n", "否", "停用", "nan", "none", ""}
+        selected = selected[
+            ~selected["enabled"].astype(str).str.strip().str.lower().isin(disabled)
+        ]
 
-    stock_universe = app._filter_universe(app._stock_universe())
-    etf_universe = app._etf_universe()
+    symbols: list[str] = []
+    for raw in selected["code"].tolist():
+        digits = "".join(character for character in str(raw) if character.isdigit())
+        if not digits:
+            continue
+        # 历史缓存和覆盖状态统一使用 600000.SH / 000001.SZ 形式。若这里只
+        # 保留六位数字，计划器会误以为所有带后缀的本地文件都不存在。
+        symbols.append(_normalize_code(digits[:6].zfill(6)))
+    return list(dict.fromkeys(symbols))
 
-    # 本地名单中的所有启用标的都应参与更新；报告/缓存不能因为固定 head(n)
-    # 而漏掉排在后面的股票。
-    universes = {
-        "stock": stock_universe["symbol"].astype(str).tolist(),
-        "etf": etf_universe["symbol"].astype(str).tolist(),
+
+def _cached_trade_calendar(root: Path = ROOT) -> tuple[list[dt.date], dt.date | None]:
+    calendar_path = root / "data" / "cache" / "calendar" / "trade_dates.csv"
+    state_path = root / "data" / "cache" / "update_meta" / "trade_calendar.json"
+    frame = read_csv(calendar_path)
+    date_column = next(
+        (column for column in ("trade_date", "日期", "date") if column in frame.columns),
+        None,
+    )
+    dates = sorted({
+        value
+        for raw in (frame[date_column].tolist() if date_column else [])
+        if (value := parse_date_value(raw)) is not None
+    })
+    coverage = parse_date_value(read_json(state_path).get("last_checked_through"))
+    return dates, coverage
+
+
+def _compact_history_summary(plan: dict, result: dict) -> dict:
+    fields = (
+        "total",
+        "planned_requests",
+        "initial_backfill",
+        "incremental",
+        "skipped_current",
+        "skipped_checked",
+        "skipped_checked_no_history",
+        "skipped_checked_incomplete",
+        "skipped_retry_cooldown",
+    )
+    payload = {field: int(plan.get(field) or 0) for field in fields}
+    payload.update({
+        "processed": int(result.get("processed") or 0),
+        "updated": int(result.get("updated") or 0),
+        "checked_no_rows": int(result.get("checked_no_rows") or 0),
+        "checked_no_history": int(result.get("checked_no_history") or 0),
+        "failed": int(result.get("failed") or 0),
+        "incomplete": int(result.get("incomplete") or 0),
+        "ready_after": int(result.get("ready_after") or 0),
+        "changed_symbols": len(result.get("changed_symbols") or []),
+    })
+    payload["already_current"] = (
+        payload["skipped_current"] + payload["skipped_checked"]
+    )
+    return payload
+
+
+def run_incremental_history_and_aux(
+    include_aux: bool = True,
+    *,
+    target_trade_date: dt.date | None = None,
+    now: dt.datetime | None = None,
+    universes: dict[str, list[str]] | None = None,
+    app: QuantApp | None = None,
+) -> dict:
+    """规划并执行真正缺失的历史、辅助和基本面增量。"""
+    current = (now or dt.datetime.now()).replace(tzinfo=None)
+    quant_app = app or QuantApp()
+    quant_app.today = current.date()
+    quant_app.data_update_now = current
+    quant_app.allow_remote_data_refresh = True
+    # force_data_refresh 的旧语义会绕过缓存；增量入口必须保持关闭。
+    quant_app.force_data_refresh = False
+
+    calendar_summary: dict = {}
+    calendar_errors: list[str] = []
+    if target_trade_date is None:
+        calendar_cooldown = max(
+            0, int(quant_app.data_cfg.get("calendar_retry_cooldown_minutes", 30))
+        )
+        calendar_dates, calendar_coverage, calendar_summary = refresh_trade_calendar(
+            quant_app._load_akshare(),
+            current,
+            root=Path(quant_app.root),
+            retry_cooldown_minutes=calendar_cooldown,
+        )
+        target_trade_date = latest_complete_trade_date(
+            current,
+            calendar_dates,
+            calendar_complete_through=calendar_coverage,
+        )
+        # 没有任何可用交易日，或日历中没有一个已经完整收盘的交易日时，不能
+        # 用普通工作日猜测目标日期。否则法定节假日会让全部标的产生虚假缺口。
+        if not calendar_dates or target_trade_date not in set(calendar_dates):
+            detail = str(calendar_summary.get("error") or "本地和数据源均无可用交易日历")
+            error = f"无法确认最近交易日，本轮未继续检查，避免制造虚假缺口：{detail}"
+            empty_plans = {
+                asset_type: {
+                    "asset_type": asset_type,
+                    "target_trade_date": "",
+                    "total": 0,
+                    "planned_requests": 0,
+                    "selected_symbols": [],
+                    "details": [],
+                }
+                for asset_type in ("stock", "etf")
+            }
+            empty_history = {
+                asset_type: {
+                    "planned_requests": 0,
+                    "processed": 0,
+                    "updated": 0,
+                    "checked_no_rows": 0,
+                    "checked_no_history": 0,
+                    "failed": 0,
+                    "incomplete": 0,
+                    "ready_after": 0,
+                    "changed_symbols": [],
+                    "details": [],
+                }
+                for asset_type in ("stock", "etf")
+            }
+            return {
+                "ok": False,
+                "errors": [error],
+                "blocked_reason": "trade_calendar_unavailable",
+                "target_trade_date": "",
+                "calendar": calendar_summary,
+                "universes": {"stock": [], "etf": []},
+                "plans": empty_plans,
+                "history": empty_history,
+                "incremental_summary": {
+                    f"{asset_type}_history": _compact_history_summary(
+                        empty_plans[asset_type], empty_history[asset_type]
+                    )
+                    for asset_type in ("stock", "etf")
+                },
+                "ready_counts": {"stock": 0, "etf": 0},
+                "auxiliary": {},
+                "auxiliary_counts": {},
+                "fundamentals": {},
+            }
+        if calendar_summary.get("status") in {"failed", "skipped_retry_cooldown"}:
+            calendar_errors.append(
+                f"交易日历检查失败，已保守使用最后确认的交易日："
+                f"{calendar_summary.get('error') or '未知错误'}"
+            )
+    quant_app.data_update_target_date = target_trade_date
+
+    selected_universes = universes or {
+        "stock": _enabled_symbols(read_csv(Path(quant_app.root) / "lists" / "stocks.csv")),
+        "etf": _enabled_symbols(read_csv(Path(quant_app.root) / "lists" / "etfs.csv")),
     }
-    history_counts = _update_history_assets(app, universes)
-    stock_ok = int(history_counts.get("stock", 0))
-    etf_ok = int(history_counts.get("etf", 0))
-    write_history_audit(app, universes)
+    selected_universes = {
+        asset_type: list(dict.fromkeys(str(symbol) for symbol in selected_universes.get(asset_type, [])))
+        for asset_type in ("stock", "etf")
+    }
 
-    fundamental_result = {"updated": [], "errors": []}
-    ak = app._load_akshare()
-    aux = {}
+    requested_start = quant_app._history_start_day()
+    cooldown = max(0, int(quant_app.data_cfg.get("history_retry_cooldown_minutes", 30)))
+    plans = {
+        asset_type: plan_history_updates(
+            quant_app.cache_dir,
+            asset_type,
+            symbols,
+            target_trade_date,
+            requested_start,
+            now=current,
+            retry_cooldown_minutes=cooldown,
+        )
+        for asset_type, symbols in selected_universes.items()
+    }
+    history_results = _update_history_assets(quant_app, plans)
+    write_history_audit(quant_app, selected_universes)
+
+    fundamental_result = {
+        "planned": 0,
+        "updated": [],
+        "checked": [],
+        "skipped": [],
+        "retry_cooldown": [],
+        "retry_cooldown_count": 0,
+        "errors": [],
+    }
+    auxiliary_frames: dict[str, pd.DataFrame] = {}
     if include_aux:
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="aux-update") as executor:
-            fundamental_future = executor.submit(refresh_fundamental_cache, ak, ROOT, app.today) if ak is not None else None
-            aux_future = executor.submit(app._load_aux_data)
-            if fundamental_future is not None:
-                fundamental_result = fundamental_future.result()
-            aux = aux_future.result()
+        ak = quant_app._load_akshare()
+        fundamental_cooldown = max(
+            0, int(quant_app.data_cfg.get("fundamental_retry_cooldown_minutes", 30))
+        )
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="incremental-aux") as executor:
+            fundamental_future = executor.submit(
+                refresh_fundamental_cache,
+                ak,
+                Path(quant_app.root),
+                current.date(),
+                retry_cooldown_minutes=fundamental_cooldown,
+                now=current,
+            )
+            auxiliary_future = executor.submit(quant_app._load_aux_data)
+            fundamental_result = fundamental_future.result()
+            auxiliary_frames = auxiliary_future.result()
         for error in fundamental_result.get("errors", []):
             print(f"fundamental_update_error={error}")
+
     aux_counts = {
         key: int(len(value)) if isinstance(value, pd.DataFrame) else 0
-        for key, value in aux.items()
+        for key, value in auxiliary_frames.items()
     }
-    aux_counts["fundamental_rows"] = sum(int(item.get("rows") or 0) for item in fundamental_result.get("updated", []))
-    return stock_ok, etf_ok, aux_counts
+    aux_counts["fundamental_rows"] = sum(
+        int(item.get("rows") or 0) for item in fundamental_result.get("updated", [])
+    )
+
+    ready_counts = {}
+    for asset_type in ("stock", "etf"):
+        plan = plans.get(asset_type, {})
+        result = history_results.get(asset_type, {})
+        ready_counts[asset_type] = (
+            int(plan.get("skipped_current") or 0)
+            + int(plan.get("skipped_checked") or 0)
+            + int(result.get("ready_after") or 0)
+        )
+
+    return {
+        "ok": not calendar_errors,
+        "errors": calendar_errors,
+        "target_trade_date": target_trade_date.isoformat(),
+        "calendar": calendar_summary,
+        "universes": selected_universes,
+        "plans": plans,
+        "history": history_results,
+        "incremental_summary": {
+            f"{asset_type}_history": _compact_history_summary(
+                plans.get(asset_type, {}), history_results.get(asset_type, {})
+            )
+            for asset_type in ("stock", "etf")
+        },
+        "ready_counts": ready_counts,
+        "auxiliary": dict(quant_app.last_aux_update_summary or {}),
+        "auxiliary_counts": aux_counts,
+        "fundamentals": fundamental_result,
+    }
 
 
-def sync_database() -> dict[str, int]:
+def update_history_and_aux(include_aux: bool = True) -> tuple[int, int, dict[str, int]]:
+    """兼容旧脚本的三元组返回；内部已经改为缺多少补多少。"""
+    result = run_incremental_history_and_aux(include_aux=include_aux)
+    update_history_and_aux.last_result = result
+    return (
+        int(result["ready_counts"].get("stock", 0)),
+        int(result["ready_counts"].get("etf", 0)),
+        dict(result.get("auxiliary_counts") or {}),
+    )
+
+
+update_history_and_aux.last_result = {}
+
+
+def _table_row_count(conn: sqlite3.Connection, name: str) -> int:
+    if not _table_exists(conn, name):
+        return 0
+    return int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0])
+
+
+def _sync_cached_table(
+    conn: sqlite3.Connection,
+    name: str,
+    path: Path,
+    *,
+    refresh: bool,
+) -> int:
+    """仅在缓存确实变化或数据库首次缺表时读取并替换小表。"""
+    if not refresh and _table_exists(conn, name):
+        total = _table_row_count(conn, name)
+        print(f"{name}_sync_mode=skipped_no_cache_change;total_rows={total}")
+        return total
+    frame = read_csv(path)
+    if frame.empty and _table_exists(conn, name):
+        total = _table_row_count(conn, name)
+        print(f"{name}_sync_mode=skipped_empty_cache;total_rows={total}")
+        return total
+    total = write_table(conn, name, frame)
+    print(f"{name}_sync_mode=replace_changed_cache;total_rows={total}")
+    return total
+
+
+def sync_database(
+    changed_history_symbols: dict[str, list[str]] | None = None,
+    active_symbols: dict[str, list[str]] | None = None,
+    changed_tables: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> dict[str, int]:
+    """同步数据库。
+
+    历史大表只读取本轮变化标的；名单、快照和辅助小表只在对应缓存变化时
+    重写。``changed_tables=None`` 保留旧调用的完整本地同步语义，显式传空集合
+    则只同步历史变化。数据库首次缺表时仍从现有本地缓存初始化。
+    """
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    app = QuantApp()
+    app.db_path = DB_PATH
     # 先迁移推荐实验表，确保量能字段和机器学习字段在同一个数据库中可用。
-    QuantApp()._ensure_recommendation_tables()
+    app._ensure_recommendation_tables()
     counts: dict[str, int] = {}
+    changed = changed_history_symbols or {} if changed_history_symbols is not None else None
+    active = active_symbols or {}
+    selected_tables = None if changed_tables is None else {str(value) for value in changed_tables}
+    small_sources = {
+        "stock_list": ROOT / "lists" / "stocks.csv",
+        "etf_list": ROOT / "lists" / "etfs.csv",
+        "stock_spot": ROOT / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv",
+        "etf_spot": ROOT / "data" / "cache" / "spot" / "fund_etf_spot_em.csv",
+        "lhb": ROOT / "data" / "cache" / "lhb" / "stock_lhb_detail_em.csv",
+        "margin": ROOT / "data" / "cache" / "margin" / "stock_margin_detail_sse.csv",
+        "announcements": ROOT / "data" / "cache" / "announcements" / "stock_notice_report.csv",
+        "northbound": ROOT / "data" / "cache" / "northbound" / "stock_hsgt_hist_em.csv",
+    }
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
-        counts["stock_list"] = write_table(conn, "stock_list", read_csv(ROOT / "lists" / "stocks.csv"))
-        counts["etf_list"] = write_table(conn, "etf_list", read_csv(ROOT / "lists" / "etfs.csv"))
-        counts["stock_spot"] = write_table(conn, "stock_spot", read_csv(ROOT / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv"))
-        counts["etf_spot"] = write_table(conn, "etf_spot", read_csv(ROOT / "data" / "cache" / "spot" / "fund_etf_spot_em.csv"))
-        overlap_days = max(15, int(QuantApp().data_cfg.get("history_update_overlap_days", 15)) * 2)
-        counts["stock_hist"] = sync_history_table(conn, "stock_hist", ROOT / "data" / "cache" / "stock_hist", overlap_days)
-        counts["etf_hist"] = sync_history_table(conn, "etf_hist", ROOT / "data" / "cache" / "etf_hist", overlap_days)
-        counts["lhb"] = write_table(conn, "lhb", read_csv(ROOT / "data" / "cache" / "lhb" / "stock_lhb_detail_em.csv"))
-        counts["margin"] = write_table(conn, "margin", read_csv(ROOT / "data" / "cache" / "margin" / "stock_margin_detail_sse.csv"))
-        counts["announcements"] = write_table(conn, "announcements", read_csv(ROOT / "data" / "cache" / "announcements" / "stock_notice_report.csv"))
-        counts["northbound"] = write_table(conn, "northbound", read_csv(ROOT / "data" / "cache" / "northbound" / "stock_hsgt_hist_em.csv"))
-        meta = pd.DataFrame([
-            {"key": "updated_at", "value": pd.Timestamp.now().isoformat(timespec="seconds")},
-            {"key": "db_path", "value": str(DB_PATH)},
-            {"key": "platform_name", "value": PLATFORM_NAME},
-            {"key": "report_title", "value": DEFAULT_REPORT_TITLE},
-            {"key": "database_display_name", "value": DATABASE_DISPLAY_NAME},
-            {"key": "stock_list_mtime", "value": file_mtime(ROOT / "lists" / "stocks.csv")},
-            {"key": "etf_list_mtime", "value": file_mtime(ROOT / "lists" / "etfs.csv")},
-            {"key": "stock_spot_mtime", "value": file_mtime(ROOT / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv")},
-            {"key": "etf_spot_mtime", "value": file_mtime(ROOT / "data" / "cache" / "spot" / "fund_etf_spot_em.csv")},
-        ])
-        counts["meta"] = write_table(conn, "meta", meta)
+        missing_before = {
+            name for name in [*small_sources, "stock_hist", "etf_hist", "meta"]
+            if not _table_exists(conn, name)
+        }
+        for name, source in small_sources.items():
+            refresh = selected_tables is None or name in selected_tables or name in missing_before
+            counts[name] = _sync_cached_table(conn, name, source, refresh=refresh)
+
+        overlap_days = max(15, int(app.data_cfg.get("history_update_overlap_days", 15)) * 2)
+        counts["stock_hist"] = sync_history_table(
+            conn,
+            "stock_hist",
+            ROOT / "data" / "cache" / "stock_hist",
+            overlap_days,
+            changed_symbols=None if changed is None else list(changed.get("stock", [])),
+            active_symbols=list(active.get("stock", [])) if active_symbols is not None else None,
+        )
+        counts["etf_hist"] = sync_history_table(
+            conn,
+            "etf_hist",
+            ROOT / "data" / "cache" / "etf_hist",
+            overlap_days,
+            changed_symbols=None if changed is None else list(changed.get("etf", [])),
+            active_symbols=list(active.get("etf", [])) if active_symbols is not None else None,
+        )
+
+        history_changed = changed is None or any(changed.get(kind, []) for kind in ("stock", "etf"))
+        small_changed = selected_tables is None or bool(selected_tables)
+        refresh_meta = history_changed or small_changed or bool(missing_before)
+        if refresh_meta:
+            meta = pd.DataFrame([
+                {"key": "updated_at", "value": pd.Timestamp.now().isoformat(timespec="seconds")},
+                {"key": "db_path", "value": str(DB_PATH)},
+                {"key": "platform_name", "value": PLATFORM_NAME},
+                {"key": "report_title", "value": DEFAULT_REPORT_TITLE},
+                {"key": "database_display_name", "value": DATABASE_DISPLAY_NAME},
+                {"key": "stock_list_mtime", "value": file_mtime(ROOT / "lists" / "stocks.csv")},
+                {"key": "etf_list_mtime", "value": file_mtime(ROOT / "lists" / "etfs.csv")},
+                {"key": "stock_spot_mtime", "value": file_mtime(ROOT / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv")},
+                {"key": "etf_spot_mtime", "value": file_mtime(ROOT / "data" / "cache" / "spot" / "fund_etf_spot_em.csv")},
+            ])
+            counts["meta"] = write_table(conn, "meta", meta)
+        else:
+            counts["meta"] = _table_row_count(conn, "meta")
+            print(f"meta_sync_mode=skipped_no_data_change;total_rows={counts['meta']}")
     return counts
 
 
@@ -371,10 +1018,32 @@ def file_mtime(path: Path) -> str:
     return pd.Timestamp.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds")
 
 
-def write_update_summary(list_refresh: dict, counts: dict[str, int] | None = None) -> dict:
+def write_update_summary(
+    list_refresh: dict | None = None,
+    counts: dict[str, int] | None = None,
+    *,
+    target_trade_date: str = "",
+    calendar: dict | None = None,
+    snapshots: dict | None = None,
+    incremental_summary: dict | None = None,
+    auxiliary: dict | None = None,
+    fundamentals: dict | None = None,
+    ok: bool = True,
+    errors: list[str] | None = None,
+) -> dict:
+    snapshot_payload = snapshots if snapshots is not None else (list_refresh or {})
     payload = {
         "generated_at": pd.Timestamp.now().isoformat(timespec="seconds"),
-        "list_refresh": list_refresh,
+        "ok": bool(ok),
+        "errors": list(errors or []),
+        "target_trade_date": str(target_trade_date or ""),
+        # list_refresh 保留给旧页面/旧测试；新页面读取 snapshots。
+        "list_refresh": list_refresh or snapshot_payload,
+        "calendar": calendar or {},
+        "snapshots": snapshot_payload,
+        "incremental_summary": incremental_summary or {},
+        "auxiliary": auxiliary or {},
+        "fundamentals": fundamentals or {},
         "file_times": {
             "stock_list": file_mtime(ROOT / "lists" / "stocks.csv"),
             "etf_list": file_mtime(ROOT / "lists" / "etfs.csv"),
@@ -384,46 +1053,190 @@ def write_update_summary(list_refresh: dict, counts: dict[str, int] | None = Non
         "database_counts": counts or {},
     }
     target = ROOT / "data" / "data_update_summary.json"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json(target, payload)
     return payload
+
+
+def run_incremental_data_update(ak, *, now: dt.datetime | None = None) -> dict:
+    """完整数据维护入口：检查全部范围，但只下载和入库缺失增量。"""
+    current = (now or dt.datetime.now()).replace(tzinfo=None)
+    app = QuantApp()
+    app.today = current.date()
+    app.data_update_now = current
+    app.akshare_client = ak
+    app.allow_remote_data_refresh = True
+    app.force_data_refresh = False
+    calendar_cooldown = max(0, int(app.data_cfg.get("calendar_retry_cooldown_minutes", 30)))
+    snapshot_cooldown = max(0, int(app.data_cfg.get("snapshot_retry_cooldown_minutes", 30)))
+
+    trading_dates, calendar_coverage, calendar_summary = refresh_trade_calendar(
+        ak,
+        current,
+        root=ROOT,
+        retry_cooldown_minutes=calendar_cooldown,
+    )
+    target_trade_date = latest_complete_trade_date(
+        current,
+        trading_dates,
+        calendar_complete_through=calendar_coverage,
+    )
+    if not trading_dates or target_trade_date not in set(trading_dates):
+        detail = str(calendar_summary.get("error") or "本地和数据源均无可用交易日历")
+        errors = [f"无法确认最近交易日，本轮未继续检查，避免制造虚假缺口：{detail}"]
+        empty_incremental = {
+            "ok": False,
+            "errors": errors,
+            "blocked_reason": "trade_calendar_unavailable",
+            "target_trade_date": "",
+            "calendar": calendar_summary,
+            "universes": {"stock": [], "etf": []},
+            "plans": {"stock": {}, "etf": {}},
+            "history": {"stock": {}, "etf": {}},
+            "incremental_summary": {},
+            "ready_counts": {"stock": 0, "etf": 0},
+            "auxiliary": {},
+            "auxiliary_counts": {},
+            "fundamentals": {},
+        }
+        summary = write_update_summary(
+            {},
+            {},
+            target_trade_date="",
+            calendar=calendar_summary,
+            snapshots={},
+            incremental_summary={},
+            auxiliary={},
+            fundamentals={},
+            ok=False,
+            errors=errors,
+        )
+        return {
+            "ok": False,
+            "errors": errors,
+            "blocked_reason": "trade_calendar_unavailable",
+            "target_trade_date": "",
+            "calendar": calendar_summary,
+            "snapshots": {},
+            "incremental": empty_incremental,
+            "database_counts": {},
+            "summary": summary,
+        }
+    stocks, etfs, snapshot_summary = refresh_market_snapshots(
+        ak,
+        current,
+        target_trade_date,
+        root=ROOT,
+        retry_cooldown_minutes=snapshot_cooldown,
+        is_trading_day=current.date() in set(trading_dates) if trading_dates else None,
+    )
+    universes = {
+        "stock": _enabled_symbols(stocks if not stocks.empty else read_csv(ROOT / "lists" / "stocks.csv")),
+        "etf": _enabled_symbols(etfs if not etfs.empty else read_csv(ROOT / "lists" / "etfs.csv")),
+    }
+    incremental = run_incremental_history_and_aux(
+        include_aux=True,
+        target_trade_date=target_trade_date,
+        now=current,
+        universes=universes,
+        app=app,
+    )
+    changed_symbols = {
+        asset_type: list(incremental["history"].get(asset_type, {}).get("changed_symbols") or [])
+        for asset_type in ("stock", "etf")
+    }
+    changed_tables: set[str] = set()
+    if snapshot_summary.get("stock", {}).get("refreshed"):
+        changed_tables.update({"stock_list", "stock_spot"})
+    if snapshot_summary.get("etf", {}).get("refreshed"):
+        changed_tables.update({"etf_list", "etf_spot"})
+    for key, item in (incremental.get("auxiliary", {}).get("components") or {}).items():
+        if str(item.get("status") or "") == "updated" and int(item.get("rows_received") or 0) > 0:
+            if key in {"lhb", "margin", "announcements", "northbound"}:
+                changed_tables.add(key)
+    db_counts = sync_database(changed_symbols, universes, changed_tables=changed_tables)
+
+    errors: list[str] = []
+    if calendar_summary.get("status") in {"failed", "skipped_retry_cooldown"}:
+        errors.append(f"交易日历检查失败：{calendar_summary.get('error') or '未知错误'}")
+    for asset_type, item in snapshot_summary.items():
+        if not item.get("ok", False):
+            errors.append(f"{asset_type} 行情快照检查失败：{item.get('error') or item.get('reason') or '未知错误'}")
+    for asset_type, result in incremental["history"].items():
+        if int(result.get("failed") or 0):
+            errors.append(f"{asset_type} 历史增量失败 {int(result.get('failed') or 0)} 个")
+        if int(result.get("incomplete") or 0):
+            errors.append(f"{asset_type} 历史增量未完整确认 {int(result.get('incomplete') or 0)} 个")
+        plan = incremental["plans"].get(asset_type, {})
+        cooldown_count = int(plan.get("skipped_retry_cooldown") or 0)
+        if cooldown_count:
+            errors.append(f"{asset_type} 历史增量仍在失败冷却期 {cooldown_count} 个")
+        checked_incomplete = int(plan.get("skipped_checked_incomplete") or 0)
+        if checked_incomplete:
+            errors.append(f"{asset_type} 历史起始范围尚未完整确认 {checked_incomplete} 个")
+    auxiliary = incremental.get("auxiliary") or {}
+    if int(auxiliary.get("failed") or 0):
+        errors.append(f"辅助数据更新失败 {int(auxiliary.get('failed') or 0)} 项")
+    if int(auxiliary.get("retry_cooldown") or 0):
+        errors.append(f"辅助数据仍在失败冷却期 {int(auxiliary.get('retry_cooldown') or 0)} 项")
+    fundamentals = incremental.get("fundamentals") or {}
+    fundamental_errors = list(fundamentals.get("errors") or [])
+    if fundamental_errors:
+        errors.append(f"基本面数据更新失败 {len(fundamental_errors)} 个报告期")
+    fundamental_cooldown = int(
+        fundamentals.get("retry_cooldown_count")
+        or len(fundamentals.get("retry_cooldown") or [])
+    )
+    if fundamental_cooldown:
+        errors.append(f"基本面数据仍在失败冷却期 {fundamental_cooldown} 个报告期")
+
+    ok = not errors
+    summary = write_update_summary(
+        snapshot_summary,
+        db_counts,
+        target_trade_date=target_trade_date.isoformat(),
+        calendar=calendar_summary,
+        snapshots=snapshot_summary,
+        incremental_summary=incremental["incremental_summary"],
+        auxiliary=auxiliary,
+        fundamentals=incremental.get("fundamentals") or {},
+        ok=ok,
+        errors=errors,
+    )
+    return {
+        "ok": ok,
+        "errors": errors,
+        "target_trade_date": target_trade_date.isoformat(),
+        "calendar": calendar_summary,
+        "snapshots": snapshot_summary,
+        "incremental": incremental,
+        "database_counts": db_counts,
+        "summary": summary,
+    }
 
 
 if __name__ == "__main__":
     import akshare as ak
 
-    list_refresh = {}
-    try:
-        stocks = update_stocks(ak)
-        list_refresh["stock"] = {"ok": True, "rows": int(len(stocks)), "error": ""}
-    except Exception as exc:
-        stocks = read_csv(ROOT / "lists" / "stocks.csv")
-        list_refresh["stock"] = {"ok": False, "rows": int(len(stocks)), "error": f"{type(exc).__name__}: {exc}"}
-        print(f"stock_list_refresh_error={type(exc).__name__}:{exc};fallback_rows={len(stocks)}")
-    try:
-        etfs = update_etfs(ak)
-        list_refresh["etf"] = {"ok": True, "rows": int(len(etfs)), "error": ""}
-    except Exception as exc:
-        etfs = read_csv(ROOT / "lists" / "etfs.csv")
-        list_refresh["etf"] = {"ok": False, "rows": int(len(etfs)), "error": f"{type(exc).__name__}: {exc}"}
-        print(f"etf_list_refresh_error={type(exc).__name__}:{exc};fallback_rows={len(etfs)}")
-    write_markdown(stocks, etfs)
-    print(f"stock_list_updated={len(stocks)}")
-    print(f"etf_list_updated={len(etfs)}")
-
-    stock_ok, etf_ok, aux_counts = update_history_and_aux()
-    print(f"stock_history_cached={stock_ok}/{len(stocks)}")
-    print(f"etf_history_cached={etf_ok}/{len(etfs)}")
-    for key, count in aux_counts.items():
-        print(f"{key}_rows={count}")
-
-    db_counts = sync_database()
-    summary = write_update_summary(list_refresh, db_counts)
-    print(f"database={DB_PATH}")
-    for table, count in db_counts.items():
+    result = run_incremental_data_update(ak)
+    print(f"target_trade_date={result['target_trade_date']}")
+    for asset_type in ("stock", "etf"):
+        item = result["incremental"]["incremental_summary"].get(f"{asset_type}_history", {})
+        print(
+            f"{asset_type}_history_checked={item.get('total', 0)};"
+            f"planned={item.get('planned_requests', 0)};"
+            f"already_current={item.get('already_current', 0)};"
+            f"updated={item.get('updated', 0)};"
+            f"failed={item.get('failed', 0)}"
+        )
+    for key, item in result["snapshots"].items():
+        print(
+            f"{key}_snapshot_status={item.get('status', '')};"
+            f"rows={item.get('rows', 0)};bucket={item.get('bucket', '')};"
+            f"error={item.get('error', '')}"
+        )
+    for table, count in result["database_counts"].items():
         print(f"db_{table}_rows={count}")
-    for key, item in list_refresh.items():
-        status = "ok" if item.get("ok") else "fallback"
-        print(f"{key}_list_refresh_status={status};rows={item.get('rows', 0)};error={item.get('error', '')}")
-    for key, value in summary["file_times"].items():
-        print(f"{key}_file_time={value or 'missing'}")
+    if result["errors"]:
+        for error in result["errors"]:
+            print(f"incremental_update_error={error}")
+        raise SystemExit(1)

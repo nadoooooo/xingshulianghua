@@ -26,21 +26,26 @@ history_start_date: "2019-01-01" # 股票和 ETF 历史日线统一请求起点�
 history_update_overlap_days: 15 # 增量更新历史日线时向前重拉的自然日数；用于覆盖最近数据修订并与旧缓存去重合并。
 history_request_retries: 3      # 单个历史行情数据源请求失败后的最多尝试次数；用于应对真实数据源的临时限流或连接中断。
 history_retry_delay_seconds: 1.5 # 历史行情重试等待基数，单位：秒；每次失败后逐步延长等待，禁止用假数据替代失败请求。
+history_retry_cooldown_minutes: 30 # 单个标的联网失败后的冷却分钟数；冷却期内不重复请求。
+aux_retry_cooldown_minutes: 30 # 辅助数据接口失败后的冷却分钟数。
+fundamental_retry_cooldown_minutes: 30 # 基本面报告期接口失败后的冷却分钟数。
+calendar_retry_cooldown_minutes: 30 # 交易日历接口失败后的冷却分钟数。
+snapshot_retry_cooldown_minutes: 30 # 全市场快照接口失败后的冷却分钟数。
 data_update_workers: 12         # 批量更新个股/ETF历史行情的并发线程数；12 在提速和限流风险之间取上限平衡。
 report_prepare_workers: 12      # 一键生成所有报告时，并发预读本地历史数据并计算公共技术指标。
 
-# ---------- 每日自动更新 ----------
-scheduled_full_update:          # 控制台内置的“一键更新全部数据”定时任务；修改保存后无需改代码。
-  enabled: true                 # true=启用每日自动全量更新；人工点击仍会额外再执行一次，不会与自动任务去重。
+# ---------- 每日自动增量检查 ----------
+scheduled_incremental_update:   # 控制台内置的“检查并更新增量数据”任务；旧版 scheduled_full_update 仍兼容读取。
+  enabled: true                 # true=启用每日自动检查；同一时段已经补齐的数据不会重复下载。
   times:                        # 每天触发时间，24 小时制；可按相同格式增加多个时间。
-    - "12:30"                  # 午间收盘后抓取 11:30 实时行情，更新数据并生成全部报告。
-    - "15:40"                  # 默认收盘后更新当日量价、历史日线、辅助数据和数据库。
-  weekdays_only: true           # true=仅周一至周五触发；法定节假日若无新数据会保留已有缓存。
-  run_missed_after_start: true  # true=服务启动时检查最近应执行批次；缺少成功记录时自动补跑最新一批。
+    - "12:00"                  # 午间检查快照及截至上一完整交易日的缺失数据。
+    - "15:40"                  # 收盘后检查当日量价、历史日线、辅助数据和数据库增量。
+  weekdays_only: true           # true=仅周一至周五触发；交易日历会识别法定节假日。
+  run_missed_after_start: true  # true=服务启动时检查最近应执行批次；缺少成功记录时补做最新一批增量检查。
   timezone: Asia/Shanghai       # 调度时区；A股使用中国标准时间。
 
 # ---------- 数据刷新开关 ----------
-force_refresh_daily: true       # 生成日报时是否强制刷新当日数据快照。
+force_refresh_daily: true       # 生成日报时是否重新计算本地信号快照；不触发联网下载。
 refresh_stock_spot: true        # 是否刷新全市场个股实时行情；失败时自动使用已有缓存。
 refresh_etf_history: true       # 是否刷新 ETF 历史日线；关闭时仅使用本地已有数据。
 refresh_aux_data: true          # 是否刷新龙虎榜、融资融券、公告、北向资金等辅助数据。

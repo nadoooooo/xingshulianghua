@@ -926,6 +926,831 @@ def portfolio_validation_payload(
     }
 
 
+def portfolio_profit_ranking_payload(
+    db_path: Path,
+    algorithm: str = "",
+    asset_type: str = "",
+) -> dict:
+    """返回所有已卖出模拟交易的净收益率排行榜。
+
+    模拟成交没有可靠的本金和成交数量，因此这里只按每笔交易的净收益率
+    排序，并单独给出“净收益率 × 目标仓位”的组合收益贡献，绝不虚构盈利
+    金额。同一标的只要属于不同且完整的交易周期，就会分别保留在榜单中。
+    """
+    safe_algorithm = str(algorithm or "").strip()
+    safe_asset_type = str(asset_type or "").strip().lower()
+    if safe_asset_type not in {"", "stock", "etf"}:
+        safe_asset_type = ""
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        ensure_portfolio_validation_schema(conn)
+        base_conditions = [
+            "COALESCE(is_superseded, 0) = 0",
+            "status = 'evaluated'",
+            "net_return_pct IS NOT NULL",
+        ]
+        conditions = list(base_conditions)
+        params: list[Any] = []
+        if safe_algorithm:
+            conditions.append("algorithm_key = ?")
+            params.append(safe_algorithm)
+        if safe_asset_type:
+            conditions.append("asset_type = ?")
+            params.append(safe_asset_type)
+        rows = [dict(row) for row in conn.execute(f"""
+            SELECT *
+            FROM portfolio_simulated_trades
+            WHERE {' AND '.join(conditions)}
+            ORDER BY net_return_pct DESC,
+                     COALESCE(actual_exit_date, '') DESC,
+                     trade_id ASC
+        """, params).fetchall()]
+        algorithms = [dict(row) for row in conn.execute(f"""
+            SELECT algorithm_key,
+                   COALESCE(NULLIF(MAX(algorithm_label), ''), algorithm_key) AS algorithm_label,
+                   COUNT(*) AS completed_count
+            FROM portfolio_simulated_trades
+            WHERE {' AND '.join(base_conditions)}
+            GROUP BY algorithm_key
+            ORDER BY algorithm_label, algorithm_key
+        """).fetchall()]
+        latest = conn.execute("""
+            SELECT * FROM portfolio_validation_updates
+            ORDER BY created_at DESC, update_id DESC
+            LIMIT 1
+        """).fetchone()
+        latest_trade_update = conn.execute(f"""
+            SELECT MAX(updated_at) AS updated_at, MAX(data_through) AS data_through
+            FROM portfolio_simulated_trades
+            WHERE {' AND '.join(base_conditions)}
+        """).fetchone()
+
+    returns: list[float] = []
+    total_contribution = 0.0
+    for rank, row in enumerate(rows, start=1):
+        net_return = float(_float(row.get("net_return_pct"), 0.0) or 0.0)
+        target_weight = max(0.0, float(_float(row.get("target_weight_pct"), 0.0) or 0.0))
+        contribution = net_return * target_weight
+        returns.append(net_return)
+        total_contribution += contribution
+        row.update({
+            "rank": rank,
+            "net_return_pct": round(net_return, 4),
+            "target_weight_pct": round(target_weight, 6),
+            "portfolio_contribution_pct": round(contribution, 4),
+            "asset_type_label": "ETF" if str(row.get("asset_type") or "").lower() == "etf" else "个股",
+            "exit_reason_label": EXIT_REASON_LABELS.get(
+                str(row.get("exit_reason") or ""), str(row.get("exit_reason") or ""),
+            ),
+        })
+
+    profitable_count = sum(value > 0 for value in returns)
+    losing_count = sum(value < 0 for value in returns)
+    flat_count = len(returns) - profitable_count - losing_count
+    latest_update = dict(latest) if latest else None
+    latest_trade = dict(latest_trade_update) if latest_trade_update else {}
+    data_through = (
+        (latest_update or {}).get("data_through")
+        or latest_trade.get("data_through")
+        or max((str(row.get("actual_exit_date") or "") for row in rows), default="")
+        or None
+    )
+    updated_at = (
+        (latest_update or {}).get("created_at")
+        or latest_trade.get("updated_at")
+        or None
+    )
+    return {
+        "ok": True,
+        "filters": {"algorithm": safe_algorithm, "asset_type": safe_asset_type},
+        "filter_options": {"algorithms": algorithms},
+        "summary": {
+            "completed_count": len(rows),
+            "profitable_count": profitable_count,
+            "losing_count": losing_count,
+            "flat_count": flat_count,
+            "win_rate_pct": round(100.0 * profitable_count / len(rows), 2) if rows else None,
+            "average_return_pct": round(float(np.mean(returns)), 4) if returns else None,
+            "best_return_pct": round(max(returns), 4) if returns else None,
+            "worst_return_pct": round(min(returns), 4) if returns else None,
+            "total_portfolio_contribution_pct": round(total_contribution, 4) if rows else None,
+        },
+        "rows": rows,
+        "data_through": data_through,
+        "updated_at": updated_at,
+        "latest_update": latest_update,
+        "methodology": {
+            "ranking": "仅统计未归档且已经真实模拟卖出的交易，按扣除交易成本后的净收益率从高到低排列。",
+            "contribution": "组合收益贡献 = 单笔净收益率 × 该笔交易的目标仓位；目标仓位 10% 且净收益率 5% 时，贡献为 0.5 个百分点。",
+            "trade_cycle": "同一股票在不同完整交易周期中的买卖会分别排名。",
+            "amount": "模拟交易没有可靠的本金和成交数量，因此不展示或推算盈利金额。",
+        },
+    }
+
+
+PNL_CALENDAR_VIEW_LABELS = {
+    "daily": "日",
+    "weekly": "周",
+    "monthly": "月",
+    "yearly": "年",
+}
+
+PNL_CALENDAR_STATUS_LABELS = {
+    "all": "全部",
+    "open": "持仓中",
+    "evaluated": "已卖出",
+}
+
+
+def _month_end(value: dt.date) -> dt.date:
+    if value.month == 12:
+        return dt.date(value.year, 12, 31)
+    return dt.date(value.year, value.month + 1, 1) - dt.timedelta(days=1)
+
+
+def _shift_month(value: dt.date, months: int) -> dt.date:
+    month_index = value.year * 12 + value.month - 1 + months
+    target_year, target_month_index = divmod(month_index, 12)
+    target_month = target_month_index + 1
+    target_day = min(value.day, _month_end(dt.date(target_year, target_month, 1)).day)
+    return dt.date(target_year, target_month, target_day)
+
+
+def _shift_year(value: dt.date, years: int) -> dt.date:
+    try:
+        return value.replace(year=value.year + years)
+    except ValueError:
+        return value.replace(year=value.year + years, day=28)
+
+
+def _pnl_period_for_anchor(view: str, anchor: dt.date) -> dict:
+    if view == "daily":
+        return {
+            "key": anchor.isoformat(),
+            "label": f"{anchor.year}年{anchor.month}月{anchor.day}日",
+            "short_label": str(anchor.day),
+            "start_date": anchor.isoformat(),
+            "end_date": anchor.isoformat(),
+        }
+    if view == "weekly":
+        start = anchor - dt.timedelta(days=anchor.weekday())
+        end = start + dt.timedelta(days=6)
+        iso_year, iso_week, _ = start.isocalendar()
+        return {
+            "key": start.isoformat(),
+            "label": f"{iso_year}年第{iso_week}周（{start:%m-%d} 至 {end:%m-%d}）",
+            "short_label": f"第{iso_week}周",
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+        }
+    if view == "monthly":
+        start = anchor.replace(day=1)
+        end = _month_end(start)
+        return {
+            "key": start.strftime("%Y-%m"),
+            "label": f"{start.year}年{start.month}月",
+            "short_label": f"{start.month}月",
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+        }
+    start = dt.date(anchor.year, 1, 1)
+    end = dt.date(anchor.year, 12, 31)
+    return {
+        "key": str(anchor.year),
+        "label": f"{anchor.year}年",
+        "short_label": f"{anchor.year}年",
+        "start_date": start.isoformat(),
+        "end_date": end.isoformat(),
+    }
+
+
+def _pnl_calendar_periods(view: str, anchor: dt.date) -> tuple[list[dict], dict]:
+    """生成当前日历视窗中的日期、周、月或年卡片。"""
+    if view == "daily":
+        month_start = anchor.replace(day=1)
+        month_end = _month_end(month_start)
+        range_start = month_start - dt.timedelta(days=month_start.weekday())
+        range_end = month_end + dt.timedelta(days=6 - month_end.weekday())
+        periods = []
+        cursor = range_start
+        while cursor <= range_end:
+            period = _pnl_period_for_anchor(view, cursor)
+            period["outside_primary_range"] = cursor.month != anchor.month
+            periods.append(period)
+            cursor += dt.timedelta(days=1)
+        navigation = {
+            "title": f"{anchor.year}年{anchor.month}月",
+            "previous_anchor": _shift_month(anchor, -1).isoformat(),
+            "next_anchor": _shift_month(anchor, 1).isoformat(),
+            "previous_label": "上个月",
+            "next_label": "下个月",
+        }
+        return periods, navigation
+
+    if view == "weekly":
+        iso_year = anchor.isocalendar().year
+        range_start = dt.date.fromisocalendar(iso_year, 1, 1)
+        next_range_start = dt.date.fromisocalendar(iso_year + 1, 1, 1)
+        periods = []
+        cursor = range_start
+        while cursor < next_range_start:
+            periods.append(_pnl_period_for_anchor(view, cursor))
+            cursor += dt.timedelta(days=7)
+        navigation = {
+            "title": f"{iso_year}年周历",
+            "previous_anchor": dt.date.fromisocalendar(iso_year - 1, 1, 1).isoformat(),
+            "next_anchor": next_range_start.isoformat(),
+            "previous_label": "上一年周历",
+            "next_label": "下一年周历",
+        }
+        return periods, navigation
+
+    if view == "monthly":
+        periods = [
+            _pnl_period_for_anchor(view, dt.date(anchor.year, month, 1))
+            for month in range(1, 13)
+        ]
+        navigation = {
+            "title": f"{anchor.year}年月历",
+            "previous_anchor": _shift_year(anchor, -1).isoformat(),
+            "next_anchor": _shift_year(anchor, 1).isoformat(),
+            "previous_label": "上一年",
+            "next_label": "下一年",
+        }
+        return periods, navigation
+
+    decade_start = (anchor.year // 10) * 10
+    periods = [
+        _pnl_period_for_anchor(view, dt.date(year, 1, 1))
+        for year in range(decade_start, decade_start + 10)
+    ]
+    navigation = {
+        "title": f"{decade_start}—{decade_start + 9}年",
+        "previous_anchor": dt.date(decade_start - 10, 1, 1).isoformat(),
+        "next_anchor": dt.date(decade_start + 10, 1, 1).isoformat(),
+        "previous_label": "上十年",
+        "next_label": "下十年",
+    }
+    return periods, navigation
+
+
+def _pnl_calendar_summary(events: list[dict]) -> dict:
+    completed = [event for event in events if event["status"] == "evaluated"]
+    open_events = [event for event in events if event["status"] == "open"]
+    returns = [float(event["return_pct"]) for event in events]
+
+    def contribution(rows: list[dict]) -> float | None:
+        if not rows:
+            return None
+        return round(sum(float(row["portfolio_contribution_pct"]) for row in rows), 4)
+
+    total_contribution = contribution(events)
+    return {
+        "trade_count": len(events),
+        "completed_count": len(completed),
+        "open_count": len(open_events),
+        "profitable_count": sum(value > 0 for value in returns),
+        "losing_count": sum(value < 0 for value in returns),
+        "flat_count": sum(value == 0 for value in returns),
+        "realized_contribution_pct": contribution(completed),
+        "unrealized_contribution_pct": contribution(open_events),
+        "total_contribution_pct": total_contribution,
+        "pnl_rate_pct": total_contribution,
+        "average_trade_return_pct": round(float(np.mean(returns)), 4) if returns else None,
+    }
+
+
+def portfolio_pnl_calendar_payload(
+    db_path: Path,
+    view: str = "daily",
+    anchor: str = "",
+    status: str = "all",
+) -> dict:
+    """返回模拟成交的日、周、月、年盈亏日历和选中时期明细。
+
+    已卖出交易归入实际卖出日；持仓中交易只有当前最新标记快照，归入
+    ``mark_date``，不会把当前浮盈亏倒填为历史每日收益。组合盈亏率按
+    “单笔收益率 × 目标仓位”相加，以免在没有本金和成交数量时虚构金额。
+    """
+    safe_view = str(view or "").strip().lower()
+    if safe_view not in PNL_CALENDAR_VIEW_LABELS:
+        safe_view = "daily"
+    safe_status = str(status or "").strip().lower()
+    if safe_status not in PNL_CALENDAR_STATUS_LABELS:
+        safe_status = "all"
+    anchor_date = _date(anchor) or dt.date.today()
+    today = dt.date.today()
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        ensure_portfolio_validation_schema(conn)
+        rows = [dict(row) for row in conn.execute("""
+            SELECT *
+            FROM portfolio_simulated_trades
+            WHERE COALESCE(is_superseded, 0) = 0
+              AND (
+                    (status = 'evaluated' AND actual_exit_date IS NOT NULL AND net_return_pct IS NOT NULL)
+                 OR (status = 'open' AND mark_date IS NOT NULL AND unrealized_return_pct IS NOT NULL)
+              )
+            ORDER BY COALESCE(actual_exit_date, mark_date) DESC, trade_id ASC
+        """).fetchall()]
+        latest = conn.execute("""
+            SELECT * FROM portfolio_validation_updates
+            ORDER BY created_at DESC, update_id DESC
+            LIMIT 1
+        """).fetchone()
+        latest_trade_update = conn.execute("""
+            SELECT MAX(updated_at) AS updated_at, MAX(data_through) AS data_through
+            FROM portfolio_simulated_trades
+            WHERE COALESCE(is_superseded, 0) = 0
+              AND status IN ('open', 'evaluated')
+        """).fetchone()
+
+    events = []
+    for row in rows:
+        trade_status = str(row.get("status") or "")
+        event_date = _date(
+            row.get("actual_exit_date") if trade_status == "evaluated" else row.get("mark_date")
+        )
+        return_pct = _float(
+            row.get("net_return_pct") if trade_status == "evaluated" else row.get("unrealized_return_pct")
+        )
+        if event_date is None or return_pct is None:
+            continue
+        target_weight = max(0.0, float(_float(row.get("target_weight_pct"), 0.0) or 0.0))
+        contribution = float(return_pct) * target_weight
+        event = {
+            **row,
+            "event_date": event_date.isoformat(),
+            "return_pct": round(float(return_pct), 4),
+            "return_label": "净收益率" if trade_status == "evaluated" else "当前浮盈亏",
+            "portfolio_contribution_pct": round(contribution, 4),
+            "target_weight_pct": round(target_weight, 6),
+            "status_label": STATUS_LABELS.get(trade_status, trade_status),
+            "asset_type_label": "ETF" if str(row.get("asset_type") or "").lower() == "etf" else "个股",
+            "exit_reason_label": EXIT_REASON_LABELS.get(
+                str(row.get("exit_reason") or ""), str(row.get("exit_reason") or ""),
+            ),
+        }
+        events.append(event)
+
+    filtered_events = events if safe_status == "all" else [
+        event for event in events if event["status"] == safe_status
+    ]
+    selected = _pnl_period_for_anchor(safe_view, anchor_date)
+    selected_start = _date(selected["start_date"])
+    selected_end = _date(selected["end_date"])
+
+    def in_period(event: dict, start: dt.date, end: dt.date) -> bool:
+        event_date = _date(event.get("event_date"))
+        return event_date is not None and start <= event_date <= end
+
+    selected_events = [
+        event for event in filtered_events
+        if selected_start is not None and selected_end is not None
+        and in_period(event, selected_start, selected_end)
+    ]
+    selected_all_events = [
+        event for event in events
+        if selected_start is not None and selected_end is not None
+        and in_period(event, selected_start, selected_end)
+    ]
+    selected_events.sort(key=lambda event: (
+        str(event.get("event_date") or ""),
+        float(event.get("return_pct") or 0.0),
+        str(event.get("trade_id") or ""),
+    ), reverse=True)
+
+    period_rows, navigation = _pnl_calendar_periods(safe_view, anchor_date)
+    selected_key = selected["key"]
+    for period in period_rows:
+        start = _date(period["start_date"])
+        end = _date(period["end_date"])
+        period_events = [
+            event for event in filtered_events
+            if start is not None and end is not None and in_period(event, start, end)
+        ]
+        period["summary"] = _pnl_calendar_summary(period_events)
+        period["is_selected"] = period["key"] == selected_key
+        period["is_today"] = bool(start is not None and end is not None and start <= today <= end)
+        period.setdefault("outside_primary_range", False)
+
+    all_selected_summary = _pnl_calendar_summary(selected_all_events)
+    selected.update({
+        "summary": _pnl_calendar_summary(selected_events),
+        "status_counts": {
+            "all": len(selected_all_events),
+            "open": all_selected_summary["open_count"],
+            "evaluated": all_selected_summary["completed_count"],
+        },
+    })
+    latest_update = dict(latest) if latest else None
+    latest_trade = dict(latest_trade_update) if latest_trade_update else {}
+    data_through = (
+        (latest_update or {}).get("data_through")
+        or latest_trade.get("data_through")
+        or max((str(event.get("event_date") or "") for event in events), default="")
+        or None
+    )
+    updated_at = (
+        (latest_update or {}).get("created_at")
+        or latest_trade.get("updated_at")
+        or None
+    )
+    return {
+        "ok": True,
+        "view": safe_view,
+        "view_label": PNL_CALENDAR_VIEW_LABELS[safe_view],
+        "anchor_date": anchor_date.isoformat(),
+        "status": safe_status,
+        "status_label": PNL_CALENDAR_STATUS_LABELS[safe_status],
+        "navigation": {
+            **navigation,
+            "today_anchor": today.isoformat(),
+        },
+        "selected_period": selected,
+        "periods": period_rows,
+        "details": selected_events,
+        "data_through": data_through,
+        "updated_at": updated_at,
+        "latest_update": latest_update,
+        "methodology": {
+            "realized": "已卖出交易按实际卖出日期归入对应日、周、月和年，使用扣除交易成本后的净收益率。",
+            "unrealized": "持仓中交易只按最新标记日期展示当前浮盈亏；系统没有历史逐日持仓快照，不会把当前浮盈亏倒填到过去日期。",
+            "contribution": "日历盈亏率采用组合收益贡献口径：单笔收益率 × 目标仓位后相加。例如目标仓位10%、单笔收益5%，组合贡献为0.5个百分点。",
+            "time_precision": "模拟成交基于日线，仅有成交日期，没有可靠的盘中成交时刻；详情如实展示日期，不虚构具体时分秒。",
+            "amount": "模拟成交没有可靠本金和成交数量，因此不展示或推算盈亏金额。",
+        },
+    }
+
+
+_UNCATEGORIZED_INDUSTRIES = {"", "未分类", "未知", "其他", "--", "-", "none", "nan"}
+
+
+def _is_uncategorized_industry(value: Any) -> bool:
+    return str(value or "").strip().lower() in _UNCATEGORIZED_INDUSTRIES
+
+
+def _pct_change(current: float, previous: float | None) -> float | None:
+    if previous is None or previous <= 0:
+        return None
+    return round((current / previous - 1.0) * 100.0, 4)
+
+
+def _industry_period_ranking(
+    current: dict[str, dict],
+    previous: dict[str, dict],
+    market_volume: float,
+    market_amount: float,
+) -> list[dict]:
+    ordered = sorted(
+        current.items(),
+        key=lambda item: (-float(item[1].get("volume") or 0.0), item[0]),
+    )
+    previous_ordered = sorted(
+        previous.items(),
+        key=lambda item: (-float(item[1].get("volume") or 0.0), item[0]),
+    )
+    previous_ranks = {industry: index for index, (industry, _) in enumerate(previous_ordered, start=1)}
+    rows = []
+    for rank, (industry, values) in enumerate(ordered, start=1):
+        volume = float(values.get("volume") or 0.0)
+        amount = float(values.get("amount") or 0.0)
+        prior = previous.get(industry) or {}
+        prior_volume = _float(prior.get("volume"))
+        prior_amount = _float(prior.get("amount"))
+        prior_rank = previous_ranks.get(industry)
+        rows.append({
+            "rank": rank,
+            "industry": industry,
+            "volume": round(volume, 4),
+            "amount": round(amount, 4),
+            "stock_count": int(values.get("stock_count") or 0),
+            "market_share_pct": round(100.0 * volume / market_volume, 4) if market_volume > 0 else None,
+            "amount_share_pct": round(100.0 * amount / market_amount, 4) if market_amount > 0 else None,
+            "previous_rank": prior_rank,
+            "rank_change": (prior_rank - rank) if prior_rank is not None else None,
+            "previous_volume": round(float(prior_volume), 4) if prior_volume is not None else None,
+            "previous_amount": round(float(prior_amount), 4) if prior_amount is not None else None,
+            "volume_change_pct": _pct_change(volume, prior_volume),
+            "amount_change_pct": _pct_change(amount, prior_amount),
+        })
+    return rows
+
+
+def industry_volume_ranking_payload(db_path: Path, as_of_date: str = "") -> dict:
+    """返回行业日成交量、本周累计成交量及日周升降温对比。
+
+    查询以正式启用个股池为范围，使用 ``stock_hist`` 的真实日线成交量和
+    成交额。未分类股票继续计入全市场分母和覆盖提示，但不参与行业名次，
+    避免“未分类”长期占据榜首而掩盖真实行业变化。
+    """
+    generated_at = dt.datetime.now().isoformat(timespec="seconds")
+    empty_payload = {
+        "ok": True,
+        "generated_at": generated_at,
+        "data_through": None,
+        "database_updated_at": None,
+        "coverage": {
+            "enabled_stock_count": 0,
+            "classified_stock_count": 0,
+            "unclassified_stock_count": 0,
+            "classification_coverage_pct": None,
+            "latest_data_stock_count": 0,
+            "latest_classified_stock_count": 0,
+            "latest_unclassified_stock_count": 0,
+            "latest_unclassified_volume": 0.0,
+            "latest_unclassified_volume_share_pct": None,
+        },
+        "daily": {"date": None, "previous_date": None, "rows": []},
+        "weekly": {
+            "start_date": None, "end_date": None, "trading_dates": [],
+            "previous_start_date": None, "previous_end_date": None,
+            "previous_trading_dates": [], "current_session_count": 0,
+            "previous_session_count": 0, "rows": [],
+        },
+        "comparison": {"rows": []},
+        "message": "暂无可用的个股历史成交量数据。",
+        "automation": "排行榜直接读取每日自动增量检查后的数据库；弹窗每次打开都会重新计算。",
+    }
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        tables = {str(row[0]) for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()}
+        if not {"stock_hist", "stock_list"}.issubset(tables):
+            return empty_payload
+        history_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(stock_hist)")}
+        if not {"symbol", "trade_date", "volume", "amount"}.issubset(history_columns):
+            return {**empty_payload, "message": "个股历史行情缺少成交量或成交额字段。"}
+
+        # AkShare 的不同历史行情接口对成交量单位并不完全一致：有的返回
+        # “股”，有的返回“手”。利用成交额 /（成交量 × 收盘价）的数量级
+        # 可以稳定识别两者，并在聚合前统一换算成“手”。极少数上游数据还
+        # 会把“股”再放大 100 倍，因此同时处理约 0.01 的异常数量级。
+        # 测试库或旧库缺少 close 字段时保留原值，以兼容已经按手入库的数据。
+        if "close" in history_columns:
+            normalized_volume_sql = """
+                CASE
+                    WHEN COALESCE(h.volume, 0) <= 0 THEN 0
+                    WHEN COALESCE(h.amount, 0) > 0
+                     AND COALESCE(h.close, 0) > 0
+                     AND h.amount / NULLIF(h.volume * h.close, 0) >= 10
+                        THEN h.volume
+                    WHEN COALESCE(h.amount, 0) > 0
+                     AND COALESCE(h.close, 0) > 0
+                     AND h.amount / NULLIF(h.volume * h.close, 0) <= 0.1
+                        THEN h.volume / 10000.0
+                    ELSE h.volume / 100.0
+                END
+            """
+        else:
+            normalized_volume_sql = "COALESCE(h.volume, 0)"
+
+        universe_rows = [dict(row) for row in conn.execute("""
+            SELECT printf('%06d', CAST(code AS INTEGER)) AS code,
+                   TRIM(COALESCE(industry, '')) AS industry
+            FROM stock_list
+            WHERE COALESCE(enabled, 1) != 0
+        """).fetchall()]
+        enabled_count = len({row["code"] for row in universe_rows})
+        classified_codes = {
+            row["code"] for row in universe_rows
+            if not _is_uncategorized_industry(row.get("industry"))
+        }
+        unclassified_codes = {row["code"] for row in universe_rows} - classified_codes
+
+        requested_date = _date(as_of_date)
+        if requested_date:
+            latest_value = conn.execute(
+                "SELECT MAX(trade_date) FROM stock_hist WHERE trade_date <= ?",
+                (requested_date.isoformat(),),
+            ).fetchone()[0]
+        else:
+            latest_value = conn.execute("SELECT MAX(trade_date) FROM stock_hist").fetchone()[0]
+        latest_date = _date(latest_value)
+        if latest_date is None:
+            return {
+                **empty_payload,
+                "coverage": {
+                    **empty_payload["coverage"],
+                    "enabled_stock_count": enabled_count,
+                    "classified_stock_count": len(classified_codes),
+                    "unclassified_stock_count": len(unclassified_codes),
+                    "classification_coverage_pct": round(100.0 * len(classified_codes) / enabled_count, 2) if enabled_count else None,
+                },
+            }
+
+        range_start = (latest_date - dt.timedelta(days=45)).isoformat()
+        aggregated = [dict(row) for row in conn.execute(f"""
+            WITH enabled_stocks AS (
+                SELECT DISTINCT printf('%06d', CAST(code AS INTEGER)) AS code,
+                                TRIM(COALESCE(industry, '')) AS industry
+                FROM stock_list
+                WHERE COALESCE(enabled, 1) != 0
+            )
+            SELECT h.trade_date,
+                   s.industry,
+                   SUM({normalized_volume_sql}) AS volume,
+                   SUM(COALESCE(h.amount, 0)) AS amount,
+                   COUNT(DISTINCT h.symbol) AS stock_count
+            FROM enabled_stocks s
+            JOIN stock_hist h
+              ON h.symbol IN (s.code || '.SH', s.code || '.SZ', s.code || '.BJ')
+            WHERE h.trade_date >= ? AND h.trade_date <= ?
+            GROUP BY h.trade_date, s.industry
+            ORDER BY h.trade_date, s.industry
+        """, (range_start, latest_date.isoformat())).fetchall()]
+        database_updated_at = None
+        if "meta" in tables:
+            meta_row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'updated_at' LIMIT 1"
+            ).fetchone()
+            database_updated_at = str(meta_row[0]) if meta_row and meta_row[0] else None
+
+    by_date: dict[dt.date, dict[str, dict]] = {}
+    all_market_by_date: dict[dt.date, dict[str, float | int]] = {}
+    for row in aggregated:
+        trade_date = _date(row.get("trade_date"))
+        if trade_date is None:
+            continue
+        industry = str(row.get("industry") or "").strip()
+        volume = float(_float(row.get("volume"), 0.0) or 0.0)
+        amount = float(_float(row.get("amount"), 0.0) or 0.0)
+        stock_count = int(row.get("stock_count") or 0)
+        market = all_market_by_date.setdefault(
+            trade_date,
+            {"volume": 0.0, "amount": 0.0, "stock_count": 0, "unclassified_volume": 0.0, "unclassified_stock_count": 0},
+        )
+        market["volume"] = float(market["volume"]) + volume
+        market["amount"] = float(market["amount"]) + amount
+        market["stock_count"] = int(market["stock_count"]) + stock_count
+        if _is_uncategorized_industry(industry):
+            market["unclassified_volume"] = float(market["unclassified_volume"]) + volume
+            market["unclassified_stock_count"] = int(market["unclassified_stock_count"]) + stock_count
+            continue
+        by_date.setdefault(trade_date, {})[industry] = {
+            "volume": volume,
+            "amount": amount,
+            "stock_count": stock_count,
+        }
+
+    available_dates = sorted(all_market_by_date)
+    if not available_dates:
+        return {
+            **empty_payload,
+            "coverage": {
+                **empty_payload["coverage"],
+                "enabled_stock_count": enabled_count,
+                "classified_stock_count": len(classified_codes),
+                "unclassified_stock_count": len(unclassified_codes),
+                "classification_coverage_pct": round(100.0 * len(classified_codes) / enabled_count, 2) if enabled_count else None,
+            },
+            "database_updated_at": database_updated_at,
+        }
+
+    latest_date = available_dates[-1]
+    previous_date = available_dates[-2] if len(available_dates) > 1 else None
+    latest_market = all_market_by_date[latest_date]
+    daily_rows = _industry_period_ranking(
+        by_date.get(latest_date, {}),
+        by_date.get(previous_date, {}) if previous_date else {},
+        float(latest_market.get("volume") or 0.0),
+        float(latest_market.get("amount") or 0.0),
+    )
+
+    weeks: dict[dt.date, list[dt.date]] = {}
+    for trade_date in available_dates:
+        week_start = trade_date - dt.timedelta(days=trade_date.weekday())
+        weeks.setdefault(week_start, []).append(trade_date)
+    current_week_start = latest_date - dt.timedelta(days=latest_date.weekday())
+    current_week_dates = weeks.get(current_week_start, [])
+    previous_week_starts = [week for week in weeks if week < current_week_start]
+    previous_week_start = max(previous_week_starts) if previous_week_starts else None
+    previous_week_dates_all = weeks.get(previous_week_start, []) if previous_week_start else []
+    previous_week_dates = previous_week_dates_all[:len(current_week_dates)]
+
+    def aggregate_dates(dates: list[dt.date]) -> tuple[dict[str, dict], float, float]:
+        industries: dict[str, dict] = {}
+        total_volume = 0.0
+        total_amount = 0.0
+        for trade_date in dates:
+            market = all_market_by_date.get(trade_date, {})
+            total_volume += float(market.get("volume") or 0.0)
+            total_amount += float(market.get("amount") or 0.0)
+            for industry, values in by_date.get(trade_date, {}).items():
+                target = industries.setdefault(industry, {"volume": 0.0, "amount": 0.0, "stock_count": 0})
+                target["volume"] += float(values.get("volume") or 0.0)
+                target["amount"] += float(values.get("amount") or 0.0)
+                target["stock_count"] = max(int(target["stock_count"]), int(values.get("stock_count") or 0))
+        return industries, total_volume, total_amount
+
+    current_week, current_week_market_volume, current_week_market_amount = aggregate_dates(current_week_dates)
+    previous_week, _, _ = aggregate_dates(previous_week_dates)
+    weekly_rows = _industry_period_ranking(
+        current_week,
+        previous_week,
+        current_week_market_volume,
+        current_week_market_amount,
+    )
+
+    daily_by_industry = {row["industry"]: row for row in daily_rows}
+    weekly_by_industry = {row["industry"]: row for row in weekly_rows}
+    comparison_rows = []
+    current_sessions = max(1, len(current_week_dates))
+    for industry in sorted(set(daily_by_industry) | set(weekly_by_industry)):
+        daily = daily_by_industry.get(industry) or {}
+        weekly = weekly_by_industry.get(industry) or {}
+        daily_rank = int(daily["rank"]) if daily.get("rank") is not None else None
+        weekly_rank = int(weekly["rank"]) if weekly.get("rank") is not None else None
+        rank_gap = (weekly_rank - daily_rank) if daily_rank is not None and weekly_rank is not None else None
+        weekly_average = float(weekly.get("volume") or 0.0) / current_sessions
+        daily_volume = float(daily.get("volume") or 0.0)
+        versus_average = _pct_change(daily_volume, weekly_average)
+        if (rank_gap is not None and rank_gap >= 2 and (versus_average is None or versus_average >= 0)) or (versus_average is not None and versus_average >= 20):
+            trend = "今日升温"
+        elif (rank_gap is not None and rank_gap <= -2 and (versus_average is None or versus_average <= 0)) or (versus_average is not None and versus_average <= -20):
+            trend = "今日降温"
+        else:
+            trend = "节奏一致"
+        heat_score = float(rank_gap or 0) * 10.0 + max(-100.0, min(100.0, float(versus_average or 0.0))) / 10.0
+        comparison_rows.append({
+            "industry": industry,
+            "trend": trend,
+            "heat_score": round(heat_score, 4),
+            "daily_rank": daily_rank,
+            "weekly_rank": weekly_rank,
+            "daily_vs_weekly_rank": rank_gap,
+            "daily_volume": round(daily_volume, 4),
+            "weekly_volume": round(float(weekly.get("volume") or 0.0), 4),
+            "weekly_daily_average_volume": round(weekly_average, 4),
+            "today_vs_weekly_average_pct": versus_average,
+            "daily_market_share_pct": daily.get("market_share_pct"),
+            "weekly_market_share_pct": weekly.get("market_share_pct"),
+        })
+    comparison_rows.sort(key=lambda row: (-float(row["heat_score"]), int(row["daily_rank"] or 10_000), row["industry"]))
+    for index, row in enumerate(comparison_rows, start=1):
+        row["comparison_rank"] = index
+
+    latest_volume = float(latest_market.get("volume") or 0.0)
+    unclassified_volume = float(latest_market.get("unclassified_volume") or 0.0)
+    latest_stock_count = int(latest_market.get("stock_count") or 0)
+    latest_unclassified_stock_count = int(latest_market.get("unclassified_stock_count") or 0)
+    return {
+        "ok": True,
+        "generated_at": generated_at,
+        "data_through": latest_date.isoformat(),
+        "database_updated_at": database_updated_at,
+        "coverage": {
+            "enabled_stock_count": enabled_count,
+            "classified_stock_count": len(classified_codes),
+            "unclassified_stock_count": len(unclassified_codes),
+            "classification_coverage_pct": round(100.0 * len(classified_codes) / enabled_count, 2) if enabled_count else None,
+            "latest_data_stock_count": latest_stock_count,
+            "latest_classified_stock_count": latest_stock_count - latest_unclassified_stock_count,
+            "latest_unclassified_stock_count": latest_unclassified_stock_count,
+            "latest_unclassified_volume": round(unclassified_volume, 4),
+            "latest_unclassified_volume_share_pct": round(100.0 * unclassified_volume / latest_volume, 4) if latest_volume > 0 else None,
+        },
+        "daily": {
+            "date": latest_date.isoformat(),
+            "previous_date": previous_date.isoformat() if previous_date else None,
+            "market_volume": round(latest_volume, 4),
+            "market_amount": round(float(latest_market.get("amount") or 0.0), 4),
+            "rows": daily_rows,
+        },
+        "weekly": {
+            "start_date": current_week_dates[0].isoformat() if current_week_dates else None,
+            "end_date": current_week_dates[-1].isoformat() if current_week_dates else None,
+            "trading_dates": [value.isoformat() for value in current_week_dates],
+            "previous_start_date": previous_week_dates[0].isoformat() if previous_week_dates else None,
+            "previous_end_date": previous_week_dates[-1].isoformat() if previous_week_dates else None,
+            "previous_trading_dates": [value.isoformat() for value in previous_week_dates],
+            "current_session_count": len(current_week_dates),
+            "previous_session_count": len(previous_week_dates),
+            "market_volume": round(current_week_market_volume, 4),
+            "market_amount": round(current_week_market_amount, 4),
+            "rows": weekly_rows,
+        },
+        "comparison": {
+            "default_view": "comparison",
+            "rows": comparison_rows,
+            "explanation": "默认按今日相对本周日均的升降温排列；同时比较今日行业名次与本周累计名次。",
+        },
+        "message": "行业排行榜已按最新交易日重新计算。",
+        "automation": "排行榜直接读取每日自动增量检查后的数据库；弹窗每次打开都会重新计算，已打开时也会在自动更新完成后刷新。",
+        "methodology": {
+            "unclassified": "未分类股票不参与行业名次，但仍计入全市场成交量、成交额和市场占比分母。",
+            "weekly_comparison": "本周累计只与上一个有行情的交易周相同交易进度比较，避免用周初一两天直接对比完整五天。",
+            "scope": "仅统计正式个股池中启用股票的真实历史日线；ETF不纳入行业排行榜。",
+            "volume_unit": "不同数据源的原始成交量会先按成交额与收盘价核对，并统一换算成“手”后再排名。",
+        },
+        "units": {"volume": "手", "amount": "元"},
+    }
+
+
 def portfolio_trade_detail_payload(root: Path, db_path: Path, trade_id: str) -> dict:
     safe_trade_id = str(trade_id or "").strip()
     if not safe_trade_id:

@@ -63,6 +63,9 @@ from src.portfolio_engine import (
 )
 from src.portfolio_validation import (
     ensure_portfolio_validation_schema,
+    industry_volume_ranking_payload,
+    portfolio_pnl_calendar_payload,
+    portfolio_profit_ranking_payload,
     portfolio_trade_detail_payload,
     portfolio_validation_payload,
     register_portfolio_trades,
@@ -324,7 +327,7 @@ def test_multi_timeframe_blind_gate_feeds_batch_report_jobs(tmp_path):
     ]
     assert strategy_skipped == []
     html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
-    assert "可生成·未达实盘门槛" in html
+    assert "研究观察" in html
 
 
 def test_multi_timeframe_gate_aggregates_unique_same_version_experiments(tmp_path):
@@ -1163,16 +1166,18 @@ def test_machine_learning_challenger_does_not_replace_better_incumbent(tmp_path)
     assert promotion["promoted_any"] is False
 
 
-def test_dashboard_contains_machine_learning_training_and_comparison_controls():
+def test_dashboard_keeps_only_machine_learning_status_and_full_revalidation_action():
     html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
-    for element_id in [
-        "mlTrainingPanel", "mlModels", "mlPeriods", "mlValidationFolds",
-        "mlMaxTrainingRows", "mlTrainBtn", "mlProgressFill", "mlRankingTable", "mlRunsTable",
-    ]:
-        assert f'id="{element_id}"' in html
+
     assert "/api/ml/status" in html
-    assert "'/api/ml/train'" in html
-    assert "ML预期收益" in html
+    assert "/api/ml/update-and-revalidate" in html
+    assert "data-today-ml-revalidate" in html
+    assert "全部模型、全部周期和最大样本" in html
+    for retired_marker in [
+        'id="mlTrainingPanel"', 'id="mlModels"', 'id="mlPeriods"',
+        'id="mlValidationFolds"', "'/api/ml/train'",
+    ]:
+        assert retired_marker not in html
 
 
 def test_vnpy_test_buttons_live_in_system_module_and_history_shortcut_is_removed():
@@ -1883,24 +1888,17 @@ def test_historical_experiment_rejects_excessive_work_units(tmp_path):
         raise AssertionError("oversized historical experiment should be rejected")
 
 
-def test_dashboard_contains_historical_random_cutoff_experiment_controls():
+def test_dashboard_removes_retired_historical_blind_test_controls():
     html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
-    for element_id in [
-        "historicalRounds",
-        "historicalTrainingDays",
-        "historicalStockSample",
-        "historicalEtfSample",
-        "historicalAlgorithms",
-        "historicalRunBtn",
-        "historicalProgressFill",
-        "historicalRankingTable",
-        "historicalPairwiseTable",
-        "historicalRunsTable",
+
+    for retired_marker in [
+        'id="historicalExperimentPanel"', 'id="historicalRounds"',
+        'id="historicalAlgorithms"', 'id="historicalRunBtn"',
+        "/api/historical-experiments/run", "/api/historical-experiments/status",
     ]:
-        assert f'id="{element_id}"' in html
-    assert "/api/historical-experiments/run" in html
-    assert "/api/historical-experiments/status" in html
-    assert "截点之后的数据在预测阶段不可见" in html
+        assert retired_marker not in html
+    assert 'id="currentAlgorithmsPanel"' in html
+    assert "最近报告生成记录" in html
 
 
 def test_all_displayed_config_parameters_have_chinese_comments():
@@ -1937,22 +1935,23 @@ def test_dashboard_operations_have_visible_terminal_notifications_and_system_log
     ]:
         assert helper in html
     for label in [
-        "一键更新全部数据", "更新历史缓存", "生成日报", "生成周报", "生成月报",
-        "一键更新回测结果", "机器学习训练", "周期顶底训练", "历史随机截点盲测",
+        "检查并更新增量数据", "检查历史增量", "生成日报", "生成周报", "生成月报",
+        "数据更新并重新验证机器学习模型", "数据更新并重新验证周期顶底模型", "周期顶底训练",
     ]:
         assert label in html
+    for retired_label in ["一键更新回测结果", "历史随机截点盲测", "机器学习训练中心"]:
+        assert retired_label not in html
     assert "appendSystemLog('完成'" in html
     assert "appendSystemLog('失败'" in html
 
 
-def test_dashboard_multiple_selects_use_dropdown_chips_with_remove_buttons():
+def test_cycle_lab_multiple_selects_use_dropdown_chips_with_remove_buttons():
     html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
 
-    for element_id in [
-        "mlModels", "mlPeriods", "historicalAlgorithms",
-        "cycleModels", "cycleCycles", "cycleAssets",
-    ]:
+    for element_id in ["cycleModels", "cycleCycles", "cycleAssets"]:
         assert f'id="{element_id}"' in html
+    for retired_id in ["mlModels", "mlPeriods", "historicalAlgorithms"]:
+        assert f'id="{retired_id}"' not in html
     assert "function initMultiSelect(" in html
     assert "function refreshMultiSelect(" in html
     assert "multi-select-menu" in html
@@ -1962,29 +1961,30 @@ def test_dashboard_multiple_selects_use_dropdown_chips_with_remove_buttons():
     assert "select.dispatchEvent(new Event('change', { bubbles: true }))" in html
 
 
-def test_backtest_dashboard_has_linked_filters_visuals_and_server_pager():
+def test_current_algorithm_page_replaces_retired_backtest_and_governance_panels():
     html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
 
     for element_id in [
-        "backtestPeriodFilter",
-        "backtestAlgorithmFilter",
-        "backtestScopeFilter",
-        "backtestAssetFilter",
-        "backtestSymbolFilter",
-        "backtestOutcomeFilter",
-        "backtestAlgorithmReturnChart",
-        "backtestAlgorithmWinChart",
-        "backtestPeriodReturnChart",
-        "backtestAssetReturnChart",
-        "backtestTrendChart",
-        "backtestDistributionChart",
-        "backtestOutcomeChart",
-        "backtestDetailPager",
+        "currentAlgorithmsPanel", "currentAlgorithmCards", "currentAlgorithmsRefreshBtn",
+        "currentAlgorithmsHelpBtn", "currentAlgorithmGenerateBtn",
+        "currentAlgorithmPortfolioBtn", "currentAlgorithmCycleBtn",
     ]:
         assert f'id="{element_id}"' in html
-    assert "/api/backtest-analysis?" in html
-    assert "data-backtest-page" in html
-    assert "图表、排名和明细均按当前条件联动" in html
+    for marker in [
+        "data-current-algorithm", "function applySelectedAlgorithm(",
+        "现在实际使用的数据与决策链路", "最近报告生成记录",
+        "'/api/algorithms'", "'/api/ml/status'", "'/api/ml/update-and-revalidate'",
+        "'/api/cycle/update-and-revalidate'",
+    ]:
+        assert marker in html
+    for retired_marker in [
+        'id="backtestPanel"', 'id="backtestUpdateBtn"',
+        'id="modelGovernancePanel"', 'id="mlTrainingPanel"',
+        'id="historicalExperimentPanel"', "/api/backtest-analysis?",
+        "'/api/backtest/update'", "'/api/model-governance'", "'/api/ml/train'",
+        "'/api/historical-experiments/run'",
+    ]:
+        assert retired_marker not in html
 
 
 def test_stock_scope_filter():
@@ -2313,7 +2313,7 @@ def test_scheduled_full_update_triggers_all_available_reports(monkeypatch, tmp_p
     assert result["portfolio_validation"]["changed_trades"] == 1
     assert len(report_calls) == 1
     assert report_calls[0]["source"] == "scheduler"
-    assert report_calls[0]["detail_prefix"] == "一键更新全部数据完成后自动执行"
+    assert report_calls[0]["detail_prefix"] == "检查并更新增量数据完成后自动执行"
     assert calls == ["data", "reports", "portfolio:balanced", "portfolio:cycle_turning", "validation"]
 
     with sqlite3.connect(db_path) as conn:
@@ -3450,24 +3450,20 @@ def test_delete_historical_experiment_removes_local_result_directory(tmp_path):
     assert not output.exists()
 
 
-def test_dashboard_exposes_delete_buttons_for_reports_and_records():
+def test_dashboard_exposes_delete_buttons_only_for_current_reports_and_cycle_records():
     html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
     for marker in [
-        "algorithmRunsDeleteAllBtn",
-        "/api/algorithm-runs/delete",
-        "historicalDeleteAllBtn",
-        "/api/historical-experiments/delete",
-        "mlDeleteAllBtn",
-        "/api/ml-training/delete",
-        "cycleDeleteAllBtn",
-        "/api/cycle-training/delete",
-        "mdDeleteBtn",
-        "mdDeleteCategoryBtn",
-        "/api/md/delete",
-        "/api/md/delete-all",
-        "data-md-delete",
+        "algorithmRunsDeleteAllBtn", "/api/algorithm-runs/delete",
+        "cycleDeleteAllBtn", "/api/cycle-training/delete",
+        "mdDeleteBtn", "mdDeleteCategoryBtn", "/api/md/delete",
+        "/api/md/delete-all", "data-md-delete",
     ]:
         assert marker in html
+    for retired_marker in [
+        "historicalDeleteAllBtn", "/api/historical-experiments/delete",
+        "mlDeleteAllBtn", "/api/ml-training/delete",
+    ]:
+        assert retired_marker not in html
 
 
 def test_executable_portfolio_arbitrates_period_conflicts_and_records_real_holdings(tmp_path):
@@ -3775,6 +3771,294 @@ def test_portfolio_validation_frontend_has_metrics_benchmarks_and_trade_details(
     assert "setInterval(() => pollDashboardStatus()" in html
 
 
+def test_portfolio_profit_ranking_orders_all_completed_cycles_and_excludes_archived(tmp_path):
+    db_path = tmp_path / "quant.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        ensure_portfolio_validation_schema(conn)
+        conn.executemany("""
+            INSERT INTO portfolio_simulated_trades (
+                trade_id, decision_id, created_at, recommendation_date, scope,
+                algorithm_key, algorithm_label, symbol, name, asset_type, industry,
+                target_weight_pct, buy_start, buy_end, sell_start, sell_end,
+                status, actual_entry_date, actual_entry_price, actual_exit_date,
+                actual_exit_price, exit_reason, net_return_pct, data_through,
+                updated_at, is_superseded
+            ) VALUES (?, ?, '2026-08-01T10:00:00', '2026-08-01', 'all',
+                      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                      'window_end', ?, '2026-08-14', '2026-08-14T16:00:00', ?)
+        """, [
+            (
+                "win-stock", "decision-1", "balanced", "综合平衡", "600001.SH", "盈利股票",
+                "stock", "电子", 0.10, "2026-08-01", "2026-08-02", "2026-08-03", "2026-08-04",
+                "evaluated", "2026-08-02", 10.0, "2026-08-04", 11.2, 12.0, 0,
+            ),
+            (
+                "win-etf", "decision-2", "multi_timeframe_rotation", "多周期轮动", "510300.SH", "沪深300ETF",
+                "etf", "宽基ETF", 0.05, "2026-08-03", "2026-08-04", "2026-08-05", "2026-08-06",
+                "evaluated", "2026-08-04", 4.0, "2026-08-06", 4.2, 5.0, 0,
+            ),
+            (
+                "loss-stock-next-cycle", "decision-3", "balanced", "综合平衡", "600001.SH", "盈利股票",
+                "stock", "电子", 0.20, "2026-08-10", "2026-08-11", "2026-08-12", "2026-08-13",
+                "evaluated", "2026-08-11", 10.0, "2026-08-13", 9.7, -3.0, 0,
+            ),
+            (
+                "archived-high-return", "decision-4", "balanced", "综合平衡", "300001.SZ", "归档股票",
+                "stock", "计算机", 0.50, "2026-08-01", "2026-08-02", "2026-08-03", "2026-08-04",
+                "evaluated", "2026-08-02", 10.0, "2026-08-04", 19.9, 99.0, 1,
+            ),
+            (
+                "still-open", "decision-5", "balanced", "综合平衡", "600002.SH", "尚未卖出",
+                "stock", "银行", 0.10, "2026-08-12", "2026-08-13", "2026-08-14", "2026-08-15",
+                "open", "2026-08-13", 10.0, None, None, 50.0, 0,
+            ),
+        ])
+        conn.execute("""
+            INSERT INTO portfolio_validation_updates (
+                update_id, created_at, as_of_date, processed_trades,
+                changed_trades, newly_completed, data_through, status
+            ) VALUES ('update-1', '2026-08-14T16:05:00', '2026-08-14', 5, 3, 2, '2026-08-14', 'complete')
+        """)
+
+    payload = portfolio_profit_ranking_payload(db_path)
+
+    assert [row["trade_id"] for row in payload["rows"]] == [
+        "win-stock", "win-etf", "loss-stock-next-cycle",
+    ]
+    assert [row["rank"] for row in payload["rows"]] == [1, 2, 3]
+    assert payload["rows"][0]["portfolio_contribution_pct"] == 1.2
+    assert payload["summary"]["completed_count"] == 3
+    assert payload["summary"]["profitable_count"] == 2
+    assert payload["summary"]["losing_count"] == 1
+    assert payload["summary"]["win_rate_pct"] == 66.67
+    assert payload["summary"]["total_portfolio_contribution_pct"] == 0.85
+    assert payload["data_through"] == "2026-08-14"
+    assert len([row for row in payload["rows"] if row["symbol"] == "600001.SH"]) == 2
+
+    etf_only = portfolio_profit_ranking_payload(db_path, asset_type="etf")
+    assert [row["trade_id"] for row in etf_only["rows"]] == ["win-etf"]
+
+
+def test_portfolio_pnl_calendar_groups_periods_filters_status_and_excludes_archived(tmp_path):
+    db_path = tmp_path / "quant.sqlite"
+    rows = [
+        {
+            "trade_id": "sold-previous-week", "decision_id": "decision-1",
+            "symbol": "600001.SH", "name": "上周盈利", "weight": 0.10,
+            "status": "evaluated", "entry_date": "2026-08-03", "entry_price": 10.0,
+            "exit_date": "2026-08-09", "exit_price": 11.0, "net_return": 10.0,
+            "mark_date": "2026-08-09", "mark_price": 11.0, "unrealized_return": None,
+            "archived": 0,
+        },
+        {
+            "trade_id": "sold-selected-day", "decision_id": "decision-2",
+            "symbol": "600002.SH", "name": "当日亏损", "weight": 0.25,
+            "status": "evaluated", "entry_date": "2026-08-06", "entry_price": 20.0,
+            "exit_date": "2026-08-10", "exit_price": 19.2, "net_return": -4.0,
+            "mark_date": "2026-08-10", "mark_price": 19.2, "unrealized_return": None,
+            "archived": 0,
+        },
+        {
+            "trade_id": "open-selected-day", "decision_id": "decision-3",
+            "symbol": "510300.SH", "name": "当日持仓", "weight": 0.20,
+            "status": "open", "entry_date": "2026-08-07", "entry_price": 4.0,
+            "exit_date": None, "exit_price": None, "net_return": None,
+            "mark_date": "2026-08-10", "mark_price": 4.24, "unrealized_return": 6.0,
+            "archived": 0,
+        },
+        {
+            "trade_id": "sold-previous-month", "decision_id": "decision-4",
+            "symbol": "600004.SH", "name": "上月盈利", "weight": 0.10,
+            "status": "evaluated", "entry_date": "2026-07-20", "entry_price": 10.0,
+            "exit_date": "2026-07-31", "exit_price": 10.8, "net_return": 8.0,
+            "mark_date": "2026-07-31", "mark_price": 10.8, "unrealized_return": None,
+            "archived": 0,
+        },
+        {
+            "trade_id": "archived-selected-day", "decision_id": "decision-5",
+            "symbol": "600005.SH", "name": "归档记录", "weight": 0.50,
+            "status": "evaluated", "entry_date": "2026-08-08", "entry_price": 10.0,
+            "exit_date": "2026-08-10", "exit_price": 19.9, "net_return": 99.0,
+            "mark_date": "2026-08-10", "mark_price": 19.9, "unrealized_return": None,
+            "archived": 1,
+        },
+    ]
+    with sqlite3.connect(db_path) as conn:
+        ensure_portfolio_validation_schema(conn)
+        conn.executemany("""
+            INSERT INTO portfolio_simulated_trades (
+                trade_id, decision_id, created_at, recommendation_date, scope,
+                algorithm_key, algorithm_label, symbol, name, asset_type, industry,
+                target_weight_pct, buy_start, buy_end, sell_start, sell_end,
+                status, actual_entry_date, actual_entry_price, actual_exit_date,
+                actual_exit_price, net_return_pct, mark_date, mark_price,
+                unrealized_return_pct, data_through, updated_at, is_superseded
+            ) VALUES (
+                :trade_id, :decision_id, '2026-07-20T10:00:00', '2026-07-20', 'all',
+                'balanced', '综合平衡', :symbol, :name,
+                CASE WHEN :symbol LIKE '51%' THEN 'etf' ELSE 'stock' END, '测试分类',
+                :weight, :entry_date, :entry_date, :entry_date, COALESCE(:exit_date, '2026-08-20'),
+                :status, :entry_date, :entry_price, :exit_date,
+                :exit_price, :net_return, :mark_date, :mark_price,
+                :unrealized_return, '2026-08-10', '2026-08-10T16:00:00', :archived
+            )
+        """, rows)
+
+    daily = portfolio_pnl_calendar_payload(
+        db_path, view="daily", anchor="2026-08-10", status="all",
+    )
+    assert daily["selected_period"]["summary"]["total_contribution_pct"] == 0.2
+    assert daily["selected_period"]["summary"]["realized_contribution_pct"] == -1.0
+    assert daily["selected_period"]["summary"]["unrealized_contribution_pct"] == 1.2
+    assert daily["selected_period"]["status_counts"] == {"all": 2, "open": 1, "evaluated": 1}
+    assert {row["trade_id"] for row in daily["details"]} == {
+        "sold-selected-day", "open-selected-day",
+    }
+    assert daily["details"][0]["actual_entry_price"] is not None
+    assert daily["details"][0]["event_date"] == "2026-08-10"
+    assert len(daily["periods"]) % 7 == 0
+    selected_day = next(row for row in daily["periods"] if row["is_selected"])
+    assert selected_day["summary"]["trade_count"] == 2
+
+    weekly = portfolio_pnl_calendar_payload(db_path, view="weekly", anchor="2026-08-10")
+    assert weekly["selected_period"]["start_date"] == "2026-08-10"
+    assert weekly["selected_period"]["end_date"] == "2026-08-16"
+    assert weekly["selected_period"]["summary"]["total_contribution_pct"] == 0.2
+
+    monthly = portfolio_pnl_calendar_payload(db_path, view="monthly", anchor="2026-08-10")
+    assert monthly["selected_period"]["summary"]["total_contribution_pct"] == 1.2
+    assert len(monthly["periods"]) == 12
+
+    yearly = portfolio_pnl_calendar_payload(db_path, view="yearly", anchor="2026-08-10")
+    assert yearly["selected_period"]["summary"]["total_contribution_pct"] == 2.0
+    assert len(yearly["periods"]) == 10
+
+    open_only = portfolio_pnl_calendar_payload(
+        db_path, view="daily", anchor="2026-08-10", status="open",
+    )
+    assert [row["trade_id"] for row in open_only["details"]] == ["open-selected-day"]
+    assert open_only["selected_period"]["summary"]["total_contribution_pct"] == 1.2
+    sold_only = portfolio_pnl_calendar_payload(
+        db_path, view="daily", anchor="2026-08-10", status="evaluated",
+    )
+    assert [row["trade_id"] for row in sold_only["details"]] == ["sold-selected-day"]
+    assert sold_only["selected_period"]["summary"]["total_contribution_pct"] == -1.0
+    assert "不会把当前浮盈亏倒填" in daily["methodology"]["unrealized"]
+    assert "没有可靠的盘中成交时刻" in daily["methodology"]["time_precision"]
+
+
+def test_industry_volume_ranking_compares_daily_and_same_week_progress(tmp_path):
+    db_path = tmp_path / "quant.sqlite"
+    stocks = [
+        ("600001", "科技股", 1, "计算机"),
+        ("000001", "银行股", 1, "银行"),
+        ("300001", "医药股", 1, "医药生物"),
+        ("600999", "待分类", 1, "未分类"),
+    ]
+    volumes = {
+        "2026-08-03": [100, 300, 100, 500],
+        "2026-08-04": [100, 300, 100, 500],
+        "2026-08-05": [10000, 300, 100, 500],
+        "2026-08-10": [400, 200, 50, 600],
+        "2026-08-11": [500, 100, 300, 700],
+    }
+    symbols = ["600001.SH", "000001.SZ", "300001.SZ", "600999.SH"]
+    volume_storage = {
+        "600001.SH": "shares",
+        "000001.SZ": "hands",
+        "300001.SZ": "shares",
+        "600999.SH": "shares_x100",
+    }
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE stock_list (code TEXT, name TEXT, enabled INTEGER, industry TEXT)")
+        conn.execute("CREATE TABLE stock_hist (symbol TEXT, trade_date TEXT, volume REAL, amount REAL, close REAL)")
+        conn.execute("CREATE INDEX idx_stock_hist_symbol_trade_date ON stock_hist(symbol, trade_date)")
+        conn.executemany("INSERT INTO stock_list VALUES (?, ?, ?, ?)", stocks)
+        history_rows = []
+        for trade_date, day_volumes in volumes.items():
+            for symbol, volume in zip(symbols, day_volumes):
+                storage = volume_storage[symbol]
+                raw_volume = volume if storage == "hands" else volume * (100 if storage == "shares" else 10000)
+                close = 10.0
+                amount = volume * 100.0 * close
+                history_rows.append((symbol, trade_date, raw_volume, amount, close))
+        conn.executemany("INSERT INTO stock_hist VALUES (?, ?, ?, ?, ?)", history_rows)
+        conn.execute("CREATE TABLE meta (key TEXT, value TEXT)")
+        conn.execute("INSERT INTO meta VALUES ('updated_at', '2026-08-11T16:00:00')")
+
+    payload = industry_volume_ranking_payload(db_path)
+
+    assert payload["data_through"] == "2026-08-11"
+    assert payload["coverage"]["enabled_stock_count"] == 4
+    assert payload["coverage"]["classified_stock_count"] == 3
+    assert payload["coverage"]["unclassified_stock_count"] == 1
+    assert payload["coverage"]["classification_coverage_pct"] == 75.0
+    assert payload["coverage"]["latest_unclassified_volume_share_pct"] == 43.75
+    assert payload["daily"]["market_volume"] == 1600.0
+    assert payload["units"]["volume"] == "手"
+    assert "统一换算成“手”" in payload["methodology"]["volume_unit"]
+    assert [row["industry"] for row in payload["daily"]["rows"]] == ["计算机", "医药生物", "银行"]
+    assert "未分类" not in {row["industry"] for row in payload["daily"]["rows"]}
+    assert payload["daily"]["previous_date"] == "2026-08-10"
+    medical_daily = next(row for row in payload["daily"]["rows"] if row["industry"] == "医药生物")
+    assert medical_daily["rank"] == 2
+    assert medical_daily["rank_change"] == 1
+
+    assert payload["weekly"]["current_session_count"] == 2
+    assert payload["weekly"]["previous_session_count"] == 2
+    assert payload["weekly"]["previous_trading_dates"] == ["2026-08-03", "2026-08-04"]
+    technology_week = next(row for row in payload["weekly"]["rows"] if row["industry"] == "计算机")
+    assert technology_week["volume"] == 900.0
+    assert technology_week["previous_volume"] == 200.0
+    assert technology_week["volume_change_pct"] == 350.0
+    medical_comparison = next(row for row in payload["comparison"]["rows"] if row["industry"] == "医药生物")
+    assert medical_comparison["today_vs_weekly_average_pct"] == 71.4286
+    assert medical_comparison["trend"] == "今日升温"
+
+
+def test_portfolio_validation_frontend_has_profit_and_industry_volume_rankings():
+    html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
+    for element_id in [
+        "portfolioProfitRankingBtn", "portfolioProfitRankingModal", "portfolioProfitRankingTable",
+        "industryVolumeRankingBtn", "industryVolumeRankingModal", "industryVolumeRankingTable",
+        "industryVolumeRankingTabs",
+    ]:
+        assert f'id="{element_id}"' in html
+    assert "/api/portfolio-validation/profit-ranking" in html
+    assert "/api/industry-volume-ranking" in html
+    assert "日周对比" in html
+    assert "今日榜" in html
+    assert "本周榜" in html
+    assert 'data-industry-volume-view="comparison"' in html
+    assert "相同交易进度比较" in html
+    assert "每次打开都会重新计算" in html
+    assert "volume_unit" in html
+
+
+def test_portfolio_validation_frontend_has_interactive_pnl_calendar():
+    html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
+    for element_id in [
+        "portfolioPnlCalendarBtn", "portfolioPnlCalendarModal",
+        "portfolioPnlCalendarViewTabs", "portfolioPnlCalendarGrid",
+        "portfolioPnlCalendarDetails", "portfolioPnlCalendarStatusTabs",
+        "portfolioPnlCalendarPrevBtn", "portfolioPnlCalendarNextBtn",
+        "portfolioPnlCalendarTodayBtn", "portfolioPnlCalendarRefreshBtn",
+    ]:
+        assert f'id="{element_id}"' in html
+    assert html.index('id="portfolioValidationAnalyticsBtn"') < html.index('id="portfolioPnlCalendarBtn"')
+    assert "/api/portfolio-validation/pnl-calendar" in html
+    for view in ["daily", "weekly", "monthly", "yearly"]:
+        assert f'data-pnl-calendar-view="{view}"' in html
+    for status in ["all", "open", "evaluated"]:
+        assert f'data-pnl-calendar-status="{status}"' in html
+    assert "买入价格 / 时间" in html
+    assert "卖出价格 / 时间" in html
+    assert "当前价格 / 标记时间" in html
+    assert "没有可靠的盘中成交时刻" in html
+    assert "loadPortfolioPnlCalendar()" in html
+    assert "refreshOpenRankingModals()" in html
+
+
 def test_portfolio_validation_archives_duplicate_cycles_and_blocks_overlapping_active_trade(tmp_path):
     db_path = tmp_path / "quant.sqlite"
     with sqlite3.connect(db_path) as conn:
@@ -4077,15 +4361,478 @@ def test_market_regime_routes_strategy_and_scales_position():
     assert decline[0].score < trend[0].score
 
 
-def test_model_governance_frontend_and_combination_optimizer_are_visible():
+def test_retired_model_governance_frontend_is_replaced_by_current_algorithm_catalog():
     html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
-    for element_id in [
-        "modelGovernancePanel", "modelGovernanceCapabilities", "modelGovernanceComparison",
-        "modelGovernanceCalibration", "modelGovernanceEvaluateBtn",
+
+    for retired_marker in [
+        'id="modelGovernancePanel"', 'id="modelGovernanceCapabilities"',
+        'id="modelGovernanceComparison"', 'id="modelGovernanceCalibration"',
+        'id="modelGovernanceEvaluateBtn"', "/api/model-governance",
     ]:
-        assert f'id="{element_id}"' in html
-    assert "/api/model-governance" in html
-    assert "横截面排序" in html
-    assert "Meta-label" in html
-    assert "不确定性自动拒绝" in html
-    assert "组合优化" in html
+        assert retired_marker not in html
+    assert 'id="currentAlgorithmsPanel"' in html
+    assert 'id="currentAlgorithmCards"' in html
+    assert 'id="currentAlgorithmPortfolioBtn"' in html
+
+
+def _wait_for_ml_data_revalidation(timeout_seconds: float = 3.0) -> dict:
+    attempts = max(1, int(timeout_seconds / 0.01))
+    for _ in range(attempts):
+        state = dashboard_server.ml_data_revalidation_status_payload()
+        if (
+            not state.get("running")
+            and not dashboard_server.ML_DATA_REVALIDATION_RUN_LOCK.locked()
+            and not dashboard_server.ML_TRAINING_RUN_LOCK.locked()
+        ):
+            return state
+        threading.Event().wait(0.01)
+    raise AssertionError("数据更新并重新验证任务未在测试时限内结束")
+
+
+def test_ml_data_revalidation_updates_before_training_with_small_sample(monkeypatch, tmp_path):
+    db_path = tmp_path / "data" / "quant_data.sqlite"
+    calls = []
+    latest_data = {"date": "2026-08-14"}
+
+    def fake_update(*_args, **kwargs):
+        calls.append((
+            "update",
+            kwargs.get("command"),
+            kwargs.get("trigger"),
+            kwargs.get("auto_generate_reports"),
+        ))
+        latest_data["date"] = "2026-08-15"
+        return {
+            "ok": True,
+            "run_id": "data-small-001",
+            "completed_at": "2026-08-16T09:01:00",
+            "output": "已写入 6 条小样本行情",
+        }
+
+    def fake_training(root, selected_db, config, progress=None):
+        assert root == tmp_path.resolve()
+        assert selected_db == db_path.resolve()
+        assert latest_data["date"] == "2026-08-15"
+        assert config["models"] == list(dashboard_server.MODEL_LABELS)
+        assert config["periods"] == list(dashboard_server.PERIOD_HORIZONS)
+        assert config["max_training_rows"] == dashboard_server.FULL_TRAINING_MAX_ROWS == 500_000
+        assert config["max_validation_rows"] == dashboard_server.FULL_VALIDATION_MAX_ROWS == 200_000
+        assert config["evaluation_only"] is False
+        assert config["random_validation_cutoffs"] is False
+        assert config["training_scope"] == "full"
+        calls.append(("train", latest_data["date"]))
+        result = {
+            "ok": True,
+            "status": "complete",
+            "training_run_id": "ml_small_001",
+            "completed_at": "2026-08-16T09:02:00",
+            "data_start": "2026-08-08",
+            "data_end": latest_data["date"],
+            "history_rows": 6,
+            "outcome_rows": 3,
+            "output_dir": str(tmp_path / "data" / "ml_models" / "ml_small_001"),
+            "periods": [{
+                "period": "daily",
+                "models": [{
+                    "model_key": "random_forest",
+                    "validation_rows": 2,
+                    "is_usable": True,
+                }],
+            }],
+            "promotion": {
+                "promoted_any": False,
+                "calibrator_status": "挑战者影子运行中",
+            },
+        }
+        if progress:
+            progress({
+                "phase": "training",
+                "message": "正在用 6 条小样本验证流程",
+                "percent": 55.0,
+                "training_run_id": result["training_run_id"],
+            })
+            progress({
+                "phase": "complete",
+                "message": "小样本验证完成",
+                "percent": 100.0,
+                "training_run_id": result["training_run_id"],
+                "result": result,
+            })
+        return result
+
+    monkeypatch.setattr(dashboard_server, "execute_data_update", fake_update)
+    monkeypatch.setattr(dashboard_server, "run_ml_training", fake_training)
+
+    started = dashboard_server.start_ml_data_revalidation(
+        raw_config={
+            "models": ["random_forest"],
+            "periods": ["daily"],
+            "max_training_rows": 5_000,
+            "max_validation_rows": 1_000,
+            "evaluation_only": True,
+            "random_validation_cutoffs": True,
+            "training_scope": "quick",
+        },
+        task_id="test-small-revalidation",
+        root=tmp_path,
+        db_path=db_path,
+    )
+    state = _wait_for_ml_data_revalidation()
+
+    assert started["ok"] is True
+    assert calls == [
+        ("update", "update_all_data", "manual_ml_revalidation", False),
+        ("train", "2026-08-15"),
+    ]
+    assert state["phase"] == "complete"
+    assert state["data_update_run_id"] == "data-small-001"
+    assert state["training_run_id"] == "ml_small_001"
+    assert state["result"]["data_through"] == "2026-08-15"
+    assert state["result"]["validation_rows"] == 2
+    assert state["result"]["conclusion"] == "挑战者影子运行中"
+    history = dashboard_server.task_history_payload(db_path=db_path)
+    top_task = next(row for row in history["runs"] if row["task_id"] == "test-small-revalidation")
+    assert top_task["status"] == "complete"
+
+
+def test_ml_data_revalidation_stops_when_data_update_fails(monkeypatch, tmp_path):
+    db_path = tmp_path / "data" / "quant_data.sqlite"
+    training_called = []
+
+    monkeypatch.setattr(
+        dashboard_server,
+        "execute_data_update",
+        lambda *_args, **_kwargs: {
+            "ok": False,
+            "run_id": "data-small-failed",
+            "completed_at": "2026-08-16T09:11:00",
+            "output": "样例数据源暂时不可用",
+        },
+    )
+
+    def must_not_train(*_args, **_kwargs):
+        training_called.append(True)
+        raise AssertionError("数据更新失败后不应启动模型训练")
+
+    monkeypatch.setattr(dashboard_server, "run_ml_training", must_not_train)
+
+    started = dashboard_server.start_ml_data_revalidation(
+        raw_config={"models": ["random_forest"], "periods": ["daily"]},
+        task_id="test-failed-revalidation",
+        root=tmp_path,
+        db_path=db_path,
+    )
+    state = _wait_for_ml_data_revalidation()
+
+    assert started["ok"] is True
+    assert training_called == []
+    assert state["phase"] == "error"
+    assert state["data_update_run_id"] == "data-small-failed"
+    assert "样例数据源暂时不可用" in state["error"]
+    assert state["message"] == "增量数据检查未完成，未启动机器学习训练与验证"
+
+
+def test_recent_ml_challenger_validation_keeps_model_fresh(tmp_path):
+    (tmp_path / "configs").mkdir(parents=True)
+    (tmp_path / "configs" / "strategy.yaml").write_text(
+        "machine_learning:\n"
+        "  models: [random_forest]\n"
+        "  periods: [daily]\n"
+        "  retrain_max_age_days: 7\n",
+        encoding="utf-8",
+    )
+    model_dir = tmp_path / "data" / "ml_models"
+    model_dir.mkdir(parents=True)
+    (model_dir / "active_manifest.json").write_text(
+        json.dumps({"training_run_id": "ml_old", "completed_at": "2026-07-30T10:00:00"}),
+        encoding="utf-8",
+    )
+    (model_dir / "challenger_manifest.json").write_text(
+        json.dumps({"training_run_id": "ml_new", "completed_at": "2026-08-14T10:00:00"}),
+        encoding="utf-8",
+    )
+
+    payload = dashboard_server.freshness_payload(
+        now=dt.datetime(2026, 8, 16, 12, 0, 0),
+        root=tmp_path,
+    )
+    model = next(row for row in payload["items"] if row["key"] == "ml_model")
+
+    assert model["status"] == "fresh"
+    assert model["active_updated_at"] == "2026-07-30 10:00:00"
+    assert model["last_validated_at"] == "2026-08-14 10:00:00"
+    assert model["last_validation_source"] == "challenger"
+    assert "最近一次重新验证" in model["message"]
+
+
+def test_dashboard_contains_ml_data_update_and_revalidation_action():
+    html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
+
+    assert "数据更新并重新验证" in html
+    assert "/api/ml/update-and-revalidate" in html
+    assert "data-today-ml-revalidate" in html
+    assert "startMLDataRevalidation" in html
+    assert "data.data_revalidation?.running" in html
+
+
+def test_data_update_for_ml_revalidation_skips_old_model_reports(monkeypatch, tmp_path):
+    db_path = tmp_path / "data" / "quant_data.sqlite"
+    calls = []
+    monkeypatch.setattr(dashboard_server, "ROOT", tmp_path)
+    monkeypatch.setattr(dashboard_server, "DB_PATH", db_path)
+    monkeypatch.setattr(
+        dashboard_server.subprocess,
+        "run",
+        lambda *_args, **_kwargs: calls.append("data") or SimpleNamespace(
+            returncode=0,
+            stdout="已接入 6 条最新样例行情",
+        ),
+    )
+    monkeypatch.setattr(
+        dashboard_server,
+        "generate_all_reports",
+        lambda **_kwargs: calls.append("reports") or {"ok": True},
+    )
+    monkeypatch.setattr(
+        dashboard_server,
+        "update_portfolio_validation",
+        lambda *_args, **_kwargs: calls.append("validation") or {
+            "processed_trades": 0,
+            "changed_trades": 0,
+            "data_through": "2026-08-15",
+        },
+    )
+
+    result = dashboard_server.execute_data_update(
+        command="update_all_data",
+        trigger="manual_ml_revalidation",
+        db_path=db_path,
+        root=tmp_path,
+        auto_generate_reports=False,
+    )
+
+    assert result["ok"] is True
+    assert result["auto_reports"] is None
+    assert calls == ["data", "validation"]
+
+
+def _wait_for_cycle_data_revalidation(timeout_seconds: float = 3.0) -> dict:
+    attempts = max(1, int(timeout_seconds / 0.01))
+    for _ in range(attempts):
+        state = dashboard_server.cycle_data_revalidation_status_payload()
+        if (
+            not state.get("running")
+            and not dashboard_server.CYCLE_DATA_REVALIDATION_RUN_LOCK.locked()
+            and not dashboard_server.CYCLE_TRAINING_RUN_LOCK.locked()
+        ):
+            return state
+        threading.Event().wait(0.01)
+    raise AssertionError("周期顶底数据更新并重新验证任务未在测试时限内结束")
+
+
+def test_cycle_data_revalidation_updates_before_training_with_small_sample(monkeypatch, tmp_path):
+    db_path = tmp_path / "data" / "quant_data.sqlite"
+    calls = []
+    latest_data = {"date": "2026-08-14"}
+
+    def fake_update(*_args, **kwargs):
+        calls.append((
+            "update",
+            kwargs.get("command"),
+            kwargs.get("trigger"),
+            kwargs.get("auto_generate_reports"),
+        ))
+        latest_data["date"] = "2026-08-15"
+        return {
+            "ok": True,
+            "run_id": "data-cycle-small-001",
+            "completed_at": "2026-08-16T10:01:00",
+            "output": "已写入 6 条周期顶底小样本行情",
+        }
+
+    def fake_training(root, selected_db, config, progress=None):
+        assert root == tmp_path.resolve()
+        assert selected_db == db_path.resolve()
+        assert latest_data["date"] == "2026-08-15"
+        assert config["models"] == list(dashboard_server.CYCLE_MODEL_LABELS)
+        assert config["cycles"] == list(dashboard_server.CYCLE_LABELS)
+        assert config["asset_types"] == ["stock", "etf"]
+        assert config["stock_sample_size"] == 0
+        assert config["etf_sample_size"] == 0
+        assert config["max_training_rows"] == dashboard_server.FULL_TRAINING_MAX_ROWS == 500_000
+        assert config["max_validation_rows"] == dashboard_server.FULL_VALIDATION_MAX_ROWS == 200_000
+        assert config["evaluation_only"] is False
+        assert config["random_validation_cutoffs"] is False
+        assert config["training_scope"] == "full"
+        calls.append(("train", latest_data["date"]))
+        result = {
+            "ok": True,
+            "training_run_id": "cycle_small_001",
+            "completed_at": "2026-08-16T10:02:00",
+            "data_start": "2026-08-08",
+            "data_end": latest_data["date"],
+            "symbol_count": 2,
+            "history_rows": 6,
+            "output_dir": "data/cycle_models/cycle_small_001",
+            "cycles": [
+                {
+                    "cycle_key": "short",
+                    "cycle_label": "短线小周期",
+                    "models": [
+                        {"model_key": "logistic_regression", "validation_rows": 3, "is_usable": True},
+                        {"model_key": "random_forest", "validation_rows": 3, "is_usable": False},
+                    ],
+                },
+                {
+                    "cycle_key": "long",
+                    "cycle_label": "长线大周期",
+                    "models": [
+                        {"model_key": "logistic_regression", "validation_rows": 2, "is_usable": False},
+                    ],
+                },
+            ],
+            "promotion": {
+                "promoted_any": True,
+                "decisions": [
+                    {"cycle_key": "short", "status": "晋级上线"},
+                    {"cycle_key": "long", "status": "保留现役：挑战者质量提升不足"},
+                ],
+            },
+        }
+        if progress:
+            progress({
+                "phase": "training",
+                "message": "正在用 6 条小样本验证周期顶底流程",
+                "percent": 55.0,
+                "training_run_id": result["training_run_id"],
+            })
+            progress({
+                "phase": "complete",
+                "message": "周期顶底小样本验证完成",
+                "percent": 100.0,
+                "training_run_id": result["training_run_id"],
+                "result": result,
+            })
+        return result
+
+    monkeypatch.setattr(dashboard_server, "execute_data_update", fake_update)
+    monkeypatch.setattr(dashboard_server, "run_cycle_training", fake_training)
+
+    started = dashboard_server.start_cycle_data_revalidation(
+        raw_config={
+            "models": ["logistic_regression"],
+            "cycles": ["short"],
+            "asset_types": ["stock"],
+            "stock_sample_size": 1,
+            "etf_sample_size": 1,
+            "max_training_rows": 1_000,
+            "max_validation_rows": 250,
+            "evaluation_only": True,
+            "random_validation_cutoffs": True,
+            "training_scope": "quick",
+        },
+        task_id="test-cycle-small-revalidation",
+        root=tmp_path,
+        db_path=db_path,
+    )
+    state = _wait_for_cycle_data_revalidation()
+
+    assert started["ok"] is True
+    assert calls == [
+        ("update", "update_all_data", "manual_cycle_revalidation", False),
+        ("train", "2026-08-15"),
+    ]
+    assert state["phase"] == "complete"
+    assert state["data_update_run_id"] == "data-cycle-small-001"
+    assert state["training_run_id"] == "cycle_small_001"
+    assert state["result"]["data_through"] == "2026-08-15"
+    assert state["result"]["validated_cycles"] == 2
+    assert state["result"]["validation_rows"] == 5
+    assert state["result"]["usable_models"] == 1
+    assert state["result"]["conclusion"] == "1 个周期模型通过验证并更新"
+    history = dashboard_server.task_history_payload(db_path=db_path)
+    top_task = next(row for row in history["runs"] if row["task_id"] == "test-cycle-small-revalidation")
+    assert top_task["status"] == "complete"
+
+
+def test_cycle_data_revalidation_stops_when_data_update_fails(monkeypatch, tmp_path):
+    db_path = tmp_path / "data" / "quant_data.sqlite"
+    training_called = []
+
+    monkeypatch.setattr(
+        dashboard_server,
+        "execute_data_update",
+        lambda *_args, **_kwargs: {
+            "ok": False,
+            "run_id": "data-cycle-small-failed",
+            "completed_at": "2026-08-16T10:11:00",
+            "output": "周期顶底样例数据源暂时不可用",
+        },
+    )
+
+    def must_not_train(*_args, **_kwargs):
+        training_called.append(True)
+        raise AssertionError("数据更新失败后不应启动周期顶底模型训练")
+
+    monkeypatch.setattr(dashboard_server, "run_cycle_training", must_not_train)
+
+    started = dashboard_server.start_cycle_data_revalidation(
+        raw_config={"models": ["logistic_regression"], "cycles": ["short"]},
+        task_id="test-cycle-failed-revalidation",
+        root=tmp_path,
+        db_path=db_path,
+    )
+    state = _wait_for_cycle_data_revalidation()
+
+    assert started["ok"] is True
+    assert training_called == []
+    assert state["phase"] == "error"
+    assert state["data_update_run_id"] == "data-cycle-small-failed"
+    assert "周期顶底样例数据源暂时不可用" in state["error"]
+    assert state["message"] == "增量数据检查未完成，未启动周期顶底模型训练与验证"
+
+
+def test_recent_cycle_training_validation_keeps_model_fresh(tmp_path):
+    model_dir = tmp_path / "data" / "cycle_models"
+    model_dir.mkdir(parents=True)
+    (model_dir / "active_manifest.json").write_text(
+        json.dumps({"training_run_id": "cycle_old", "completed_at": "2026-06-30T10:00:00"}),
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "data" / "quant_data.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            CREATE TABLE cycle_training_runs (
+                training_run_id TEXT PRIMARY KEY,
+                created_at TEXT,
+                completed_at TEXT,
+                status TEXT
+            )
+        """)
+        conn.execute(
+            "INSERT INTO cycle_training_runs VALUES (?, ?, ?, ?)",
+            ("cycle_recent", "2026-08-14T09:00:00", "2026-08-14T10:00:00", "complete"),
+        )
+
+    payload = dashboard_server.freshness_payload(
+        now=dt.datetime(2026, 8, 16, 12, 0, 0),
+        root=tmp_path,
+    )
+    model = next(row for row in payload["items"] if row["key"] == "cycle_model")
+
+    assert model["status"] == "fresh"
+    assert model["active_updated_at"] == "2026-06-30 10:00:00"
+    assert model["last_validated_at"] == "2026-08-14 10:00:00"
+    assert model["last_validation_source"] == "training_run"
+    assert "最近一次训练/验证" in model["message"]
+
+
+def test_dashboard_contains_cycle_data_update_and_revalidation_action():
+    html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
+
+    assert "/api/cycle/update-and-revalidate" in html
+    assert "data-today-cycle-revalidate" in html
+    assert "startCycleDataRevalidation" in html
+    assert "cycleRevalidation" in html
+    assert "cycleTrainingState.payload?.data_revalidation?.running" in html
+    assert "data.task?.running || data.data_revalidation?.running" in html
