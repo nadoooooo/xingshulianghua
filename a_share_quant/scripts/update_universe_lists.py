@@ -6,6 +6,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 import pandas as pd
 
+from src.symbols import is_beijing_stock
+
 
 ROOT = Path(__file__).resolve().parents[1]
 MIN_STOCK_MARKET_CAP = 10_000_000_000
@@ -73,12 +75,17 @@ def preserve_existing_values(generated: pd.DataFrame, target: Path, columns: lis
 
 def finalize_stock_pool(generated: pd.DataFrame, target: Path) -> pd.DataFrame:
     """应用正式个股池的唯一准入口径，不限制数量。"""
+    out = generated.copy()
+    if "code" in out.columns:
+        out = out[~out["code"].map(is_beijing_stock)].copy()
     out = preserve_existing_values(
-        generated,
+        out,
         target,
         ["market_cap", "float_market_cap", "amount", "price", "pct_change", "pe_ttm", "pb"],
     )
     out = preserve_manual_rows(out, target)
+    # 旧名单中的人工行也不能把北交所重新带回正式股票池。
+    out = out[~out["code"].map(is_beijing_stock)].copy()
     out["market_cap"] = pd.to_numeric(out["market_cap"], errors="coerce")
     out["amount"] = pd.to_numeric(out["amount"], errors="coerce")
     out = out[~out["name"].astype(str).str.contains(r"ST|退", case=False, regex=True, na=False)]
@@ -266,7 +273,9 @@ def update_stocks(ak, root: Path = ROOT, *, require_fresh_snapshot: bool = False
     df["pct_change"] = df[pct_change_col].map(to_float) if pct_change_col else np.nan
     df["pe_ttm"] = df[pe_col].map(to_float) if pe_col else np.nan
     df["pb"] = df[pb_col].map(to_float) if pb_col else np.nan
-    cache = raw.copy()
+    # 全市场接口即使返回北交所，也不写入本地快照缓存。
+    df = df[~df["code"].map(is_beijing_stock)].copy()
+    cache = raw.loc[df.index].copy()
     for column, values in {
         "代码": df["code"], "名称": df["name"], "最新价": df["price"],
         "涨跌幅": df["pct_change"], "成交额": df["amount"], "总市值": df["market_cap"],
@@ -341,7 +350,7 @@ def write_markdown(stocks: pd.DataFrame, etfs: pd.DataFrame, root: Path = ROOT) 
         "",
         f"更新时间：{pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')}",
         "",
-        f"- 个股：{len(stocks)} 只，排除 ST/*ST/退市且总市值不低于100亿元，展示当日全部符合标的。",
+        f"- 个股：{len(stocks)} 只，排除北交所、ST/*ST/退市且总市值不低于100亿元，展示当日全部符合标的。",
         f"- ETF：{len(etfs)} 只，规模不低于100亿元，展示当日全部符合标的。",
         "",
         "## 个股名单",

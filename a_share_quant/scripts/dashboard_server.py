@@ -11,7 +11,9 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -84,6 +86,7 @@ from src.quant_app import (
     _normalize_algorithm_key,
     _report_date_window,
 )
+from src.symbols import filter_non_beijing_stocks, is_beijing_stock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -793,6 +796,7 @@ def load_stock_list() -> list[dict]:
     path = _configured_pool_path(ROOT, cfg, "stock_pool_file", "lists/stocks.csv")
     if path.exists():
         df = pd.read_csv(path, dtype={"code": str})
+        df = filter_non_beijing_stocks(df)
         if "enabled" in df.columns:
             df = df[df["enabled"].map(enabled_value)]
         names = df.get("name", pd.Series("", index=df.index)).astype(str)
@@ -814,7 +818,7 @@ def load_stock_list() -> list[dict]:
         return rows
     return [
         {"code": str(x.get("code", "")).zfill(6), "name": x.get("name", ""), "market_cap_text": money_text(x.get("market_cap")), "industry": "", "category": "", "note": ""}
-        for x in cfg.get("stock_seed_universe", [])
+        for x in cfg.get("stock_seed_universe", []) if not is_beijing_stock(x.get("code", ""))
     ]
 
 
@@ -882,6 +886,8 @@ def read_pool_frame(asset_type: str, root: Path = ROOT, cfg: dict | None = None)
             raise ValueError(f"无法读取{POOL_ASSETS[key]['label']}名单：{exc}") from exc
     else:
         df = pd.DataFrame(columns=columns)
+    if key == "stock":
+        df = filter_non_beijing_stocks(df)
     for column in columns:
         if column not in df.columns:
             df[column] = False if column in {"enabled", "manual_added"} else ""
@@ -911,7 +917,8 @@ def _standardize_pool_source(df: pd.DataFrame, asset_type: str, source: str) -> 
     key = normalize_pool_asset_type(asset_type)
     if df.empty:
         return pd.DataFrame()
-    code = _source_series(df, ["代码", "code", "symbol"]).map(normalize_pool_code)
+    raw_code = _source_series(df, ["代码", "code", "symbol"])
+    code = raw_code.map(normalize_pool_code)
     name = _source_series(df, ["名称", "name"]).map(lambda value: str(value).strip() if not pd.isna(value) else "")
     out = pd.DataFrame({"code": code, "name": name})
     out["price"] = pd.to_numeric(_source_series(df, ["最新价", "price", "close"], None), errors="coerce")
@@ -928,6 +935,8 @@ def _standardize_pool_source(df: pd.DataFrame, asset_type: str, source: str) -> 
         out["category"] = _source_series(df, ["category", "分类"], "")
         out["tracking"] = _source_series(df, ["tracking", "跟踪标的"], "")
     out["source"] = source
+    if key == "stock":
+        out = out[~raw_code.map(is_beijing_stock)].copy()
     return out[(out["code"] != "") & (out["name"] != "")].drop_duplicates("code")
 
 
@@ -1021,6 +1030,8 @@ def search_pool_candidates(
     text_query = str(query or "").strip()
     if not text_query:
         raise ValueError("请输入股票或 ETF 的名称、简称或 6 位代码")
+    if key == "stock" and is_beijing_stock(text_query):
+        raise ValueError("不支持北交所股票，本系统不会写入、更新或推荐北交所数据")
     limit = max(1, min(int(limit or 20), 50))
     candidates, pool = _pool_candidate_frame(key, root, db_path)
     active_codes = set()
@@ -1175,6 +1186,12 @@ def add_pool_instrument(
     text_query = str(query or "").strip()
     if not text_query:
         return {"ok": False, "status": 400, "error": "请输入股票或 ETF 的名称或代码"}
+    if key == "stock" and is_beijing_stock(text_query):
+        return {
+            "ok": False,
+            "status": 400,
+            "error": "不支持北交所股票，本系统不会写入、更新或推荐北交所数据",
+        }
     with POOL_WRITE_LOCK:
         try:
             search = search_pool_candidates(text_query, key, root, db_path, limit=50)
@@ -2272,9 +2289,17 @@ def all_report_jobs(
     root: Path | None = None,
     scopes: tuple[str, ...] = BATCH_REPORT_SCOPES,
     source: str = "web",
+    periods: tuple[str, ...] = REPORT_PERIODS,
 ) -> tuple[list[dict], list[dict]]:
     catalog = algorithm_catalog_payload(root)
     normalized_source = str(source or "web").strip().lower()
+    selected_periods = tuple(
+        dict.fromkeys(
+            str(period or "").strip().lower()
+            for period in periods
+            if str(period or "").strip().lower() in REPORT_PERIODS
+        )
+    )
     jobs: list[dict] = []
     skipped: list[dict] = []
     for item in catalog.get("algorithms", []):
@@ -2284,7 +2309,7 @@ def all_report_jobs(
         if not algorithm_key:
             continue
         availability = item.get("period_availability") or {}
-        for period in REPORT_PERIODS:
+        for period in selected_periods:
             gate = dict(availability.get(period) or {})
             if not gate.get("enabled"):
                 skipped.append({
@@ -2321,9 +2346,22 @@ def generate_all_reports(
     source: str = "web",
     detail_prefix: str = "",
     scopes: tuple[str, ...] = BATCH_REPORT_SCOPES,
+    periods: tuple[str, ...] = REPORT_PERIODS,
 ) -> dict:
     history_task_id = str(task_id or "").strip() or f"reports-all-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
-    jobs, skipped = all_report_jobs(ROOT, scopes, source=source)
+    selected_periods = tuple(
+        dict.fromkeys(
+            str(period or "").strip().lower()
+            for period in periods
+            if str(period or "").strip().lower() in REPORT_PERIODS
+        )
+    )
+    jobs, skipped = all_report_jobs(
+        ROOT,
+        scopes,
+        source=source,
+        periods=selected_periods,
+    )
     if not REPORT_BATCH_LOCK.acquire(blocking=False):
         return {
             "ok": False,
@@ -2334,13 +2372,20 @@ def generate_all_reports(
             "skipped": len(skipped),
         }
     started = dt.datetime.now()
+    started_clock = time.perf_counter()
+    period_text = "、".join(REPORT_PERIOD_LABELS[period] for period in selected_periods) or "无"
     record_task_event({
         "action": "begin",
         "task_id": history_task_id,
         "label": COMMAND_LABELS["run_all_reports"],
         "category": "report",
         "source": source,
-        "detail": detail_prefix or f"准备生成 {len(jobs)} 份全部范围报告，跳过 {len(skipped)} 个不可用算法周期；沪深/创业板/科创板请按需手动生成。",
+        "detail": (
+            f"{detail_prefix}；报告范围：{period_text}；准备生成 {len(jobs)} 份全部范围报告，"
+            f"跳过 {len(skipped)} 个不可用算法周期；沪深/创业板/科创板请按需手动生成。"
+            if detail_prefix
+            else f"报告范围：{period_text}；准备生成 {len(jobs)} 份全部范围报告，跳过 {len(skipped)} 个不可用算法周期；沪深/创业板/科创板请按需手动生成。"
+        ),
         "current_step": "准备算法、周期和市场范围",
     })
     generated: list[dict] = []
@@ -2348,6 +2393,7 @@ def generate_all_reports(
     try:
         app = QuantApp()
         preparation = None
+        preparation_seconds = 0.0
         prepare_batch = getattr(app, "prepare_report_batch", None)
         if callable(prepare_batch):
             record_task_event({
@@ -2357,25 +2403,63 @@ def generate_all_reports(
                 "category": "report",
                 "current_step": "并发预载本地历史数据并计算公共指标",
             })
+            preparation_started = time.perf_counter()
             preparation = prepare_batch(jobs)
+            preparation_seconds = round(time.perf_counter() - preparation_started, 3)
         total = len(jobs)
-        for index, job in enumerate(jobs, start=1):
-            step = (
-                f"{index}/{total} {job['algorithm_label']} · {job['period_label']} · "
-                f"{job['scope_label']}"
-            )
-            record_task_event({
-                "action": "step",
-                "task_id": history_task_id,
-                "label": COMMAND_LABELS["run_all_reports"],
-                "category": "report",
-                "current_step": step,
-            })
-            try:
-                path = app.run(job["period"], scope=job["scope"], algorithm=job["algorithm"])
-                generated.append({**job, "path": path.relative_to(ROOT).as_posix()})
-            except Exception as exc:
-                failures.append({**job, "error": f"{type(exc).__name__}: {exc}"})
+        indexed_jobs = list(enumerate(jobs, start=1))
+        grouped_jobs: dict[str, list[tuple[int, dict]]] = {}
+        for index, job in indexed_jobs:
+            grouped_jobs.setdefault(job["algorithm"], []).append((index, job))
+        try:
+            configured_workers = int(getattr(app, "data_cfg", {}).get("report_generation_workers", 3))
+        except (TypeError, ValueError):
+            configured_workers = 3
+        worker_count = max(1, min(configured_workers, len(grouped_jobs) or 1))
+
+        def run_algorithm_jobs(group: list[tuple[int, dict]]) -> list[tuple[int, dict, bool]]:
+            group_results: list[tuple[int, dict, bool]] = []
+            for index, job in group:
+                step = (
+                    f"{index}/{total} {job['algorithm_label']} · {job['period_label']} · "
+                    f"{job['scope_label']}"
+                )
+                record_task_event({
+                    "action": "step",
+                    "task_id": history_task_id,
+                    "label": COMMAND_LABELS["run_all_reports"],
+                    "category": "report",
+                    "current_step": f"并行生成：{step}",
+                })
+                job_started = time.perf_counter()
+                try:
+                    path = app.run(job["period"], scope=job["scope"], algorithm=job["algorithm"])
+                    try:
+                        relative_path = Path(path).relative_to(ROOT).as_posix()
+                    except ValueError:
+                        relative_path = Path(path).as_posix()
+                    item = {
+                        **job,
+                        "path": relative_path,
+                        "duration_seconds": round(time.perf_counter() - job_started, 3),
+                    }
+                    group_results.append((index, item, True))
+                except Exception as exc:
+                    item = {
+                        **job,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "duration_seconds": round(time.perf_counter() - job_started, 3),
+                    }
+                    group_results.append((index, item, False))
+            return group_results
+
+        completed_results: list[tuple[int, dict, bool]] = []
+        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="report-generate") as executor:
+            futures = [executor.submit(run_algorithm_jobs, group) for group in grouped_jobs.values()]
+            for future in as_completed(futures):
+                completed_results.extend(future.result())
+        for _index, item, succeeded in sorted(completed_results, key=lambda row: row[0]):
+            (generated if succeeded else failures).append(item)
         try:
             sync_report_files()
         except Exception as exc:
@@ -2388,11 +2472,18 @@ def generate_all_reports(
                 "scope_label": "",
                 "error": f"{type(exc).__name__}: {exc}",
             })
-        duration_ms = int((dt.datetime.now() - started).total_seconds() * 1000)
+        duration_seconds = round(time.perf_counter() - started_clock, 3)
+        duration_ms = int(duration_seconds * 1000)
         output_lines = [
+            f"报告范围：{period_text}。",
             f"已生成 {len(generated)} 份全部范围报告。",
             f"跳过 {len(skipped)} 个不可用算法周期。",
+            f"并行算法数：{worker_count}；数据预载 {preparation_seconds:.1f} 秒；总耗时 {duration_seconds:.1f} 秒。",
         ]
+        output_lines.extend(
+            f"- {item.get('algorithm_label')} {item.get('period_label')} {item.get('scope_label')}：{float(item.get('duration_seconds') or 0):.1f} 秒"
+            for item in generated
+        )
         if failures:
             output_lines.append(f"失败 {len(failures)} 项：")
             output_lines.extend(
@@ -2424,6 +2515,12 @@ def generate_all_reports(
             "failures": failures,
             "skipped_items": skipped,
             "preparation": preparation,
+            "periods": list(selected_periods),
+            "timing": {
+                "workers": worker_count,
+                "preparation_seconds": preparation_seconds,
+                "total_seconds": duration_seconds,
+            },
         }
     finally:
         REPORT_BATCH_LOCK.release()
@@ -4431,6 +4528,18 @@ def _data_update_config(root: Path | None = None) -> dict:
     except Exception:
         timezone_name = "Asia/Shanghai"
         timezone = ZoneInfo(timezone_name)
+    retry_cooldowns = []
+    for key in (
+        "history_retry_cooldown_minutes",
+        "calendar_retry_cooldown_minutes",
+        "snapshot_retry_cooldown_minutes",
+        "aux_retry_cooldown_minutes",
+        "fundamental_retry_cooldown_minutes",
+    ):
+        try:
+            retry_cooldowns.append(max(0, int(data_cfg.get(key, 30))))
+        except (TypeError, ValueError):
+            retry_cooldowns.append(30)
     return {
         "enabled": bool(raw.get("enabled", False)),
         "times": sorted(set(times)),
@@ -4438,6 +4547,8 @@ def _data_update_config(root: Path | None = None) -> dict:
         "run_missed_after_start": bool(raw.get("run_missed_after_start", False)),
         "timezone": timezone,
         "timezone_name": timezone_name,
+        # 整批失败后等到底层最长冷却结束再补跑，避免冷却期内空转失败。
+        "failed_retry_minutes": max(retry_cooldowns, default=30),
     }
 
 
@@ -4671,6 +4782,44 @@ def ensure_data_update_schema(db_path: Path | None = None) -> None:
         """)
 
 
+def recover_interrupted_background_tasks(db_path: Path | None = None) -> dict:
+    """服务启动时回收已经失去执行线程的排队/运行中任务，并允许定时批次立即补跑。"""
+    selected_db = db_path or DB_PATH
+    ensure_task_history_schema(selected_db)
+    ensure_data_update_schema(selected_db)
+    now_text = dt.datetime.now().isoformat(timespec="seconds")
+    reason = "常驻服务已重启，原后台线程已经中断；系统将按调度规则自动补跑最新批次。"
+    with TASK_HISTORY_LOCK, sqlite3.connect(selected_db, timeout=30) as conn:
+        data_cursor = conn.execute("""
+            UPDATE data_update_runs
+            SET completed_at = ?, status = 'failed', return_code = 1,
+                schedule_key = NULL,
+                output = CASE
+                    WHEN TRIM(COALESCE(output, '')) = '' THEN ?
+                    ELSE output || CHAR(10) || ?
+                END,
+                error = ?
+            WHERE status IN ('queued', 'running')
+        """, (now_text, reason, reason, reason))
+        task_cursor = conn.execute("""
+            UPDATE system_task_runs
+            SET status = 'failed', completed_at = ?,
+                duration_ms = CAST(MAX(0, (JULIANDAY(?) - JULIANDAY(started_at)) * 86400000) AS INTEGER),
+                detail = CASE
+                    WHEN TRIM(COALESCE(detail, '')) = '' THEN ?
+                    ELSE detail || CHAR(10) || ?
+                END,
+                failure_step = COALESCE(NULLIF(current_step, ''), '后台任务执行中'),
+                error = ?
+            WHERE status = 'running'
+        """, (now_text, now_text, reason, reason, reason))
+    return {
+        "data_updates": max(0, int(data_cursor.rowcount or 0)),
+        "system_tasks": max(0, int(task_cursor.rowcount or 0)),
+        "recovered_at": now_text,
+    }
+
+
 def _next_scheduled_data_update(config: dict, now: dt.datetime | None = None) -> str | None:
     if not config.get("enabled") or not config.get("times"):
         return None
@@ -4734,7 +4883,8 @@ def _startup_catchup_batch(
     with sqlite3.connect(selected_db, timeout=30) as conn:
         conn.row_factory = sqlite3.Row
         keyed = conn.execute(
-            "SELECT run_id, status, completed_at FROM data_update_runs WHERE schedule_key = ? LIMIT 1",
+            """SELECT run_id, status, requested_at, started_at, completed_at
+               FROM data_update_runs WHERE schedule_key = ? LIMIT 1""",
             (batch["schedule_key"],),
         ).fetchone()
         later_success = conn.execute("""
@@ -4748,9 +4898,76 @@ def _startup_catchup_batch(
         return None
     if keyed is not None and str(keyed["status"] or "") in {"queued", "running", "complete"}:
         return None
+    if keyed is not None and str(keyed["status"] or "") == "failed":
+        failed_at = pd.to_datetime(
+            keyed["completed_at"] or keyed["started_at"] or keyed["requested_at"],
+            errors="coerce",
+        )
+        current = now or dt.datetime.now(config["timezone"])
+        current_naive = current.astimezone(config["timezone"]).replace(tzinfo=None) if current.tzinfo else current
+        if (
+            not pd.isna(failed_at)
+            and current_naive
+            < failed_at.to_pydatetime().replace(tzinfo=None)
+            + dt.timedelta(minutes=max(0, int(config.get("failed_retry_minutes", 30))))
+        ):
+            return None
     return {
         **batch,
         "retry_failed_schedule": bool(keyed is not None and str(keyed["status"] or "") == "failed"),
+    }
+
+
+def _failed_schedule_retry_batch(
+    config: dict,
+    db_path: Path | None = None,
+    now: dt.datetime | None = None,
+) -> dict | None:
+    """冷却结束后自动重试最近失败的定时批次；更晚成功任务会使旧失败失效。"""
+    if not config.get("enabled"):
+        return None
+    selected_db = db_path or DB_PATH
+    ensure_data_update_schema(selected_db)
+    current = now or dt.datetime.now(config["timezone"])
+    current_naive = current.astimezone(config["timezone"]).replace(tzinfo=None) if current.tzinfo else current
+    with sqlite3.connect(selected_db, timeout=30) as conn:
+        conn.row_factory = sqlite3.Row
+        failed = conn.execute("""
+            SELECT run_id, schedule_key, requested_at, started_at, completed_at
+            FROM data_update_runs
+            WHERE command = 'update_all_data' AND status = 'failed'
+              AND schedule_key IS NOT NULL
+            ORDER BY COALESCE(completed_at, started_at, requested_at) DESC LIMIT 1
+        """).fetchone()
+        if failed is None:
+            return None
+        later_success = conn.execute("""
+            SELECT run_id FROM data_update_runs
+            WHERE command = 'update_all_data' AND status IN ('queued', 'running', 'complete')
+              AND COALESCE(started_at, requested_at) >= ?
+            ORDER BY COALESCE(started_at, requested_at) DESC LIMIT 1
+        """, (failed["started_at"] or failed["requested_at"],)).fetchone()
+    if later_success is not None:
+        return None
+    failed_at = pd.to_datetime(
+        failed["completed_at"] or failed["started_at"] or failed["requested_at"],
+        errors="coerce",
+    )
+    if pd.isna(failed_at):
+        return None
+    retry_at = failed_at.to_pydatetime().replace(tzinfo=None) + dt.timedelta(
+        minutes=max(0, int(config.get("failed_retry_minutes", 30)))
+    )
+    if current_naive < retry_at:
+        return None
+    schedule_key = str(failed["schedule_key"] or "")
+    if "@" not in schedule_key:
+        return None
+    return {
+        "time": schedule_key.rsplit("@", 1)[-1],
+        "schedule_key": schedule_key,
+        "retry_failed_schedule": True,
+        "trigger": f"scheduled@{schedule_key.rsplit('@', 1)[-1]}/failed-retry",
     }
 
 
@@ -4890,6 +5107,19 @@ def refresh_portfolio_validation_after_reports(
     }
 
 
+def _scheduled_report_periods(trigger: str = "", schedule_key: str = "") -> tuple[str, ...]:
+    """午间定时批次只算日报；晚间和人工批次保留日报、周报、月报。"""
+    scheduled_time = ""
+    match = re.search(r"scheduled@(\d{2}:\d{2})", str(trigger or ""))
+    if match:
+        scheduled_time = match.group(1)
+    elif "@" in str(schedule_key or ""):
+        scheduled_time = str(schedule_key).rsplit("@", 1)[-1]
+    if scheduled_time.startswith("12:"):
+        return ("daily",)
+    return REPORT_PERIODS
+
+
 def execute_data_update(
     command: str = "update_all_data",
     trigger: str = "manual",
@@ -5000,17 +5230,22 @@ def execute_data_update(
                 and selected_db.resolve() == DB_PATH.resolve()
             )
             if production_incremental_update:
+                report_periods = _scheduled_report_periods(trigger, normalized_schedule_key or "")
+                report_period_text = "、".join(
+                    REPORT_PERIOD_LABELS[period] for period in report_periods
+                )
                 record_task_event({
                     "action": "step",
                     "task_id": history_task_id,
                     "label": COMMAND_LABELS.get(command, command),
                     "category": "data",
-                    "current_step": "数据已更新，自动生成所有可用算法报告",
+                    "current_step": f"数据已更新，自动生成{report_period_text}",
                 }, selected_db)
                 auto_reports = generate_all_reports(
                     task_id=f"{history_task_id}:reports",
                     source="scheduler" if str(trigger).startswith("scheduled@") else "web",
                     detail_prefix="检查并更新增量数据完成后自动执行",
+                    periods=report_periods,
                 )
                 record_task_event({
                     "action": "step",
@@ -5741,6 +5976,10 @@ def _data_update_scheduler_loop(root: Path | None = None, db_path: Path | None =
                         **catchup,
                         "trigger": f"scheduled@{catchup['time']}/startup-catchup",
                     })
+            if config["enabled"] and not due_batches:
+                failed_retry = _failed_schedule_retry_batch(config, selected_db, now)
+                if failed_retry:
+                    due_batches.append(failed_retry)
             for batch in due_batches:
                 scheduled_time = batch["time"]
                 thread = threading.Thread(
@@ -6571,6 +6810,7 @@ class Handler(BaseHTTPRequestHandler):
                     view=str(query.get("view", ["daily"])[0]).strip().lower(),
                     anchor=str(query.get("anchor", [""])[0]).strip(),
                     status=str(query.get("status", ["all"])[0]).strip().lower(),
+                    algorithm=str(query.get("algorithm", [""])[0]).strip(),
                 ))
             except Exception as exc:
                 self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
@@ -7121,6 +7361,7 @@ if __name__ == "__main__":
         ensure_portfolio_schema(conn)
     ensure_data_update_schema()
     ensure_task_history_schema()
+    recover_interrupted_background_tasks()
     start_data_update_scheduler()
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(f"platform={PLATFORM_NAME}")

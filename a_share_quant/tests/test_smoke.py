@@ -8,11 +8,13 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from scripts import dashboard_server
 from scripts import update_all_data as update_all_data_script
 from scripts.migrate_platform_brand import migrate_platform_brand
-from scripts.update_universe_lists import MIN_ETF_SCALE, MIN_STOCK_MARKET_CAP, preserve_manual_rows, update_etfs, update_stocks
+from scripts.update_universe_lists import MIN_ETF_SCALE, MIN_STOCK_MARKET_CAP, finalize_stock_pool, preserve_manual_rows, update_etfs, update_stocks
+from src.symbols import is_beijing_stock
 from src.backtest_engine import (
     DEFAULT_BACKTEST_CONFIG,
     backtest_analysis_payload,
@@ -188,6 +190,13 @@ def test_full_update_runs_at_midday_and_after_close():
     assert {"12:00", "15:40"}.issubset(config["times"])
     assert "12:30" not in config["times"]
     assert config["run_missed_after_start"] is True
+
+
+def test_scheduled_report_periods_split_midday_and_after_close():
+    assert dashboard_server._scheduled_report_periods("scheduled@12:00", "2026-08-17@12:00") == ("daily",)
+    assert dashboard_server._scheduled_report_periods("scheduled@12:30/startup-catchup", "2026-08-17@12:30") == ("daily",)
+    assert dashboard_server._scheduled_report_periods("scheduled@15:40", "2026-08-17@15:40") == dashboard_server.REPORT_PERIODS
+    assert dashboard_server._scheduled_report_periods("manual", "") == dashboard_server.REPORT_PERIODS
 
 
 def test_startup_catchup_selects_only_the_latest_due_batch():
@@ -1775,6 +1784,29 @@ def test_automatic_pool_rebuild_preserves_frontend_manual_rows(tmp_path):
     assert bool(merged.loc[merged["code"] == "600519", "manual_added"].iloc[0]) is True
 
 
+def test_stock_pool_rebuild_never_preserves_beijing_manual_rows(tmp_path):
+    target = tmp_path / "lists" / "stocks.csv"
+    target.parent.mkdir(parents=True)
+    pd.DataFrame([
+        {"code": "920045", "name": "北交所测试股", "enabled": True, "manual_added": True, "market_cap": 20_000_000_000, "amount": 1},
+    ]).to_csv(target, index=False, encoding="utf-8-sig")
+    generated = pd.DataFrame([
+        {"code": "600000", "name": "浦发银行", "enabled": True, "manual_added": False, "market_cap": 20_000_000_000, "amount": 1},
+    ])
+    merged = finalize_stock_pool(generated, target)
+    assert "920045" not in set(merged["code"])
+    assert not is_beijing_stock("600000")
+
+
+def test_pool_search_and_manual_add_reject_beijing_stock(tmp_path):
+    db_path = _write_pool_test_environment(tmp_path)
+    with pytest.raises(ValueError, match="不支持北交所"):
+        dashboard_server.search_pool_candidates("920045.BJ", "stock", tmp_path, db_path)
+    added = dashboard_server.add_pool_instrument("920045", "stock", tmp_path, db_path)
+    assert added["ok"] is False
+    assert "不支持北交所" in added["error"]
+
+
 def test_dashboard_contains_pool_search_and_add_controls():
     html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
     for element_id in ["poolAssetType", "poolSearchInput", "poolSearchBtn", "poolSearchResults", "poolSearchStatus"]:
@@ -2249,6 +2281,74 @@ def test_startup_catchup_retries_a_failed_schedule_key(tmp_path):
     assert sorted(rows) == [("complete", "2026-08-11@15:40"), ("failed", None)]
 
 
+def test_recover_interrupted_background_tasks_clears_schedule_for_catchup(tmp_path):
+    db_path = tmp_path / "quant.sqlite"
+    dashboard_server.ensure_data_update_schema(db_path)
+    dashboard_server.ensure_task_history_schema(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            INSERT INTO data_update_runs (
+                run_id, command, trigger, schedule_key, requested_at, started_at, status
+            ) VALUES ('orphan-data', 'update_all_data', 'scheduled@12:00', '2026-08-17@12:00',
+                      '2026-08-17T12:00:00', '2026-08-17T12:00:00', 'running')
+        """)
+        conn.execute("""
+            INSERT INTO system_task_runs (
+                task_id, label, category, source, status, requested_at, started_at, current_step
+            ) VALUES ('orphan-task', '测试任务', 'data', 'scheduler', 'running',
+                      '2026-08-17T12:00:00', '2026-08-17T12:00:00', '生成报告')
+        """)
+    result = dashboard_server.recover_interrupted_background_tasks(db_path)
+    assert result["data_updates"] == 1
+    assert result["system_tasks"] == 1
+    with sqlite3.connect(db_path) as conn:
+        data_row = conn.execute(
+            "SELECT status, schedule_key, return_code, error FROM data_update_runs WHERE run_id='orphan-data'"
+        ).fetchone()
+        task_row = conn.execute(
+            "SELECT status, failure_step, error FROM system_task_runs WHERE task_id='orphan-task'"
+        ).fetchone()
+    assert data_row[0:3] == ("failed", None, 1)
+    assert "常驻服务已重启" in data_row[3]
+    assert task_row[0] == "failed"
+    assert task_row[1] == "生成报告"
+    assert "常驻服务已重启" in task_row[2]
+
+
+def test_failed_schedule_retries_only_after_cooldown(tmp_path):
+    db_path = tmp_path / "quant.sqlite"
+    timezone = dashboard_server.ZoneInfo("Asia/Shanghai")
+    config = {
+        "enabled": True,
+        "times": ["12:30", "15:40"],
+        "weekdays_only": True,
+        "run_missed_after_start": True,
+        "timezone": timezone,
+        "failed_retry_minutes": 30,
+    }
+    dashboard_server.ensure_data_update_schema(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            INSERT INTO data_update_runs (
+                run_id, command, trigger, schedule_key, requested_at, started_at,
+                completed_at, status, return_code
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'failed', 1)
+        """, (
+            "failed-midday", "update_all_data", "scheduled@12:30",
+            "2026-08-11@12:30", "2026-08-11T12:30:00",
+            "2026-08-11T12:30:05", "2026-08-11T12:32:00",
+        ))
+    before = dashboard_server._failed_schedule_retry_batch(
+        config, db_path, dt.datetime(2026, 8, 11, 12, 45, tzinfo=timezone),
+    )
+    after = dashboard_server._failed_schedule_retry_batch(
+        config, db_path, dt.datetime(2026, 8, 11, 13, 3, tzinfo=timezone),
+    )
+    assert before is None
+    assert after["schedule_key"] == "2026-08-11@12:30"
+    assert after["retry_failed_schedule"] is True
+
+
 def test_scheduled_full_update_triggers_all_available_reports(monkeypatch, tmp_path):
     db_path = tmp_path / "quant.sqlite"
     report_calls = []
@@ -2314,6 +2414,7 @@ def test_scheduled_full_update_triggers_all_available_reports(monkeypatch, tmp_p
     assert len(report_calls) == 1
     assert report_calls[0]["source"] == "scheduler"
     assert report_calls[0]["detail_prefix"] == "检查并更新增量数据完成后自动执行"
+    assert report_calls[0]["periods"] == dashboard_server.REPORT_PERIODS
     assert calls == ["data", "reports", "portfolio:balanced", "portfolio:cycle_turning", "validation"]
 
     with sqlite3.connect(db_path) as conn:
@@ -3844,6 +3945,7 @@ def test_portfolio_pnl_calendar_groups_periods_filters_status_and_excludes_archi
     rows = [
         {
             "trade_id": "sold-previous-week", "decision_id": "decision-1",
+            "algorithm_key": "balanced", "algorithm_label": "综合平衡",
             "symbol": "600001.SH", "name": "上周盈利", "weight": 0.10,
             "status": "evaluated", "entry_date": "2026-08-03", "entry_price": 10.0,
             "exit_date": "2026-08-09", "exit_price": 11.0, "net_return": 10.0,
@@ -3852,6 +3954,7 @@ def test_portfolio_pnl_calendar_groups_periods_filters_status_and_excludes_archi
         },
         {
             "trade_id": "sold-selected-day", "decision_id": "decision-2",
+            "algorithm_key": "quality", "algorithm_label": "质量优先",
             "symbol": "600002.SH", "name": "当日亏损", "weight": 0.25,
             "status": "evaluated", "entry_date": "2026-08-06", "entry_price": 20.0,
             "exit_date": "2026-08-10", "exit_price": 19.2, "net_return": -4.0,
@@ -3860,6 +3963,7 @@ def test_portfolio_pnl_calendar_groups_periods_filters_status_and_excludes_archi
         },
         {
             "trade_id": "open-selected-day", "decision_id": "decision-3",
+            "algorithm_key": "balanced", "algorithm_label": "综合平衡",
             "symbol": "510300.SH", "name": "当日持仓", "weight": 0.20,
             "status": "open", "entry_date": "2026-08-07", "entry_price": 4.0,
             "exit_date": None, "exit_price": None, "net_return": None,
@@ -3868,6 +3972,7 @@ def test_portfolio_pnl_calendar_groups_periods_filters_status_and_excludes_archi
         },
         {
             "trade_id": "sold-previous-month", "decision_id": "decision-4",
+            "algorithm_key": "quality", "algorithm_label": "质量优先",
             "symbol": "600004.SH", "name": "上月盈利", "weight": 0.10,
             "status": "evaluated", "entry_date": "2026-07-20", "entry_price": 10.0,
             "exit_date": "2026-07-31", "exit_price": 10.8, "net_return": 8.0,
@@ -3876,6 +3981,7 @@ def test_portfolio_pnl_calendar_groups_periods_filters_status_and_excludes_archi
         },
         {
             "trade_id": "archived-selected-day", "decision_id": "decision-5",
+            "algorithm_key": "quality", "algorithm_label": "质量优先",
             "symbol": "600005.SH", "name": "归档记录", "weight": 0.50,
             "status": "evaluated", "entry_date": "2026-08-08", "entry_price": 10.0,
             "exit_date": "2026-08-10", "exit_price": 19.9, "net_return": 99.0,
@@ -3885,6 +3991,15 @@ def test_portfolio_pnl_calendar_groups_periods_filters_status_and_excludes_archi
     ]
     with sqlite3.connect(db_path) as conn:
         ensure_portfolio_validation_schema(conn)
+        conn.execute("""
+            CREATE TABLE stock_hist (
+                symbol TEXT, trade_date TEXT, open REAL, high REAL, low REAL, close REAL
+            )
+        """)
+        conn.execute("""
+            INSERT INTO stock_hist VALUES
+            ('600002.SH', '2026-08-07', 20.0, 20.5, 19.9, 20.4)
+        """)
         conn.executemany("""
             INSERT INTO portfolio_simulated_trades (
                 trade_id, decision_id, created_at, recommendation_date, scope,
@@ -3895,7 +4010,7 @@ def test_portfolio_pnl_calendar_groups_periods_filters_status_and_excludes_archi
                 unrealized_return_pct, data_through, updated_at, is_superseded
             ) VALUES (
                 :trade_id, :decision_id, '2026-07-20T10:00:00', '2026-07-20', 'all',
-                'balanced', '综合平衡', :symbol, :name,
+                :algorithm_key, :algorithm_label, :symbol, :name,
                 CASE WHEN :symbol LIKE '51%' THEN 'etf' ELSE 'stock' END, '测试分类',
                 :weight, :entry_date, :entry_date, :entry_date, COALESCE(:exit_date, '2026-08-20'),
                 :status, :entry_date, :entry_price, :exit_date,
@@ -3907,23 +4022,47 @@ def test_portfolio_pnl_calendar_groups_periods_filters_status_and_excludes_archi
     daily = portfolio_pnl_calendar_payload(
         db_path, view="daily", anchor="2026-08-10", status="all",
     )
-    assert daily["selected_period"]["summary"]["total_contribution_pct"] == 0.2
-    assert daily["selected_period"]["summary"]["realized_contribution_pct"] == -1.0
+    assert daily["selected_period"]["summary"]["total_contribution_pct"] == -0.3
+    assert daily["selected_period"]["summary"]["realized_contribution_pct"] == -1.5
     assert daily["selected_period"]["summary"]["unrealized_contribution_pct"] == 1.2
+    assert daily["selected_period"]["summary"]["holding_count"] == 2
+    assert daily["selected_period"]["summary"]["holding_day_count"] == 2
     assert daily["selected_period"]["status_counts"] == {"all": 2, "open": 1, "evaluated": 1}
     assert {row["trade_id"] for row in daily["details"]} == {
         "sold-selected-day", "open-selected-day",
     }
     assert daily["details"][0]["actual_entry_price"] is not None
     assert daily["details"][0]["event_date"] == "2026-08-10"
+    assert daily["algorithm"] == ""
+    assert daily["algorithm_label"] == "全部算法"
+    assert {
+        row["algorithm_key"]: row["trade_count"]
+        for row in daily["filter_options"]["algorithms"]
+    } == {"balanced": 2, "quality": 2}
     assert len(daily["periods"]) % 7 == 0
     selected_day = next(row for row in daily["periods"] if row["is_selected"])
     assert selected_day["summary"]["trade_count"] == 2
+    assert selected_day["summary"]["holding_count"] == 2
+
+    held_day = portfolio_pnl_calendar_payload(
+        db_path, view="daily", anchor="2026-08-07", status="all",
+    )
+    assert held_day["selected_period"]["summary"]["holding_count"] == 2
+    assert held_day["selected_period"]["summary"]["completed_count"] == 0
+    assert held_day["selected_period"]["summary"]["open_count"] == 2
+    assert held_day["selected_period"]["summary"]["total_contribution_pct"] == 0.5
+    assert {row["trade_id"] for row in held_day["details"]} == {
+        "sold-selected-day", "open-selected-day",
+    }
+    sold_later = next(row for row in held_day["details"] if row["trade_id"] == "sold-selected-day")
+    assert sold_later["status"] == "open"
+    assert sold_later["return_pct"] == 2.0
+    assert sold_later["portfolio_contribution_pct"] == 0.5
 
     weekly = portfolio_pnl_calendar_payload(db_path, view="weekly", anchor="2026-08-10")
     assert weekly["selected_period"]["start_date"] == "2026-08-10"
     assert weekly["selected_period"]["end_date"] == "2026-08-16"
-    assert weekly["selected_period"]["summary"]["total_contribution_pct"] == 0.2
+    assert weekly["selected_period"]["summary"]["total_contribution_pct"] == -0.3
 
     monthly = portfolio_pnl_calendar_payload(db_path, view="monthly", anchor="2026-08-10")
     assert monthly["selected_period"]["summary"]["total_contribution_pct"] == 1.2
@@ -3942,9 +4081,83 @@ def test_portfolio_pnl_calendar_groups_periods_filters_status_and_excludes_archi
         db_path, view="daily", anchor="2026-08-10", status="evaluated",
     )
     assert [row["trade_id"] for row in sold_only["details"]] == ["sold-selected-day"]
-    assert sold_only["selected_period"]["summary"]["total_contribution_pct"] == -1.0
-    assert "不会把当前浮盈亏倒填" in daily["methodology"]["unrealized"]
+    assert sold_only["selected_period"]["summary"]["total_contribution_pct"] == -1.5
+
+    balanced_daily = portfolio_pnl_calendar_payload(
+        db_path, view="daily", anchor="2026-08-10", algorithm="balanced",
+    )
+    assert balanced_daily["algorithm"] == "balanced"
+    assert balanced_daily["algorithm_label"] == "综合平衡"
+    assert balanced_daily["filters"] == {"algorithm": "balanced", "status": "all"}
+    assert balanced_daily["selected_period"]["summary"]["total_contribution_pct"] == 1.2
+    assert balanced_daily["selected_period"]["status_counts"] == {
+        "all": 1, "open": 1, "evaluated": 0,
+    }
+    assert [row["trade_id"] for row in balanced_daily["details"]] == ["open-selected-day"]
+
+    balanced_weekly = portfolio_pnl_calendar_payload(
+        db_path, view="weekly", anchor="2026-08-10", algorithm="balanced",
+    )
+    assert balanced_weekly["selected_period"]["summary"]["total_contribution_pct"] == 1.2
+    balanced_monthly = portfolio_pnl_calendar_payload(
+        db_path, view="monthly", anchor="2026-08-10", algorithm="balanced",
+    )
+    assert balanced_monthly["selected_period"]["summary"]["total_contribution_pct"] == 2.2
+    balanced_yearly = portfolio_pnl_calendar_payload(
+        db_path, view="yearly", anchor="2026-08-10", algorithm="balanced",
+    )
+    assert balanced_yearly["selected_period"]["summary"]["total_contribution_pct"] == 2.2
+
+    quality_daily = portfolio_pnl_calendar_payload(
+        db_path, view="daily", anchor="2026-08-10", algorithm="quality",
+    )
+    assert quality_daily["algorithm_label"] == "质量优先"
+    assert quality_daily["selected_period"]["summary"]["total_contribution_pct"] == -1.5
+    assert [row["trade_id"] for row in quality_daily["details"]] == ["sold-selected-day"]
+    assert "日、周、月、年" in daily["methodology"]["algorithm"]
+    assert "每个交易日" in daily["methodology"]["unrealized"]
+    assert "不会重复累计" in daily["methodology"]["contribution"]
     assert "没有可靠的盘中成交时刻" in daily["methodology"]["time_precision"]
+
+
+def test_portfolio_pnl_calendar_uses_last_real_trading_day_for_weekend_mark(tmp_path):
+    db_path = tmp_path / "quant.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        ensure_portfolio_validation_schema(conn)
+        conn.execute("""
+            CREATE TABLE stock_hist (
+                symbol TEXT, trade_date TEXT, open REAL, high REAL, low REAL, close REAL
+            )
+        """)
+        conn.executemany("INSERT INTO stock_hist VALUES (?, ?, ?, ?, ?, ?)", [
+            ("600001.SH", "2026-08-13", 10.0, 10.3, 9.9, 10.2),
+            ("600001.SH", "2026-08-14", 10.2, 10.6, 10.1, 10.5),
+        ])
+        conn.execute("""
+            INSERT INTO portfolio_simulated_trades (
+                trade_id, decision_id, created_at, recommendation_date, scope,
+                algorithm_key, algorithm_label, symbol, name, asset_type,
+                target_weight_pct, buy_start, buy_end, sell_start, sell_end,
+                status, actual_entry_date, actual_entry_price, mark_date,
+                mark_price, unrealized_return_pct, data_through, updated_at
+            ) VALUES (
+                'weekend-mark', 'weekend-decision', '2026-08-13T10:00:00',
+                '2026-08-13', 'all', 'balanced', '综合平衡', '600001.SH',
+                '周末标记测试', 'stock', 0.10, '2026-08-13', '2026-08-13',
+                '2026-08-14', '2026-08-20', 'open', '2026-08-13', 10.0,
+                '2026-08-16', 10.5, 5.0, '2026-08-16', '2026-08-16T18:00:00'
+            )
+        """)
+
+    friday = portfolio_pnl_calendar_payload(db_path, view="daily", anchor="2026-08-14")
+    assert friday["selected_period"]["summary"]["holding_count"] == 1
+    assert friday["selected_period"]["summary"]["total_contribution_pct"] == 0.3
+    assert friday["data_through"] == "2026-08-14"
+
+    sunday = portfolio_pnl_calendar_payload(db_path, view="daily", anchor="2026-08-16")
+    assert sunday["selected_period"]["summary"]["holding_count"] == 0
+    assert sunday["selected_period"]["summary"]["total_contribution_pct"] is None
+    assert sunday["details"] == []
 
 
 def test_industry_volume_ranking_compares_daily_and_same_week_progress(tmp_path):
@@ -4041,12 +4254,16 @@ def test_portfolio_validation_frontend_has_interactive_pnl_calendar():
         "portfolioPnlCalendarBtn", "portfolioPnlCalendarModal",
         "portfolioPnlCalendarViewTabs", "portfolioPnlCalendarGrid",
         "portfolioPnlCalendarDetails", "portfolioPnlCalendarStatusTabs",
+        "portfolioPnlCalendarAlgorithm",
         "portfolioPnlCalendarPrevBtn", "portfolioPnlCalendarNextBtn",
         "portfolioPnlCalendarTodayBtn", "portfolioPnlCalendarRefreshBtn",
     ]:
         assert f'id="{element_id}"' in html
     assert html.index('id="portfolioValidationAnalyticsBtn"') < html.index('id="portfolioPnlCalendarBtn"')
     assert "/api/portfolio-validation/pnl-calendar" in html
+    assert '<option value="">全部算法</option>' in html
+    assert "algorithm: portfolioPnlCalendarState.algorithm" in html
+    assert "loadPortfolioPnlCalendar({ algorithm: event.target.value || '' })" in html
     for view in ["daily", "weekly", "monthly", "yearly"]:
         assert f'data-pnl-calendar-view="{view}"' in html
     for status in ["all", "open", "evaluated"]:
@@ -4055,6 +4272,8 @@ def test_portfolio_validation_frontend_has_interactive_pnl_calendar():
     assert "卖出价格 / 时间" in html
     assert "当前价格 / 标记时间" in html
     assert "没有可靠的盘中成交时刻" in html
+    assert "期内持仓标的 / 持仓交易日" in html
+    assert "无持仓" in html
     assert "loadPortfolioPnlCalendar()" in html
     assert "refreshOpenRankingModals()" in html
 

@@ -28,6 +28,7 @@ from src.quant_app import (
     _normalize_code,
 )
 from src.multi_timeframe_strategy import refresh_fundamental_cache
+from src.symbols import is_beijing_stock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -634,7 +635,7 @@ def write_history_audit(app: QuantApp, universes: dict[str, list[str]]) -> dict:
     return payload
 
 
-def _enabled_symbols(frame: pd.DataFrame) -> list[str]:
+def _enabled_symbols(frame: pd.DataFrame, asset_type: str = "stock") -> list[str]:
     """从正式名单提取启用代码，不触发任何远端查询。"""
     if not isinstance(frame, pd.DataFrame) or frame.empty or "code" not in frame.columns:
         return []
@@ -647,6 +648,8 @@ def _enabled_symbols(frame: pd.DataFrame) -> list[str]:
 
     symbols: list[str] = []
     for raw in selected["code"].tolist():
+        if asset_type == "stock" and is_beijing_stock(raw):
+            continue
         digits = "".join(character for character in str(raw) if character.isdigit())
         if not digits:
             continue
@@ -795,11 +798,15 @@ def run_incremental_history_and_aux(
     quant_app.data_update_target_date = target_trade_date
 
     selected_universes = universes or {
-        "stock": _enabled_symbols(read_csv(Path(quant_app.root) / "lists" / "stocks.csv")),
-        "etf": _enabled_symbols(read_csv(Path(quant_app.root) / "lists" / "etfs.csv")),
+        "stock": _enabled_symbols(read_csv(Path(quant_app.root) / "lists" / "stocks.csv"), "stock"),
+        "etf": _enabled_symbols(read_csv(Path(quant_app.root) / "lists" / "etfs.csv"), "etf"),
     }
     selected_universes = {
-        asset_type: list(dict.fromkeys(str(symbol) for symbol in selected_universes.get(asset_type, [])))
+        asset_type: list(dict.fromkeys(
+            str(symbol)
+            for symbol in selected_universes.get(asset_type, [])
+            if asset_type != "stock" or not is_beijing_stock(symbol)
+        ))
         for asset_type in ("stock", "etf")
     }
 
@@ -922,6 +929,13 @@ def _sync_cached_table(
         print(f"{name}_sync_mode=skipped_no_cache_change;total_rows={total}")
         return total
     frame = read_csv(path)
+    if name in {"stock_list", "stock_spot"} and not frame.empty:
+        code_column = next(
+            (column for column in ("code", "代码", "symbol") if column in frame.columns),
+            None,
+        )
+        if code_column is not None:
+            frame = frame[~frame[code_column].map(is_beijing_stock)].copy()
     if frame.empty and _table_exists(conn, name):
         total = _table_row_count(conn, name)
         print(f"{name}_sync_mode=skipped_empty_cache;total_rows={total}")
@@ -950,6 +964,16 @@ def sync_database(
     counts: dict[str, int] = {}
     changed = changed_history_symbols or {} if changed_history_symbols is not None else None
     active = active_symbols or {}
+    if changed is not None:
+        changed = {
+            "stock": [symbol for symbol in changed.get("stock", []) if not is_beijing_stock(symbol)],
+            "etf": list(changed.get("etf", [])),
+        }
+    if active_symbols is not None:
+        active = {
+            "stock": [symbol for symbol in active.get("stock", []) if not is_beijing_stock(symbol)],
+            "etf": list(active.get("etf", [])),
+        }
     selected_tables = None if changed_tables is None else {str(value) for value in changed_tables}
     small_sources = {
         "stock_list": ROOT / "lists" / "stocks.csv",
@@ -1130,8 +1154,12 @@ def run_incremental_data_update(ak, *, now: dt.datetime | None = None) -> dict:
         is_trading_day=current.date() in set(trading_dates) if trading_dates else None,
     )
     universes = {
-        "stock": _enabled_symbols(stocks if not stocks.empty else read_csv(ROOT / "lists" / "stocks.csv")),
-        "etf": _enabled_symbols(etfs if not etfs.empty else read_csv(ROOT / "lists" / "etfs.csv")),
+        "stock": _enabled_symbols(
+            stocks if not stocks.empty else read_csv(ROOT / "lists" / "stocks.csv"), "stock"
+        ),
+        "etf": _enabled_symbols(
+            etfs if not etfs.empty else read_csv(ROOT / "lists" / "etfs.csv"), "etf"
+        ),
     }
     incremental = run_incremental_history_and_aux(
         include_aux=True,

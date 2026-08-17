@@ -526,7 +526,9 @@ def _spot_bar(
         high_price = max(previous_close, close)
         low_price = min(previous_close, close)
 
-    if quote_date is None or quote_date > as_of_date:
+    # A-share/ETF 不在周末开市。部分实时文件会在周末被刷新，但那只是
+    # 上一个收盘价，不能伪造一根周末 K 线或把持仓标记到周末。
+    if quote_date is None or quote_date > as_of_date or quote_date.weekday() >= 5:
         return pd.DataFrame()
     return pd.DataFrame([{
         "trade_date": quote_date,
@@ -1195,30 +1197,203 @@ def _pnl_calendar_periods(view: str, anchor: dt.date) -> tuple[list[dict], dict]
     return periods, navigation
 
 
-def _pnl_calendar_summary(events: list[dict]) -> dict:
-    completed = [event for event in events if event["status"] == "evaluated"]
-    open_events = [event for event in events if event["status"] == "open"]
-    returns = [float(event["return_pct"]) for event in events]
+def _pnl_calendar_project_root(db_path: Path) -> Path:
+    resolved = Path(db_path).resolve()
+    return resolved.parent.parent if resolved.parent.name == "data" else resolved.parent
 
-    def contribution(rows: list[dict]) -> float | None:
+
+def _pnl_calendar_trade_events(row: dict, history: pd.DataFrame) -> list[dict]:
+    """把一笔模拟成交拆成持仓期间逐个交易日的盈亏事件。
+
+    每日收益使用“当日价格相对上一交易日价格的变化 ÷ 实际买入价”，
+    因而整段持仓的每日收益相加后，能够与该笔交易的累计收益一致。卖出
+    日或最新标记日再用已保存的净收益/浮盈亏校准，把交易成本也放进最后
+    一个交易日，而不是把累计收益在每一天重复相加。
+    """
+    trade_status = str(row.get("status") or "")
+    entry_date = _date(row.get("actual_entry_date"))
+    entry_price = _float(row.get("actual_entry_price"))
+    if entry_date is None or entry_price is None or entry_price <= 0:
+        return []
+
+    history_rows: list[tuple[dt.date, float]] = []
+    if isinstance(history, pd.DataFrame) and not history.empty:
+        for item in history[["trade_date", "close"]].to_dict("records"):
+            trade_date = _date(item.get("trade_date"))
+            close = _float(item.get("close"))
+            if trade_date is not None and close is not None and close > 0:
+                history_rows.append((trade_date, float(close)))
+    history_dates = {trade_date for trade_date, _ in history_rows}
+
+    if trade_status == "evaluated":
+        end_date = _date(row.get("actual_exit_date"))
+        end_price = _float(row.get("actual_exit_price"))
+        recorded_total_return = _float(row.get("net_return_pct"))
+    else:
+        mark_date = _date(row.get("mark_date"))
+        data_through = _date(row.get("data_through"))
+        eligible_history_dates = [
+            trade_date for trade_date in history_dates
+            if trade_date >= entry_date and (mark_date is None or trade_date <= mark_date)
+        ]
+        latest_history_date = max(eligible_history_dates) if eligible_history_dates else None
+        effective_mark_date = mark_date or data_through
+        if mark_date is not None and mark_date in history_dates:
+            end_date = mark_date
+        elif data_through is not None and data_through in history_dates:
+            end_date = data_through
+        elif (
+            effective_mark_date is not None
+            and effective_mark_date >= entry_date
+            and effective_mark_date.weekday() < 5
+            and (latest_history_date is None or effective_mark_date > latest_history_date)
+        ):
+            # 交易日午间可能只有实时标记价、尚未落入正式日线，允许临时补
+            # 一根当日价格；周末和节假日则回退到最后一个真实交易日。
+            end_date = effective_mark_date
+        elif latest_history_date is not None:
+            end_date = latest_history_date
+        else:
+            end_date = effective_mark_date
+        end_price = _float(row.get("mark_price"))
+        recorded_total_return = _float(row.get("unrealized_return_pct"))
+
+    if end_date is None or end_date < entry_date:
+        return []
+
+    prices = {
+        trade_date: close
+        for trade_date, close in history_rows
+        if entry_date <= trade_date <= end_date
+    }
+    # 没有正式日线时仍保留真实买入日；买入日已有收盘价时，则计算从实际
+    # 成交价到当日收盘价的盈亏。
+    prices.setdefault(entry_date, float(entry_price))
+    if end_price is not None and end_price > 0:
+        prices[end_date] = float(end_price)
+    if end_date not in prices:
+        return []
+
+    target_weight = max(0.0, float(_float(row.get("target_weight_pct"), 0.0) or 0.0))
+    previous_cumulative_return = 0.0
+    events: list[dict] = []
+    for holding_day, trade_date in enumerate(sorted(prices), start=1):
+        price = float(prices[trade_date])
+        cumulative_return = (price / float(entry_price) - 1.0) * 100.0
+        is_endpoint = trade_date == end_date
+        if is_endpoint and recorded_total_return is not None:
+            cumulative_return = float(recorded_total_return)
+        daily_return = cumulative_return - previous_cumulative_return
+        previous_cumulative_return = cumulative_return
+        is_exit_day = trade_status == "evaluated" and is_endpoint
+        calendar_status = "evaluated" if is_exit_day else "open"
+        event = {
+            **row,
+            "trade_status": trade_status,
+            "status": calendar_status,
+            "event_type": "realized_exit" if is_exit_day else "holding_daily",
+            "event_date": trade_date.isoformat(),
+            "event_price": round(price, 6),
+            "is_entry_day": trade_date == entry_date,
+            "is_exit_day": is_exit_day,
+            "holding_count": 1,
+            "holding_trade_day": holding_day,
+            "return_pct": round(daily_return, 4),
+            "daily_return_pct": round(daily_return, 4),
+            "cumulative_return_pct": round(cumulative_return, 4),
+            "return_label": "当日实现盈亏率" if is_exit_day else "当日持仓盈亏率",
+            "portfolio_contribution_pct": round(daily_return * target_weight, 4),
+            "target_weight_pct": round(target_weight, 6),
+            "status_label": STATUS_LABELS.get(calendar_status, calendar_status),
+            "asset_type_label": "ETF" if str(row.get("asset_type") or "").lower() == "etf" else "个股",
+            "exit_reason_label": EXIT_REASON_LABELS.get(
+                str(row.get("exit_reason") or ""), str(row.get("exit_reason") or ""),
+            ),
+        }
+        if trade_status == "open":
+            event["source_mark_date"] = row.get("mark_date")
+            event["mark_date"] = end_date.isoformat()
+        events.append(event)
+    return events
+
+
+def _pnl_calendar_group_events(events: list[dict]) -> dict[str, list[dict]]:
+    groups: dict[str, list[dict]] = {}
+    for event in events:
+        key = str(event.get("trade_id") or "")
+        if not key:
+            key = "|".join((
+                str(event.get("algorithm_key") or ""),
+                str(event.get("symbol") or ""),
+                str(event.get("actual_entry_date") or ""),
+            ))
+        groups.setdefault(key, []).append(event)
+    return groups
+
+
+def _pnl_calendar_summary(events: list[dict]) -> dict:
+    groups = _pnl_calendar_group_events(events)
+    completed_groups: list[list[dict]] = []
+    open_groups: list[list[dict]] = []
+    trade_returns: list[float] = []
+    for rows in groups.values():
+        ordered = sorted(rows, key=lambda item: str(item.get("event_date") or ""))
+        trade_returns.append(sum(float(item.get("return_pct") or 0.0) for item in ordered))
+        if ordered[-1].get("status") == "evaluated":
+            completed_groups.append(ordered)
+        else:
+            open_groups.append(ordered)
+
+    def contribution(group_rows: list[list[dict]]) -> float | None:
+        rows = [row for group in group_rows for row in group]
         if not rows:
             return None
-        return round(sum(float(row["portfolio_contribution_pct"]) for row in rows), 4)
+        return round(sum(float(row.get("portfolio_contribution_pct") or 0.0) for row in rows), 4)
 
-    total_contribution = contribution(events)
+    all_groups = list(groups.values())
+    total_contribution = contribution(all_groups)
     return {
-        "trade_count": len(events),
-        "completed_count": len(completed),
-        "open_count": len(open_events),
-        "profitable_count": sum(value > 0 for value in returns),
-        "losing_count": sum(value < 0 for value in returns),
-        "flat_count": sum(value == 0 for value in returns),
-        "realized_contribution_pct": contribution(completed),
-        "unrealized_contribution_pct": contribution(open_events),
+        "trade_count": len(groups),
+        "holding_count": len(groups),
+        "holding_day_count": len(events),
+        "entry_count": sum(any(bool(row.get("is_entry_day")) for row in rows) for rows in groups.values()),
+        "exit_count": sum(any(bool(row.get("is_exit_day")) for row in rows) for rows in groups.values()),
+        "completed_count": len(completed_groups),
+        "open_count": len(open_groups),
+        "profitable_count": sum(value > 0 for value in trade_returns),
+        "losing_count": sum(value < 0 for value in trade_returns),
+        "flat_count": sum(value == 0 for value in trade_returns),
+        "realized_contribution_pct": contribution(completed_groups),
+        "unrealized_contribution_pct": contribution(open_groups),
         "total_contribution_pct": total_contribution,
         "pnl_rate_pct": total_contribution,
-        "average_trade_return_pct": round(float(np.mean(returns)), 4) if returns else None,
+        "average_trade_return_pct": round(float(np.mean(trade_returns)), 4) if trade_returns else None,
     }
+
+
+def _pnl_calendar_details(events: list[dict]) -> list[dict]:
+    details: list[dict] = []
+    for rows in _pnl_calendar_group_events(events).values():
+        ordered = sorted(rows, key=lambda item: str(item.get("event_date") or ""))
+        detail = dict(ordered[-1])
+        start_date = str(ordered[0].get("event_date") or "")
+        end_date = str(ordered[-1].get("event_date") or "")
+        detail.update({
+            "period_start_date": start_date,
+            "period_end_date": end_date,
+            "period_holding_days": len(ordered),
+            "return_pct": round(sum(float(row.get("return_pct") or 0.0) for row in ordered), 4),
+            "portfolio_contribution_pct": round(sum(
+                float(row.get("portfolio_contribution_pct") or 0.0) for row in ordered
+            ), 4),
+            "return_label": "当日盈亏率" if start_date == end_date else "本期逐日盈亏合计",
+        })
+        details.append(detail)
+    return sorted(details, key=lambda item: (
+        str(item.get("period_end_date") or ""),
+        float(item.get("return_pct") or 0.0),
+        str(item.get("trade_id") or ""),
+    ), reverse=True)
 
 
 def portfolio_pnl_calendar_payload(
@@ -1226,74 +1401,101 @@ def portfolio_pnl_calendar_payload(
     view: str = "daily",
     anchor: str = "",
     status: str = "all",
+    algorithm: str = "",
 ) -> dict:
     """返回模拟成交的日、周、月、年盈亏日历和选中时期明细。
 
-    已卖出交易归入实际卖出日；持仓中交易只有当前最新标记快照，归入
-    ``mark_date``，不会把当前浮盈亏倒填为历史每日收益。组合盈亏率按
-    “单笔收益率 × 目标仓位”相加，以免在没有本金和成交数量时虚构金额。
+    每笔已实际买入的交易，从买入日至卖出日（或最新行情日）按真实日线
+    生成逐日持仓事件。日、周、月、年盈亏均由这些每日价格变化汇总，
+    组合盈亏率按“每日收益率 × 目标仓位”相加，不重复累计整段持仓收益。
     """
+    db_path = Path(db_path)
     safe_view = str(view or "").strip().lower()
     if safe_view not in PNL_CALENDAR_VIEW_LABELS:
         safe_view = "daily"
     safe_status = str(status or "").strip().lower()
     if safe_status not in PNL_CALENDAR_STATUS_LABELS:
         safe_status = "all"
+    safe_algorithm = str(algorithm or "").strip()
     anchor_date = _date(anchor) or dt.date.today()
     today = dt.date.today()
+    project_root = _pnl_calendar_project_root(db_path)
 
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
         ensure_portfolio_validation_schema(conn)
-        rows = [dict(row) for row in conn.execute("""
+        base_conditions = [
+            "COALESCE(is_superseded, 0) = 0",
+            "actual_entry_date IS NOT NULL",
+            "actual_entry_price IS NOT NULL",
+            "("
+            "(status = 'evaluated' AND actual_exit_date IS NOT NULL AND net_return_pct IS NOT NULL) "
+            "OR (status = 'open' AND mark_date IS NOT NULL AND unrealized_return_pct IS NOT NULL)"
+            ")",
+        ]
+        conditions = list(base_conditions)
+        params: list[Any] = []
+        if safe_algorithm:
+            conditions.append("algorithm_key = ?")
+            params.append(safe_algorithm)
+        rows = [dict(row) for row in conn.execute(f"""
             SELECT *
             FROM portfolio_simulated_trades
-            WHERE COALESCE(is_superseded, 0) = 0
-              AND (
-                    (status = 'evaluated' AND actual_exit_date IS NOT NULL AND net_return_pct IS NOT NULL)
-                 OR (status = 'open' AND mark_date IS NOT NULL AND unrealized_return_pct IS NOT NULL)
-              )
+            WHERE {' AND '.join(conditions)}
             ORDER BY COALESCE(actual_exit_date, mark_date) DESC, trade_id ASC
+        """, params).fetchall()]
+        algorithms = [dict(row) for row in conn.execute(f"""
+            SELECT algorithm_key,
+                   COALESCE(NULLIF(MAX(algorithm_label), ''), algorithm_key) AS algorithm_label,
+                   COUNT(*) AS trade_count
+            FROM portfolio_simulated_trades
+            WHERE {' AND '.join(base_conditions)}
+            GROUP BY algorithm_key
+            ORDER BY algorithm_label, algorithm_key
         """).fetchall()]
         latest = conn.execute("""
             SELECT * FROM portfolio_validation_updates
             ORDER BY created_at DESC, update_id DESC
             LIMIT 1
         """).fetchone()
-        latest_trade_update = conn.execute("""
+        latest_conditions = [
+            "COALESCE(is_superseded, 0) = 0",
+            "status IN ('open', 'evaluated')",
+        ]
+        latest_params: list[Any] = []
+        if safe_algorithm:
+            latest_conditions.append("algorithm_key = ?")
+            latest_params.append(safe_algorithm)
+        latest_trade_update = conn.execute(f"""
             SELECT MAX(updated_at) AS updated_at, MAX(data_through) AS data_through
             FROM portfolio_simulated_trades
-            WHERE COALESCE(is_superseded, 0) = 0
-              AND status IN ('open', 'evaluated')
-        """).fetchone()
-
-    events = []
-    for row in rows:
-        trade_status = str(row.get("status") or "")
-        event_date = _date(
-            row.get("actual_exit_date") if trade_status == "evaluated" else row.get("mark_date")
-        )
-        return_pct = _float(
-            row.get("net_return_pct") if trade_status == "evaluated" else row.get("unrealized_return_pct")
-        )
-        if event_date is None or return_pct is None:
-            continue
-        target_weight = max(0.0, float(_float(row.get("target_weight_pct"), 0.0) or 0.0))
-        contribution = float(return_pct) * target_weight
-        event = {
-            **row,
-            "event_date": event_date.isoformat(),
-            "return_pct": round(float(return_pct), 4),
-            "return_label": "净收益率" if trade_status == "evaluated" else "当前浮盈亏",
-            "portfolio_contribution_pct": round(contribution, 4),
-            "target_weight_pct": round(target_weight, 6),
-            "status_label": STATUS_LABELS.get(trade_status, trade_status),
-            "asset_type_label": "ETF" if str(row.get("asset_type") or "").lower() == "etf" else "个股",
-            "exit_reason_label": EXIT_REASON_LABELS.get(
-                str(row.get("exit_reason") or ""), str(row.get("exit_reason") or ""),
-            ),
+            WHERE {' AND '.join(latest_conditions)}
+        """, latest_params).fetchone()
+        histories = {
+            str(row.get("trade_id") or index): _load_history(
+                conn,
+                project_root,
+                str(row.get("asset_type") or "stock"),
+                str(row.get("symbol") or ""),
+            )
+            for index, row in enumerate(rows)
         }
-        events.append(event)
+
+    algorithm_label = "全部算法"
+    if safe_algorithm:
+        algorithm_label = next(
+            (
+                str(row.get("algorithm_label") or row.get("algorithm_key") or safe_algorithm)
+                for row in algorithms
+                if str(row.get("algorithm_key") or "") == safe_algorithm
+            ),
+            safe_algorithm,
+        )
+
+    events: list[dict] = []
+    for index, row in enumerate(rows):
+        history_key = str(row.get("trade_id") or index)
+        events.extend(_pnl_calendar_trade_events(row, histories.get(history_key, pd.DataFrame())))
 
     filtered_events = events if safe_status == "all" else [
         event for event in events if event["status"] == safe_status
@@ -1316,12 +1518,6 @@ def portfolio_pnl_calendar_payload(
         if selected_start is not None and selected_end is not None
         and in_period(event, selected_start, selected_end)
     ]
-    selected_events.sort(key=lambda event: (
-        str(event.get("event_date") or ""),
-        float(event.get("return_pct") or 0.0),
-        str(event.get("trade_id") or ""),
-    ), reverse=True)
-
     period_rows, navigation = _pnl_calendar_periods(safe_view, anchor_date)
     selected_key = selected["key"]
     for period in period_rows:
@@ -1347,10 +1543,10 @@ def portfolio_pnl_calendar_payload(
     })
     latest_update = dict(latest) if latest else None
     latest_trade = dict(latest_trade_update) if latest_trade_update else {}
-    data_through = (
+    latest_event_date = max((str(event.get("event_date") or "") for event in events), default="")
+    data_through = latest_event_date or (
         (latest_update or {}).get("data_through")
         or latest_trade.get("data_through")
-        or max((str(event.get("event_date") or "") for event in events), default="")
         or None
     )
     updated_at = (
@@ -1365,20 +1561,25 @@ def portfolio_pnl_calendar_payload(
         "anchor_date": anchor_date.isoformat(),
         "status": safe_status,
         "status_label": PNL_CALENDAR_STATUS_LABELS[safe_status],
+        "algorithm": safe_algorithm,
+        "algorithm_label": algorithm_label,
+        "filters": {"algorithm": safe_algorithm, "status": safe_status},
+        "filter_options": {"algorithms": algorithms},
         "navigation": {
             **navigation,
             "today_anchor": today.isoformat(),
         },
         "selected_period": selected,
         "periods": period_rows,
-        "details": selected_events,
+        "details": _pnl_calendar_details(selected_events),
         "data_through": data_through,
         "updated_at": updated_at,
         "latest_update": latest_update,
         "methodology": {
-            "realized": "已卖出交易按实际卖出日期归入对应日、周、月和年，使用扣除交易成本后的净收益率。",
-            "unrealized": "持仓中交易只按最新标记日期展示当前浮盈亏；系统没有历史逐日持仓快照，不会把当前浮盈亏倒填到过去日期。",
-            "contribution": "日历盈亏率采用组合收益贡献口径：单笔收益率 × 目标仓位后相加。例如目标仓位10%、单笔收益5%，组合贡献为0.5个百分点。",
+            "realized": "已卖出交易从实际买入日至实际卖出日逐个交易日计算；卖出日使用扣除交易成本后的最终净收益校准。",
+            "unrealized": "持仓中交易从实际买入日至最新有效行情日逐日计算，每个交易日都会计入当日持仓数和当日浮动盈亏。",
+            "contribution": "日历盈亏率采用每日组合收益贡献口径：当日价格变化相对实际买入价的收益 × 目标仓位后相加；周、月、年汇总每日变化，不会重复累计整段收益。",
+            "algorithm": "选择全部算法时合并展示所有裁决算法；选择单个算法后，日、周、月、年格子、顶部统计和时期明细都只使用该算法的模拟成交。",
             "time_precision": "模拟成交基于日线，仅有成交日期，没有可靠的盘中成交时刻；详情如实展示日期，不虚构具体时分秒。",
             "amount": "模拟成交没有可靠本金和成交数量，因此不展示或推算盈亏金额。",
         },

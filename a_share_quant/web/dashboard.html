@@ -758,6 +758,8 @@
         gap: 10px;
         margin-bottom: 12px;
       }
+      .pnl-calendar-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
+      .pnl-calendar-filters .field { min-width: 180px; }
       .pnl-calendar-toolbar .ranking-tabs { margin: 0; }
       .pnl-calendar-navigation { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
       .pnl-calendar-navigation-title { min-width: 150px; text-align: center; font-size: 15px; font-weight: 750; }
@@ -1500,11 +1502,14 @@
         </div>
         <div class="modal-body">
           <div class="pnl-calendar-toolbar">
-            <div class="ranking-tabs" id="portfolioPnlCalendarViewTabs" role="tablist" aria-label="盈亏日历查看周期">
-              <button type="button" class="ranking-tab active" data-pnl-calendar-view="daily" role="tab" aria-selected="true">日</button>
-              <button type="button" class="ranking-tab" data-pnl-calendar-view="weekly" role="tab" aria-selected="false">周</button>
-              <button type="button" class="ranking-tab" data-pnl-calendar-view="monthly" role="tab" aria-selected="false">月</button>
-              <button type="button" class="ranking-tab" data-pnl-calendar-view="yearly" role="tab" aria-selected="false">年</button>
+            <div class="pnl-calendar-filters">
+              <div class="ranking-tabs" id="portfolioPnlCalendarViewTabs" role="tablist" aria-label="盈亏日历查看周期">
+                <button type="button" class="ranking-tab active" data-pnl-calendar-view="daily" role="tab" aria-selected="true">日</button>
+                <button type="button" class="ranking-tab" data-pnl-calendar-view="weekly" role="tab" aria-selected="false">周</button>
+                <button type="button" class="ranking-tab" data-pnl-calendar-view="monthly" role="tab" aria-selected="false">月</button>
+                <button type="button" class="ranking-tab" data-pnl-calendar-view="yearly" role="tab" aria-selected="false">年</button>
+              </div>
+              <label class="field"><span>裁决算法</span><select id="portfolioPnlCalendarAlgorithm"><option value="">全部算法</option></select></label>
             </div>
             <div class="pnl-calendar-navigation">
               <button type="button" id="portfolioPnlCalendarPrevBtn">上一段</button>
@@ -1915,7 +1920,7 @@
       const dashboardModuleState = { active: 'overview' };
       const portfolioState = { payload: null, loading: false, requestSerial: 0 };
       const portfolioValidationState = { payload: null, loading: false, requestSerial: 0, page: 1, pageSize: 20, tradeFilters: { source: '', status: '', assetType: '', search: '' } };
-      const portfolioPnlCalendarState = { payload: null, loading: false, requestSerial: 0, view: 'daily', anchor: '', status: 'all' };
+      const portfolioPnlCalendarState = { payload: null, loading: false, requestSerial: 0, view: 'daily', anchor: '', status: 'all', algorithm: '' };
       const portfolioProfitRankingState = { payload: null, loading: false, requestSerial: 0, algorithm: '', assetType: '' };
       const industryVolumeRankingState = { payload: null, loading: false, requestSerial: 0, view: 'comparison' };
       const portfolioTradeState = { tradeId: '', requestSerial: 0 };
@@ -2954,9 +2959,22 @@
         portfolioPnlCalendarState.view = data.view || portfolioPnlCalendarState.view;
         portfolioPnlCalendarState.anchor = data.anchor_date || portfolioPnlCalendarState.anchor;
         portfolioPnlCalendarState.status = data.status || portfolioPnlCalendarState.status;
+        portfolioPnlCalendarState.algorithm = data.algorithm ?? data.filters?.algorithm ?? portfolioPnlCalendarState.algorithm;
         const selected = data.selected_period || {};
         const summary = selected.summary || {};
         const navigation = data.navigation || {};
+
+        const algorithmSelect = document.getElementById('portfolioPnlCalendarAlgorithm');
+        const algorithmOptions = Array.isArray(data.filter_options?.algorithms) ? data.filter_options.algorithms : [];
+        const algorithmOptionHtml = ['<option value="">全部算法</option>'].concat(algorithmOptions.map((item) => {
+          const key = String(item.algorithm_key || '');
+          if (!key) return '';
+          const label = String(item.algorithm_label || key);
+          const count = Number(item.trade_count || 0);
+          return `<option value="${escapeHtml(key)}">${escapeHtml(label)}${count ? `（${formatCount(count)}笔）` : ''}</option>`;
+        })).join('');
+        if (algorithmSelect && algorithmSelect.innerHTML !== algorithmOptionHtml) algorithmSelect.innerHTML = algorithmOptionHtml;
+        if (algorithmSelect) algorithmSelect.value = portfolioPnlCalendarState.algorithm;
 
         document.querySelectorAll('[data-pnl-calendar-view]').forEach((button) => {
           const active = button.dataset.pnlCalendarView === portfolioPnlCalendarState.view;
@@ -2974,10 +2992,11 @@
 
         document.getElementById('portfolioPnlCalendarStats').innerHTML = [
           { label: '当前时期', value: selected.label || '-' },
-          { label: `合计组合盈亏（${data.status_label || '全部'}）`, value: formatPct(summary.total_contribution_pct, 2, true), className: valueClass(summary.total_contribution_pct) },
+          { label: `合计组合盈亏（${data.algorithm_label || '全部算法'} · ${data.status_label || '全部'}）`, value: formatPct(summary.total_contribution_pct, 2, true), className: valueClass(summary.total_contribution_pct) },
           { label: '已实现盈亏', value: formatPct(summary.realized_contribution_pct, 2, true), className: valueClass(summary.realized_contribution_pct) },
           { label: '当前持仓浮盈亏', value: formatPct(summary.unrealized_contribution_pct, 2, true), className: valueClass(summary.unrealized_contribution_pct) },
           { label: '已卖出 / 持仓中', value: `${formatCount(summary.completed_count || 0)} / ${formatCount(summary.open_count || 0)} 笔` },
+          { label: '期内持仓标的 / 持仓交易日', value: `${formatCount(summary.holding_count || 0)} 只 / ${formatCount(summary.holding_day_count || 0)} 个` },
           { label: '平均单笔收益率', value: formatPct(summary.average_trade_return_pct, 2, true), className: valueClass(summary.average_trade_return_pct) },
         ].map((item) => `<div class="stat"><div class="stat-label">${escapeHtml(item.label)}</div><div class="stat-value small ${escapeHtml(item.className || '')}">${escapeHtml(item.value)}</div></div>`).join('');
 
@@ -2996,12 +3015,12 @@
           const rangeText = portfolioPnlCalendarState.view === 'daily'
             ? ''
             : `<span class="pnl-calendar-meta">${escapeHtml(period.start_date || '')} 至 ${escapeHtml(period.end_date || '')}</span>`;
-          const detailText = Number(periodSummary.trade_count || 0) > 0 ? '查看详情' : '无交易';
+          const detailText = Number(periodSummary.holding_count || 0) > 0 ? '查看详情' : '无持仓';
           return `<button type="button" class="pnl-calendar-cell${pnlClass}${selectedClass}${outsideClass}" data-pnl-period-anchor="${escapeHtml(period.start_date || '')}" aria-label="查看${escapeHtml(period.label || '')}明细">
             <span class="pnl-calendar-cell-head"><span class="pnl-calendar-cell-label">${escapeHtml(period.short_label || period.label || '-')}</span>${period.is_today ? '<span class="pnl-calendar-today">今天</span>' : ''}</span>
             ${rangeText}
             <span class="pnl-calendar-return ${escapeHtml(valueClass(pnl))}">${escapeHtml(formatPct(pnl, 2, true))}</span>
-            <span class="pnl-calendar-meta">${formatCount(periodSummary.trade_count || 0)} 笔 · 已卖 ${formatCount(periodSummary.completed_count || 0)} · 持仓 ${formatCount(periodSummary.open_count || 0)}</span>
+            <span class="pnl-calendar-meta">持仓 ${formatCount(periodSummary.holding_count || 0)} · 当期卖出 ${formatCount(periodSummary.exit_count || 0)} · 持仓日 ${formatCount(periodSummary.holding_day_count || 0)}</span>
             <span class="pnl-calendar-detail-link">${detailText}</span>
           </button>`;
         }).join('') : '<div class="pnl-calendar-empty">当前视图暂无可显示时期。</div>';
@@ -3018,12 +3037,14 @@
 
         const details = data.details || [];
         document.getElementById('portfolioPnlCalendarDetailsTitle').textContent = `${selected.label || '当前时期'}交易明细`;
-        document.getElementById('portfolioPnlCalendarDetailsStatus').textContent = `当前筛选：${data.status_label || '全部'}，显示 ${formatCount(details.length)} 笔。点击股票名称可继续查看 K 线成交详情。`;
+        document.getElementById('portfolioPnlCalendarDetailsStatus').textContent = `当前筛选：${data.algorithm_label || '全部算法'} · ${data.status_label || '全部'}，显示 ${formatCount(details.length)} 个持仓标的。点击股票名称可继续查看 K 线成交详情。`;
         renderTable(document.getElementById('portfolioPnlCalendarDetails'), details, [
           { key: 'symbol', label: '股票 / ETF', className: 'nowrap code', render: (value, row) => `<button type="button" class="trade-detail-link" data-pnl-trade-id="${escapeHtml(row.trade_id)}">${escapeHtml(`${value || '-'} ${row.name || ''}`.trim())}</button>` },
-          { key: 'status_label', label: '状态', className: 'nowrap' },
+          { key: 'period_start_date', label: '日历日期 / 持仓交易日', className: 'nowrap', format: (value, row) => row.period_start_date === row.period_end_date ? `${row.period_start_date || '-'} / 1日` : `${row.period_start_date || '-'} 至 ${row.period_end_date || '-'} / ${formatCount(row.period_holding_days || 0)}日` },
+          { key: 'status_label', label: '期末状态', className: 'nowrap' },
           { key: 'return_pct', label: '盈利率', format: (value, row) => `${row.return_label || '收益率'} ${formatPct(value, 2, true)}`, className: (row) => `nowrap ${valueClass(row.return_pct)}` },
           { key: 'portfolio_contribution_pct', label: '组合盈亏贡献', format: (value) => formatPct(value, 2, true), className: (row) => `nowrap ${valueClass(row.portfolio_contribution_pct)}` },
+          { key: 'event_price', label: '当日 / 期末价格', className: 'nowrap', format: (value, row) => value ? `¥${formatNumber(value, 3)} / ${row.period_end_date || row.event_date || '-'}` : '-' },
           { key: 'actual_entry_date', label: '买入价格 / 时间', className: 'nowrap', format: (value, row) => value ? `¥${formatNumber(row.actual_entry_price, 3)} / ${value}` : '-' },
           { key: 'actual_exit_date', label: '卖出价格 / 时间', className: 'nowrap', format: (value, row) => value ? `¥${formatNumber(row.actual_exit_price, 3)} / ${value}` : '尚未卖出' },
           { key: 'mark_date', label: '当前价格 / 标记时间', className: 'nowrap', format: (value, row) => row.status === 'open' && value ? `¥${formatNumber(row.mark_price, 3)} / ${value}` : '-' },
@@ -3032,14 +3053,15 @@
         ]);
 
         const method = data.methodology || {};
-        document.getElementById('portfolioPnlCalendarMethodology').textContent = `${method.realized || ''} ${method.unrealized || ''} ${method.contribution || ''} ${method.time_precision || ''} ${method.amount || ''}`.trim();
-        document.getElementById('portfolioPnlCalendarStatus').textContent = `行情截至 ${data.data_through || '暂无'} · 最近模拟成交更新 ${data.updated_at || '暂无'} · 当前为${data.view_label || ''}视图。`;
+        document.getElementById('portfolioPnlCalendarMethodology').textContent = `${method.algorithm || ''} ${method.realized || ''} ${method.unrealized || ''} ${method.contribution || ''} ${method.time_precision || ''} ${method.amount || ''}`.trim();
+        document.getElementById('portfolioPnlCalendarStatus').textContent = `行情截至 ${data.data_through || '暂无'} · 最近模拟成交更新 ${data.updated_at || '暂无'} · 当前为${data.algorithm_label || '全部算法'}的${data.view_label || ''}视图。`;
       }
 
       async function loadPortfolioPnlCalendar(options = {}) {
         if (options.view !== undefined) portfolioPnlCalendarState.view = options.view || 'daily';
         if (options.anchor !== undefined) portfolioPnlCalendarState.anchor = options.anchor || '';
         if (options.status !== undefined) portfolioPnlCalendarState.status = options.status || 'all';
+        if (options.algorithm !== undefined) portfolioPnlCalendarState.algorithm = options.algorithm || '';
         const serial = ++portfolioPnlCalendarState.requestSerial;
         portfolioPnlCalendarState.loading = true;
         document.getElementById('portfolioPnlCalendarStatus').textContent = '正在按当前周期汇总模拟成交盈亏。';
@@ -3049,6 +3071,7 @@
             view: portfolioPnlCalendarState.view,
             anchor: portfolioPnlCalendarState.anchor,
             status: portfolioPnlCalendarState.status,
+            algorithm: portfolioPnlCalendarState.algorithm,
           });
           const data = await api(`/api/portfolio-validation/pnl-calendar?${query.toString()}`);
           if (serial === portfolioPnlCalendarState.requestSerial) renderPortfolioPnlCalendar(data);
@@ -5744,6 +5767,9 @@
       document.getElementById('portfolioPnlCalendarViewTabs').addEventListener('click', (event) => {
         const button = event.target.closest('button[data-pnl-calendar-view]');
         if (button) loadPortfolioPnlCalendar({ view: button.dataset.pnlCalendarView }).catch((error) => failOperation('切换盈亏日历周期', error));
+      });
+      document.getElementById('portfolioPnlCalendarAlgorithm').addEventListener('change', (event) => {
+        loadPortfolioPnlCalendar({ algorithm: event.target.value || '' }).catch((error) => failOperation('筛选盈亏日历算法', error));
       });
       document.getElementById('portfolioPnlCalendarStatusTabs').addEventListener('click', (event) => {
         const button = event.target.closest('button[data-pnl-calendar-status]');

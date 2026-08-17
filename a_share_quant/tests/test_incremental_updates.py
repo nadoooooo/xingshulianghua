@@ -14,6 +14,7 @@ from src.incremental_update import (
 )
 from src.multi_timeframe_strategy import refresh_fundamental_cache
 from src.quant_app import QuantApp
+from src.symbols import is_beijing_stock
 
 
 def _write_json(path, payload):
@@ -212,6 +213,64 @@ def test_six_digit_list_code_matches_exchange_suffixed_cache(tmp_path):
     plan = plan_history_updates(cache, "stock", [symbol], target, requested)
     assert plan["planned_requests"] == 0
     assert plan["skipped_current"] == 1
+
+
+def test_beijing_symbols_are_excluded_from_stock_updates_but_not_etfs():
+    assert is_beijing_stock("920045")
+    assert is_beijing_stock("430047")
+    assert is_beijing_stock("830799")
+    assert is_beijing_stock("920045.BJ")
+    assert not is_beijing_stock("600000")
+    assert not is_beijing_stock("300750")
+
+    frame = pd.DataFrame([
+        {"code": "920045", "enabled": True},
+        {"code": "600000", "enabled": True},
+    ])
+    assert update_all_data._enabled_symbols(frame, "stock") == ["600000.SH"]
+    assert update_all_data._enabled_symbols(frame, "etf") == ["920045.SH", "600000.SH"]
+
+
+def test_external_stock_universe_is_filtered_before_planning(tmp_path):
+    target = dt.date(2026, 8, 14)
+    now = dt.datetime(2026, 8, 16, 17, 0)
+    app = _minimal_quant_app(tmp_path, None, target=target, now=now)
+    result = update_all_data.run_incremental_history_and_aux(
+        include_aux=False,
+        target_trade_date=target,
+        now=now,
+        universes={"stock": ["920045.SH", "600000.SH"], "etf": []},
+        app=app,
+    )
+    assert result["universes"]["stock"] == ["600000.SH"]
+    assert all("920045" not in item for item in result["plans"]["stock"]["selected_symbols"])
+
+
+def test_etf_history_uses_qfq_tencent_fallback_after_eastmoney_failure(tmp_path):
+    target = dt.date(2026, 8, 14)
+    now = dt.datetime(2026, 8, 16, 17, 0)
+
+    class FallbackAk:
+        def __init__(self):
+            self.calls = []
+
+        def fund_etf_hist_em(self, **kwargs):
+            self.calls.append(("em", kwargs))
+            raise RuntimeError("push2his connection failed")
+
+        def stock_zh_a_hist_tx(self, **kwargs):
+            self.calls.append(("tx", kwargs))
+            return _history_frame(target, close=2.5)
+
+    ak = FallbackAk()
+    app = _minimal_quant_app(tmp_path, ak, target=target, now=now)
+    history = app._get_etf_hist("510050.SH")
+    assert not history.empty
+    assert [name for name, _ in ak.calls] == ["em", "tx"]
+    assert ak.calls[-1][1]["symbol"] == "sh510050"
+    assert ak.calls[-1][1]["adjust"] == "qfq"
+    meta = app._read_history_coverage("etf", "510050.SH")
+    assert meta["source"] == "AkShare.stock_zh_a_hist_tx"
 
 
 def test_one_hundred_symbols_only_request_two_lagging_histories(tmp_path):

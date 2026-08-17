@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -43,9 +44,13 @@ from src.multi_timeframe_strategy import (
     stock_entry_mask,
     valuation_map,
 )
+
+
 from src.portfolio_engine import ensure_portfolio_schema
+from src.symbols import filter_non_beijing_stocks, is_beijing_stock
 
 
+RECOMMENDATION_DB_WRITE_LOCK = threading.Lock()
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORM_NAME = "星枢量化"
 DEFAULT_REPORT_TITLE = f"{PLATFORM_NAME}信号报告"
@@ -1121,7 +1126,7 @@ class QuantApp:
 
     def _ensure_recommendation_tables(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.db_path) as conn:
+        with RECOMMENDATION_DB_WRITE_LOCK, sqlite3.connect(self.db_path) as conn:
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS recommendation_runs (
                     run_id TEXT PRIMARY KEY,
@@ -1491,7 +1496,7 @@ class QuantApp:
                         challenger_meta_probability, challenger_uncertainty, challenger_confidence,
                         int(would_trade), None, "pending", created_at, None,
                     ))
-        with sqlite3.connect(self.db_path) as conn:
+        with RECOMMENDATION_DB_WRITE_LOCK, sqlite3.connect(self.db_path) as conn:
             conn.execute("DELETE FROM recommendation_items WHERE run_id = ?", (run_id,))
             conn.execute("""
                 INSERT OR REPLACE INTO recommendation_runs (
@@ -1910,6 +1915,10 @@ class QuantApp:
         memory_key = self._history_memory_key(asset_type, cache_key, requested_start)
         cached_history = self._standardize_hist(self._read_cache(category, cache_key, allow_stale=True))
 
+        # 北交所旧缓存允许继续留在本地，但不再联网写入、更新或参与后续信号。
+        if asset_type == "stock" and is_beijing_stock(symbol):
+            return self._remember_history(asset_type, cache_key, requested_start, cached_history)
+
         # 页面、报告、扫描、回测和训练只能读本地历史。缺文件时也不在这里偷偷联网。
         if not self._remote_refresh_allowed():
             return self._remember_history(asset_type, cache_key, requested_start, cached_history)
@@ -1958,7 +1967,7 @@ class QuantApp:
         if asset_type == "etf":
             funcs = [
                 ("fund_etf_hist_em", {"symbol": code, "period": "daily", "start_date": start, "end_date": end, "adjust": "qfq"}),
-                ("fund_etf_hist_em", {"symbol": code, "period": "daily", "start_date": start, "end_date": end, "adjust": ""}),
+                ("stock_zh_a_hist_tx", {"symbol": _ak_market_code(symbol), "start_date": start, "end_date": end, "adjust": "qfq"}),
             ]
         else:
             funcs = [
@@ -2104,7 +2113,7 @@ class QuantApp:
                     "price": spot[price_col].map(_to_float) if price_col else np.nan,
                 })
                 out["is_st"] = out["name"].str.contains("ST", case=False, na=False) | out["name"].str.contains("退", na=False)
-                return out.drop_duplicates("symbol")
+                return filter_non_beijing_stocks(out.drop_duplicates("symbol"))
         if not local_universe.empty:
             return local_universe
         candidates = []
@@ -2133,7 +2142,7 @@ class QuantApp:
         out["float_market_cap"] = np.nan
         out["amount"] = np.nan
         out["price"] = np.nan
-        return out.drop_duplicates("symbol")
+        return filter_non_beijing_stocks(out.drop_duplicates("symbol"))
 
     def _stock_list_universe(self) -> pd.DataFrame:
         list_path = _configured_pool_path(
@@ -2164,7 +2173,7 @@ class QuantApp:
                 out["amount"] = df.get("amount", pd.Series(np.nan, index=df.index)).map(_to_float)
                 out["price"] = df.get("price", pd.Series(np.nan, index=df.index)).map(_to_float)
                 out["is_st"] = out["name"].str.contains("ST", case=False, na=False) | out["name"].str.contains("退", na=False)
-                return out.drop_duplicates("symbol")
+                return filter_non_beijing_stocks(out.drop_duplicates("symbol"))
 
         # 只为兼容历史配置保留内嵌种子池兜底；当前正式入口是 stock_pool_file。
         seed = self.data_cfg.get("stock_seed_universe", [])
@@ -2181,13 +2190,14 @@ class QuantApp:
         out["amount"] = np.nan
         out["price"] = np.nan
         out["is_st"] = False
-        return out.drop_duplicates("symbol")
+        return filter_non_beijing_stocks(out.drop_duplicates("symbol"))
 
     def _filter_universe(self, df: pd.DataFrame) -> pd.DataFrame:
         cfg = self.data_cfg
         if df.empty:
             return df
         out = df.copy()
+        out = filter_non_beijing_stocks(out)
         for keyword in cfg.get("exclude_name_keywords", ["ST", "*ST", "退"]):
             out = out[~out["name"].str.contains(str(keyword).replace("*", "\\*"), case=False, na=False, regex=True)]
         if "is_st" in out.columns:
@@ -4821,14 +4831,23 @@ class QuantApp:
             if period == "daily" and not cycle_run and not multi_timeframe_run:
                 self._save_snapshot(market, signals, aux, scope_key)
         base_signals = sorted(signals, key=lambda x: x.score, reverse=True)
-        # 保持三参数调用兼容，便于旧脚本和测试继续替换该方法；市场状态通过
-        # 本次运行上下文传入，方法本身仍允许显式传入 market。
-        self._recommendation_market_context = market
-        algorithm_key, algorithm_profile, selected_signals = self._apply_recommendation_algorithm(
-            base_signals,
-            period,
-            algorithm,
-        )
+        apply_algorithm = self._apply_recommendation_algorithm
+        if getattr(apply_algorithm, "__func__", None) is QuantApp._apply_recommendation_algorithm:
+            # 批量报告会按算法并行，显式传入本次市场状态，避免共享实例上的上下文串线。
+            algorithm_key, algorithm_profile, selected_signals = apply_algorithm(
+                base_signals,
+                period,
+                algorithm,
+                market=market,
+            )
+        else:
+            # 保持旧脚本和测试替换三参数方法时的兼容性。
+            self._recommendation_market_context = market
+            algorithm_key, algorithm_profile, selected_signals = apply_algorithm(
+                base_signals,
+                period,
+                algorithm,
+            )
         run_id = f"{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{algorithm_key}-{uuid.uuid4().hex[:8]}"
         text = self._build_summary(
             selected_signals,
