@@ -13,7 +13,7 @@ import pytest
 from scripts import dashboard_server
 from scripts import update_all_data as update_all_data_script
 from scripts.migrate_platform_brand import migrate_platform_brand
-from scripts.update_universe_lists import MIN_ETF_SCALE, MIN_STOCK_MARKET_CAP, finalize_stock_pool, preserve_manual_rows, update_etfs, update_stocks
+from scripts.update_universe_lists import MIN_ETF_SCALE, MIN_STOCK_MARKET_CAP, classify_etf, finalize_stock_pool, preserve_manual_rows, update_etfs, update_stocks
 from src.symbols import is_beijing_stock
 from src.backtest_engine import (
     DEFAULT_BACKTEST_CONFIG,
@@ -61,6 +61,7 @@ from src.portfolio_engine import (
     build_executable_portfolio,
     delete_portfolio_holding,
     list_portfolio_holdings,
+    set_portfolio_manual_selection,
     upsert_portfolio_holding,
 )
 from src.portfolio_validation import (
@@ -197,6 +198,20 @@ def test_scheduled_report_periods_split_midday_and_after_close():
     assert dashboard_server._scheduled_report_periods("scheduled@12:30/startup-catchup", "2026-08-17@12:30") == ("daily",)
     assert dashboard_server._scheduled_report_periods("scheduled@15:40", "2026-08-17@15:40") == dashboard_server.REPORT_PERIODS
     assert dashboard_server._scheduled_report_periods("manual", "") == dashboard_server.REPORT_PERIODS
+
+
+def test_midday_schedule_defers_only_that_days_window_end_exit():
+    as_of = dt.date(2026, 8, 17)
+    assert dashboard_server._scheduled_window_end_defer_date(
+        "scheduled@12:00", "2026-08-17@12:00", as_of
+    ) == as_of
+    assert dashboard_server._scheduled_window_end_defer_date(
+        "scheduled@12:30/startup-catchup", "2026-08-17@12:30", as_of
+    ) == as_of
+    assert dashboard_server._scheduled_window_end_defer_date(
+        "scheduled@15:40", "2026-08-17@15:40", as_of
+    ) is None
+    assert dashboard_server._scheduled_window_end_defer_date("manual", "", as_of) is None
 
 
 def test_startup_catchup_selects_only_the_latest_due_batch():
@@ -465,6 +480,7 @@ def test_multi_timeframe_stock_period_filters_and_trade_parameters():
     assert stock_config["minimum_composite_score"] == {"daily": 69.5, "weekly": 69.5, "monthly": 70.0}
     assert stock_config["profit_target_pct"] == {"daily": 0.03, "weekly": 0.05, "monthly": 0.03}
     assert stock_config["stop_loss_pct_by_period"] == {"daily": 0.05, "weekly": 0.07, "monthly": 0.07}
+    assert stock_config["daily_target_size"] == 15
 
 
 def test_multi_timeframe_stock_filter_does_not_backfill_lower_ranked_names():
@@ -483,6 +499,57 @@ def test_multi_timeframe_stock_filter_does_not_backfill_lower_ranked_names():
 
     held = QuantApp._ranked_stock_targets(frame, "weekly", config, held={"600001.SH"})
     assert held["symbol"].tolist() == ["600001.SH", "600002.SH"]
+
+
+def test_multi_timeframe_daily_filters_full_pool_before_setup_and_limit():
+    app = QuantApp()
+    config = multi_timeframe_config({})
+    rows = []
+    for index in range(1, 19):
+        rows.append({
+            "symbol": f"600{index:03d}.SH",
+            "name": f"候选{index}",
+            "industry": "测试行业",
+            "trade_date": "2026-08-17",
+            "trend_qualified": True,
+            "composite_score": 100.0 - index,
+            "ret5": 0.0,
+            "ret60": 0.20,
+            "ret120": 0.05 if index <= 2 else 0.35,
+            "r2_60": 0.70,
+            "close": 100.0,
+            "atr14": 2.0,
+            "ma20": 99.0,
+            "ma60": 95.0,
+            "ma120": 90.0,
+            "touch_ma20": True,
+            "breakout20": False,
+            "volume_ratio20": 1.0,
+            "ma20_atr": 0.5,
+            "limit_blocked": False,
+            "quality_score": 80.0,
+            "momentum_score": 80.0,
+            "low_risk_score": 80.0,
+            "value_score": 80.0,
+            "fundamental_available": False,
+            "prior_high20": 105.0,
+            "volatility60": 0.02,
+            "daily_volume": 1_000_000,
+            "daily_amount": 100_000_000,
+            "turnover_rate": 1.0,
+        })
+
+    signals = app._multi_timeframe_stock_signals(
+        "daily",
+        {"config": config, "stock_ranked": pd.DataFrame(rows)},
+        {"stock_position": 1.0},
+        held_symbols=set(),
+    )
+
+    assert len(signals) == 15
+    assert signals[0].symbol == "600003.SH"
+    assert signals[-1].symbol == "600017.SH"
+    assert all("回调企稳" in signal.signal_type for signal in signals)
 
 
 def test_multi_timeframe_etf_period_entry_qualifications():
@@ -1256,6 +1323,66 @@ def test_run_all_reports_button_and_batch_generation(monkeypatch):
     assert events[-1]["action"] == "complete"
 
 
+def test_generate_all_reports_retries_transient_generation_and_sync_errors(monkeypatch):
+    monkeypatch.setattr(dashboard_server, "algorithm_catalog_payload", lambda root=None: {
+        "ok": True,
+        "algorithms": [{
+            "key": "balanced",
+            "label": "综合平衡",
+            "period_availability": {
+                "daily": {"enabled": True},
+                "weekly": {"enabled": False, "reason": "测试不运行"},
+                "monthly": {"enabled": False, "reason": "测试不运行"},
+            },
+        }],
+    })
+    events = []
+    monkeypatch.setattr(
+        dashboard_server,
+        "record_task_event",
+        lambda payload, db_path=None: events.append(payload) or {"ok": True},
+    )
+    calls = {"run": 0, "sync": 0}
+
+    class FlakyApp:
+        data_cfg = {
+            "report_generation_retries": 2,
+            "report_sync_retries": 2,
+            "report_retry_delay_seconds": 0,
+        }
+
+        def prepare_report_batch(self, jobs):
+            return {"requested": len(jobs), "loaded": len(jobs)}
+
+        def run(self, period, scope="all", algorithm=None):
+            calls["run"] += 1
+            if calls["run"] == 1:
+                raise OSError("temporary report write failure")
+            return dashboard_server.ROOT / "data" / "reports" / period / f"{scope}_{algorithm}.md"
+
+    def flaky_sync(*_args, **_kwargs):
+        calls["sync"] += 1
+        if calls["sync"] == 1:
+            raise PermissionError("temporary file lock")
+        return {"ok": True}
+
+    monkeypatch.setattr(dashboard_server, "QuantApp", FlakyApp)
+    monkeypatch.setattr(dashboard_server, "sync_report_files", flaky_sync)
+
+    result = dashboard_server.generate_all_reports(
+        task_id="batch-retry-test",
+        periods=("daily",),
+    )
+
+    assert result["ok"] is True
+    assert result["generated"] == 1
+    assert result["failed"] == 0
+    assert result["reports"][0]["attempts"] == 2
+    assert calls == {"run": 2, "sync": 2}
+    assert any("第1次失败" in str(event.get("current_step") or "") for event in events)
+    assert events[-1]["action"] == "complete"
+
+
 def test_scheduler_skips_manual_only_extra_trees_reports(monkeypatch):
     availability = {
         "daily": {"enabled": False, "reason": "日报不可用"},
@@ -1434,6 +1561,29 @@ def test_task_history_paginates_and_deletes_finished_rows(tmp_path):
     assert after["total"] == 24
 
 
+def test_task_history_recovers_stale_heartbeat_and_can_delete_all(tmp_path):
+    db_path = tmp_path / "tasks.sqlite"
+    dashboard_server.record_task_event({
+        "action": "begin", "task_id": "stale-task", "label": "失联任务", "category": "general",
+    }, db_path)
+    old = (dt.datetime.now() - dt.timedelta(hours=3)).isoformat(timespec="seconds")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE system_task_runs SET last_event_at=? WHERE task_id='stale-task'", (old,))
+    payload = dashboard_server.task_history_payload(db_path=db_path)
+    row = payload["runs"][0]
+    assert row["status"] == "failed"
+    assert "心跳" in row["error"]
+    result = dashboard_server.delete_task_history(db_path=db_path, delete_all=True)
+    assert result["deleted"] == 1
+    assert dashboard_server.task_history_payload(db_path=db_path)["total"] == 0
+
+
+def test_etf_classification_covers_common_unclassified_themes():
+    assert classify_etf("券商ETF")[:2] == ("行业", "金融")
+    assert classify_etf("电网设备ETF")[:2] == ("行业", "公用事业")
+    assert classify_etf("纳斯达克ETF")[:2] == ("跨境", "海外")
+
+
 def test_freshness_flags_stale_quotes_reports_and_models(tmp_path):
     config_dir = tmp_path / "configs"
     config_dir.mkdir(parents=True)
@@ -1508,7 +1658,7 @@ def test_dashboard_contains_today_brief_freshness_and_permanent_task_history():
     for element_id in [
         "todayBriefPanel", "todayBriefHeadline", "todayActionCards", "freshnessGrid",
         "taskHistoryPanel", "taskHistorySummary", "taskHistoryTable", "taskHistoryRefreshBtn",
-        "taskHistoryDeleteBtn", "taskHistoryPager",
+        "taskHistoryDeleteBtn", "taskHistoryDeleteAllBtn", "taskHistoryPager",
     ]:
         assert f'id="{element_id}"' in html
     assert "/api/task-history/event" in html
@@ -2509,6 +2659,9 @@ def test_latest_report_only_returns_requested_scope(tmp_path, monkeypatch):
 def test_recommendation_algorithms_rerank_and_filter_signals():
     app = QuantApp()
     app.ml_predictions_enabled = False
+    _, balanced_profile = app._algorithm_profile("balanced")
+    assert balanced_profile["period_overrides"]["daily"]["min_base_score"] == 90
+    assert balanced_profile["period_overrides"]["weekly"]["min_base_score"] == 90
     signals = [
         SignalRow(
             symbol="600001.SH",
@@ -2516,7 +2669,7 @@ def test_recommendation_algorithms_rerank_and_filter_signals():
             asset_type="stock",
             strategy_name="daily_trigger",
             signal_type="buy_watch",
-            score=80,
+            score=95,
             entry_price=10,
             invalid_price=9.5,
             stop_loss=9,
@@ -2551,6 +2704,22 @@ def test_recommendation_algorithms_rerank_and_filter_signals():
             reason="test",
             risk_note="test",
             predicted_sell_price=11,
+        ),
+        SignalRow(
+            symbol="600003.SH",
+            name="低于基础分底线",
+            asset_type="stock",
+            strategy_name="daily_trigger",
+            signal_type="buy_watch",
+            score=89,
+            entry_price=10,
+            invalid_price=9.5,
+            stop_loss=9,
+            take_profit_rule="test",
+            max_position_pct=0.1,
+            reason="test",
+            risk_note="test",
+            predicted_sell_price=12,
         ),
     ]
 
@@ -3080,6 +3249,60 @@ def test_backtest_evaluates_target_stop_conflict_open_and_not_filled():
         cfg,
     )
     assert not_filled_result["outcome_status"] == "not_filled"
+
+
+def test_midday_defers_window_end_but_keeps_stop_and_target_exits_active():
+    cfg = _zero_cost_backtest_config()
+    item = _backtest_item(sell_end="2026-07-03")
+    ordinary_history = _backtest_history([
+        ("2026-07-01", 10.0, 10.4, 9.8, 10.2),
+        ("2026-07-03", 10.2, 10.7, 9.7, 10.5),
+    ])
+
+    deferred = evaluate_recommendation(
+        item,
+        ordinary_history,
+        dt.date(2026, 7, 3),
+        cfg,
+        defer_window_end_date=dt.date(2026, 7, 3),
+    )
+    assert deferred["outcome_status"] == "open"
+    assert deferred["exit_reason"] is None
+    assert deferred["mark_date"] == "2026-07-03"
+    assert deferred["unrealized_return_pct"] == 5.0
+
+    after_close = evaluate_recommendation(
+        item,
+        ordinary_history,
+        dt.date(2026, 7, 3),
+        cfg,
+    )
+    assert after_close["outcome_status"] == "evaluated"
+    assert after_close["exit_reason"] == "window_end"
+    assert after_close["exit_price"] == 10.5
+
+    stopped = evaluate_recommendation(
+        item,
+        _backtest_history([
+            ("2026-07-01", 10.0, 10.4, 9.8, 10.2),
+            ("2026-07-03", 10.2, 10.7, 8.8, 9.4),
+        ]),
+        dt.date(2026, 7, 3),
+        cfg,
+        defer_window_end_date=dt.date(2026, 7, 3),
+    )
+    assert stopped["outcome_status"] == "evaluated"
+    assert stopped["exit_reason"] == "stop_loss"
+
+    targeted = evaluate_recommendation(
+        _backtest_item(predicted_sell_price=10.6, sell_end="2026-07-03"),
+        ordinary_history,
+        dt.date(2026, 7, 3),
+        cfg,
+        defer_window_end_date=dt.date(2026, 7, 3),
+    )
+    assert targeted["outcome_status"] == "evaluated"
+    assert targeted["exit_reason"] == "predicted_sell"
 
 
 def test_cycle_top_warning_backtest_scores_avoided_loss_instead_of_buying():
@@ -3708,6 +3931,7 @@ def test_multi_timeframe_zero_market_cap_uses_existing_risk_allocation_for_arbit
     assert payload["zero_cap_stock_override"] is True
     assert {row["symbol"] for row in payload["selected_items"]} == {"600001.SH", "600002.SH"}
     assert all(0 < row["target_weight_pct"] <= 0.12 for row in payload["selected_items"])
+    assert all(row["market_reason"] == "市场总仓位为0" for row in payload["source_reports"])
 
 
 def test_multi_timeframe_zero_market_cap_stays_empty_without_arbitrated_stock(tmp_path):
@@ -3742,6 +3966,11 @@ def test_multi_timeframe_zero_market_cap_stays_empty_without_arbitrated_stock(tm
             [row], [row], report_path,
         )
 
+    set_portfolio_manual_selection(db_path, {
+        "as_of_date": "2026-08-03", "scope": "all",
+        "algorithm": "multi_timeframe_rotation", "symbol": "600001.SH", "enabled": True,
+    })
+
     payload = build_executable_portfolio(
         root, db_path, "all", "multi_timeframe_rotation", dt.date(2026, 8, 3),
     )
@@ -3749,19 +3978,170 @@ def test_multi_timeframe_zero_market_cap_stays_empty_without_arbitrated_stock(tm
     assert payload["zero_cap_stock_override"] is False
     assert payload["selected_items"] == []
     assert payload["target_total_weight_pct"] == 0.0
+    assert payload["manual_selection_symbols"] == []
+
+
+def test_multi_timeframe_restores_stock_cap_when_defensive_total_cap_is_nonzero(tmp_path):
+    root = tmp_path / "project"
+    db_path = root / "data" / "quant_data.sqlite"
+    (root / "lists").mkdir(parents=True)
+    pd.DataFrame([
+        {"code": "002653", "name": "海思科", "industry": "医药", "enabled": True},
+    ]).to_csv(root / "lists" / "stocks.csv", index=False)
+    (root / "configs").mkdir(parents=True)
+    app = QuantApp()
+    app.root = root
+    app.db_path = db_path
+    app.today = dt.date(2026, 8, 17)
+    app._ensure_recommendation_tables()
+    _, profile = app._algorithm_profile("multi_timeframe_rotation")
+    signal = SignalRow(
+        symbol="002653.SZ", name="海思科", asset_type="stock",
+        strategy_name="mtf_stock_daily_setup", signal_type="个股今日可买",
+        score=95, base_score=95, entry_price=31.0, invalid_price=29.8,
+        stop_loss=29.5, take_profit_rule="分批止盈", max_position_pct=0.0,
+        reason="测试裁决", risk_note="跌破止损退出", predicted_sell_price=34.0,
+    )
+    for period in ["daily", "monthly"]:
+        report_path = root / "data" / "reports" / period / f"{period}.md"
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text("# 测试", encoding="utf-8")
+        app._record_recommendation_run(
+            f"defensive-cap-{period}", period, "all", "multi_timeframe_rotation", profile,
+            {"regime": "防守", "position": 1.0, "reason": "100%防守仓位，个股仓位为0"},
+            [signal], [signal], report_path,
+        )
+
+    payload = build_executable_portfolio(
+        root, db_path, "all", "multi_timeframe_rotation", dt.date(2026, 8, 17),
+    )
+
+    assert payload["total_position_cap_pct"] == 1.0
+    assert payload["zero_cap_stock_override"] is True
+    assert payload["zero_total_cap_stock_override"] is False
+    assert [row["symbol"] for row in payload["selected_items"]] == ["002653.SZ"]
+    assert 0 < payload["selected_items"][0]["target_weight_pct"] <= 0.12
+
+
+def test_multi_timeframe_manual_selection_prioritizes_eligible_stock(tmp_path):
+    root = tmp_path / "project"
+    db_path = root / "data" / "quant_data.sqlite"
+    (root / "lists").mkdir(parents=True)
+    pd.DataFrame([
+        {"code": "600001", "name": "自动优先股", "industry": "电子", "enabled": True},
+        {"code": "600002", "name": "人工选择股", "industry": "医药", "enabled": True},
+    ]).to_csv(root / "lists" / "stocks.csv", index=False)
+    (root / "configs").mkdir(parents=True)
+    app = QuantApp()
+    app.root = root
+    app.db_path = db_path
+    app.today = dt.date(2026, 8, 17)
+    app._ensure_recommendation_tables()
+    _, profile = app._algorithm_profile("multi_timeframe_rotation")
+
+    def signal(symbol, name, target):
+        return SignalRow(
+            symbol=symbol, name=name, asset_type="stock",
+            strategy_name="mtf_stock_daily_setup", signal_type="个股今日可买",
+            score=95, base_score=95, entry_price=10, invalid_price=9.5,
+            stop_loss=9.4, take_profit_rule="分批止盈", max_position_pct=0.12,
+            reason="测试裁决", risk_note="跌破止损退出", predicted_sell_price=target,
+        )
+
+    rows = [
+        signal("600001.SH", "自动优先股", 13.0),
+        signal("600002.SH", "人工选择股", 11.0),
+    ]
+    for period in ["daily", "weekly", "monthly"]:
+        report_path = root / "data" / "reports" / period / f"{period}.md"
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text("# 测试", encoding="utf-8")
+        app._record_recommendation_run(
+            f"manual-priority-{period}", period, "all", "multi_timeframe_rotation", profile,
+            {"regime": "震荡", "position": 0.1, "reason": "测试总仓位"},
+            rows, rows, report_path,
+        )
+
+    automatic = build_executable_portfolio(
+        root, db_path, "all", "multi_timeframe_rotation", dt.date(2026, 8, 17),
+    )
+    assert [row["symbol"] for row in automatic["selected_items"]] == ["600001.SH"]
+
+    set_portfolio_manual_selection(db_path, {
+        "as_of_date": "2026-08-17", "scope": "all",
+        "algorithm": "multi_timeframe_rotation", "symbol": "600002.SH", "enabled": True,
+    })
+    manual = build_executable_portfolio(
+        root, db_path, "all", "multi_timeframe_rotation", dt.date(2026, 8, 17),
+    )
+
+    assert manual["manual_selection_symbols"] == ["600002.SH"]
+    assert [row["symbol"] for row in manual["selected_items"]] == ["600002.SH"]
+    assert manual["selected_items"][0]["manual_selection_enabled"] is True
+    assert manual["selected_items"][0]["selection_reason"].startswith("人工确认买入；")
+    assert automatic["decision_id"] != manual["decision_id"]
+
+
+def test_multi_timeframe_manual_selection_does_not_bypass_missing_stop(tmp_path):
+    root = tmp_path / "project"
+    db_path = root / "data" / "quant_data.sqlite"
+    (root / "lists").mkdir(parents=True)
+    pd.DataFrame([
+        {"code": "600001", "name": "无止损标的", "industry": "电子", "enabled": True},
+    ]).to_csv(root / "lists" / "stocks.csv", index=False)
+    (root / "configs").mkdir(parents=True)
+    app = QuantApp()
+    app.root = root
+    app.db_path = db_path
+    app.today = dt.date(2026, 8, 17)
+    app._ensure_recommendation_tables()
+    _, profile = app._algorithm_profile("multi_timeframe_rotation")
+    signal = SignalRow(
+        symbol="600001.SH", name="无止损标的", asset_type="stock",
+        strategy_name="mtf_stock_daily_setup", signal_type="个股今日可买",
+        score=95, base_score=95, entry_price=10, invalid_price=0,
+        stop_loss=0, take_profit_rule="分批止盈", max_position_pct=0.12,
+        reason="测试裁决", risk_note="暂无止损", predicted_sell_price=12,
+    )
+    for period in ["daily", "monthly"]:
+        report_path = root / "data" / "reports" / period / f"{period}.md"
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text("# 测试", encoding="utf-8")
+        app._record_recommendation_run(
+            f"manual-no-stop-{period}", period, "all", "multi_timeframe_rotation", profile,
+            {"regime": "震荡", "position": 0.3, "reason": "测试总仓位"},
+            [signal], [signal], report_path,
+        )
+    set_portfolio_manual_selection(db_path, {
+        "as_of_date": "2026-08-17", "scope": "all",
+        "algorithm": "multi_timeframe_rotation", "symbol": "600001.SH", "enabled": True,
+    })
+
+    payload = build_executable_portfolio(
+        root, db_path, "all", "multi_timeframe_rotation", dt.date(2026, 8, 17),
+    )
+    row = next(item for item in payload["all_signals"] if item["symbol"] == "600001.SH")
+    assert payload["selected_items"] == []
+    assert row["manual_selection_enabled"] is True
+    assert row["arbitration_status"] == "风险不可验证"
+    assert "人工选择仍需通过核心风控" in row["arbitration_reason"]
 
 
 def test_executable_portfolio_frontend_has_no_trade_holdings_and_arbitration_views():
     html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
     for element_id in [
         "executablePortfolioPanel", "portfolioDecision", "portfolioSelectedTable",
-        "portfolioSignalsTable", "holdingForm", "holdingActionsTable",
+        "portfolioSignalsTable", "portfolioMarketPositionReason", "holdingForm", "holdingActionsTable",
     ]:
         assert f'id="{element_id}"' in html
     assert "/api/executable-portfolio" in html
+    assert "/api/executable-portfolio/manual-selection" in html
     assert "/api/portfolio-holdings/save" in html
     assert "不交易" in html
     assert "日报定执行点" in html
+    assert "市场总仓位判断为 0 的具体原因" in html
+    assert "选择买入" in html
+    assert "人工操作" in html
 
 
 def test_portfolio_validation_uses_100_trade_gate_and_tail_metrics(tmp_path):

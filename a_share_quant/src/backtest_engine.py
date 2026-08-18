@@ -356,7 +356,14 @@ def _evaluate_cycle_top_warning(item: dict, history: pd.DataFrame, as_of_date: d
     return result
 
 
-def evaluate_recommendation(item: dict, history: pd.DataFrame, as_of_date: dt.date, cfg: dict) -> dict:
+def evaluate_recommendation(
+    item: dict,
+    history: pd.DataFrame,
+    as_of_date: dt.date,
+    cfg: dict,
+    *,
+    defer_window_end_date: dt.date | None = None,
+) -> dict:
     if (
         str(item.get("cycle_signal") or "").lower() == "top"
         or str(item.get("trade_action") or "").lower() in {"reduce", "sell"}
@@ -437,7 +444,12 @@ def evaluate_recommendation(item: dict, history: pd.DataFrame, as_of_date: dt.da
             exit_date, exit_price, exit_reason = trade_date, protective_level, protective_reason
         elif target_hit:
             exit_date, exit_price, exit_reason = trade_date, target_exit, "predicted_sell"
-        elif trade_date >= sell_end and np.isfinite(close) and close > 0:
+        elif (
+            trade_date >= sell_end
+            and trade_date != defer_window_end_date
+            and np.isfinite(close)
+            and close > 0
+        ):
             exit_date, exit_price, exit_reason = trade_date, close, "window_end"
 
         if exit_date is not None:

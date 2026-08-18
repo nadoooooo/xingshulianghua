@@ -571,7 +571,10 @@ def write_history_audit(app: QuantApp, universes: dict[str, list[str]]) -> dict:
         pool_symbols = list(dict.fromkeys(str(symbol) for symbol in symbols))
         meta_dir = app.cache_dir / "history_meta" / asset_type
         recorded_symbols = [path.stem for path in meta_dir.glob("*.json")] if meta_dir.exists() else []
-        extra_local_symbols = sorted(set(recorded_symbols) - set(pool_symbols))
+        extra_local_symbols = sorted(
+            symbol for symbol in (set(recorded_symbols) - set(pool_symbols))
+            if asset_type != "stock" or not is_beijing_stock(symbol)
+        )
         audit_symbols = pool_symbols + extra_local_symbols
         rows = []
         for symbol in audit_symbols:
@@ -811,6 +814,14 @@ def run_incremental_history_and_aux(
     }
 
     requested_start = quant_app._history_start_day()
+    # 实时名单在午间可能已包含当天首日上市的 N 股，而历史目标
+    # 仍是上一个已收盘交易日。先修复这类标的的检查状态，避免旧版
+    # 留下的 KeyError 进入冷却后继续让整个更新任务失败。
+    quant_app._mark_pre_target_new_listings_checked(
+        selected_universes.get("stock", []),
+        target_trade_date,
+        requested_start,
+    )
     cooldown = max(0, int(quant_app.data_cfg.get("history_retry_cooldown_minutes", 30)))
     plans = {
         asset_type: plan_history_updates(
@@ -1054,12 +1065,14 @@ def write_update_summary(
     fundamentals: dict | None = None,
     ok: bool = True,
     errors: list[str] | None = None,
+    warnings: list[str] | None = None,
 ) -> dict:
     snapshot_payload = snapshots if snapshots is not None else (list_refresh or {})
     payload = {
         "generated_at": pd.Timestamp.now().isoformat(timespec="seconds"),
         "ok": bool(ok),
         "errors": list(errors or []),
+        "warnings": list(warnings or []),
         "target_trade_date": str(target_trade_date or ""),
         # list_refresh 保留给旧页面/旧测试；新页面读取 snapshots。
         "list_refresh": list_refresh or snapshot_payload,
@@ -1184,6 +1197,7 @@ def run_incremental_data_update(ak, *, now: dt.datetime | None = None) -> dict:
     db_counts = sync_database(changed_symbols, universes, changed_tables=changed_tables)
 
     errors: list[str] = []
+    warnings: list[str] = []
     if calendar_summary.get("status") in {"failed", "skipped_retry_cooldown"}:
         errors.append(f"交易日历检查失败：{calendar_summary.get('error') or '未知错误'}")
     for asset_type, item in snapshot_summary.items():
@@ -1203,9 +1217,13 @@ def run_incremental_data_update(ak, *, now: dt.datetime | None = None) -> dict:
             errors.append(f"{asset_type} 历史起始范围尚未完整确认 {checked_incomplete} 个")
     auxiliary = incremental.get("auxiliary") or {}
     if int(auxiliary.get("failed") or 0):
-        errors.append(f"辅助数据更新失败 {int(auxiliary.get('failed') or 0)} 项")
+        warnings.append(
+            f"辅助数据更新失败 {int(auxiliary.get('failed') or 0)} 项，已沿用本地缓存继续执行"
+        )
     if int(auxiliary.get("retry_cooldown") or 0):
-        errors.append(f"辅助数据仍在失败冷却期 {int(auxiliary.get('retry_cooldown') or 0)} 项")
+        warnings.append(
+            f"辅助数据仍在失败冷却期 {int(auxiliary.get('retry_cooldown') or 0)} 项，已沿用本地缓存继续执行"
+        )
     fundamentals = incremental.get("fundamentals") or {}
     fundamental_errors = list(fundamentals.get("errors") or [])
     if fundamental_errors:
@@ -1229,10 +1247,12 @@ def run_incremental_data_update(ak, *, now: dt.datetime | None = None) -> dict:
         fundamentals=incremental.get("fundamentals") or {},
         ok=ok,
         errors=errors,
+        warnings=warnings,
     )
     return {
         "ok": ok,
         "errors": errors,
+        "warnings": warnings,
         "target_trade_date": target_trade_date.isoformat(),
         "calendar": calendar_summary,
         "snapshots": snapshot_summary,
@@ -1264,6 +1284,8 @@ if __name__ == "__main__":
         )
     for table, count in result["database_counts"].items():
         print(f"db_{table}_rows={count}")
+    for warning in result.get("warnings") or []:
+        print(f"incremental_update_warning={warning}")
     if result["errors"]:
         for error in result["errors"]:
             print(f"incremental_update_error={error}")

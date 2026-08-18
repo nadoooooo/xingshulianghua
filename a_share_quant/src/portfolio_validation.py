@@ -563,8 +563,10 @@ def update_portfolio_validation(
     root: Path,
     db_path: Path,
     as_of_date: dt.date | None = None,
+    *,
+    defer_window_end_date: dt.date | None = None,
 ) -> dict:
-    """用已入库的真实日线更新所有模拟委托。"""
+    """用真实日线更新模拟委托；可推迟指定日期的卖出窗口到期退出。"""
     cfg = load_backtest_config(root)
     as_of = as_of_date or dt.date.today()
     now = dt.datetime.now().isoformat(timespec="microseconds")
@@ -587,7 +589,13 @@ def update_portfolio_validation(
             key = (str(trade.get("asset_type") or "stock"), str(trade.get("symbol") or ""))
             if key not in history_cache:
                 history_cache[key] = _load_validation_history(conn, root, *key, as_of)
-            result = evaluate_recommendation(_trade_evaluation_row(trade), history_cache[key], as_of, cfg)
+            result = evaluate_recommendation(
+                _trade_evaluation_row(trade),
+                history_cache[key],
+                as_of,
+                cfg,
+                defer_window_end_date=defer_window_end_date,
+            )
             status = str(result.get("outcome_status") or "pending")
             unfilled_reason = ""
             if status == "not_filled":
@@ -658,6 +666,9 @@ def update_portfolio_validation(
         "changed_trades": changed,
         "newly_completed": newly_completed,
         "data_through": data_through,
+        "deferred_window_end_date": (
+            defer_window_end_date.isoformat() if defer_window_end_date else None
+        ),
     }
 
 

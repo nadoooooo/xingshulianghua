@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import yaml
 import pandas as pd
 
-from scripts.update_universe_lists import classify_etf, classify_stock, write_markdown
+from scripts.update_universe_lists import classify_etf, classify_stock, load_cached_stock_industries, write_markdown
 from src.backtest_engine import (
     OUTCOME_LABELS,
     backtest_analysis_payload,
@@ -66,6 +66,7 @@ from src.portfolio_engine import (
     delete_portfolio_holding,
     ensure_portfolio_schema,
     list_portfolio_holdings,
+    set_portfolio_manual_selection,
     upsert_portfolio_holding,
 )
 from src.portfolio_validation import (
@@ -796,6 +797,7 @@ def load_stock_list() -> list[dict]:
     path = _configured_pool_path(ROOT, cfg, "stock_pool_file", "lists/stocks.csv")
     if path.exists():
         df = pd.read_csv(path, dtype={"code": str})
+        cached_industries = load_cached_stock_industries(ROOT)
         df = filter_non_beijing_stocks(df)
         if "enabled" in df.columns:
             df = df[df["enabled"].map(enabled_value)]
@@ -805,12 +807,19 @@ def load_stock_list() -> list[dict]:
         rows = []
         for _, row in df.iterrows():
             manual_added = manual_added_value(row.get("manual_added", False))
+            code = str(row.get("code", "")).zfill(6)
+            industry = str(row.get("industry", "") or "").strip()
+            if industry in {"", "未分类", "nan", "None"}:
+                industry = cached_industries.get(code, "") or classify_stock(str(row.get("name", "")))[0]
+            category = str(row.get("category", "") or "").strip()
+            if category in {"", "未分类", "nan", "None"}:
+                category = classify_stock(str(row.get("name", "")))[1]
             rows.append({
-                "code": str(row.get("code", "")).zfill(6),
+                "code": code,
                 "name": row.get("name", ""),
                 "market_cap_text": money_text(row.get("market_cap")),
-                "industry": row.get("industry", ""),
-                "category": row.get("category", ""),
+                "industry": industry,
+                "category": category,
                 "note": row.get("note", ""),
                 "manual_added": manual_added,
                 "source_label": "前端手动加入" if manual_added else "自动基础池",
@@ -835,12 +844,20 @@ def load_etf_list() -> list[dict]:
         rows = []
         for _, row in df.iterrows():
             manual_added = manual_added_value(row.get("manual_added", False))
+            etf_type = str(row.get("type", "") or "").strip()
+            category = str(row.get("category", "") or "").strip()
+            tracking = str(row.get("tracking", "") or "").strip()
+            if etf_type in {"", "未分类", "nan", "None"} or category in {"", "其他", "未分类", "nan", "None"}:
+                fallback_type, fallback_category, fallback_tracking = classify_etf(str(row.get("name", "")))
+                etf_type = etf_type if etf_type not in {"", "未分类", "nan", "None"} else fallback_type
+                category = category if category not in {"", "其他", "未分类", "nan", "None"} else fallback_category
+                tracking = tracking or fallback_tracking
             rows.append({
                 "code": str(row.get("code", "")).zfill(6),
                 "name": row.get("name", ""),
-                "type": row.get("type", ""),
-                "category": row.get("category", ""),
-                "tracking": row.get("tracking", ""),
+                "type": etf_type,
+                "category": category,
+                "tracking": tracking,
                 "note": row.get("note", ""),
                 "manual_added": manual_added,
                 "source_label": "前端手动加入" if manual_added else "自动基础池",
@@ -2356,12 +2373,37 @@ def generate_all_reports(
             if str(period or "").strip().lower() in REPORT_PERIODS
         )
     )
-    jobs, skipped = all_report_jobs(
-        ROOT,
-        scopes,
-        source=source,
-        periods=selected_periods,
-    )
+    try:
+        jobs, skipped = all_report_jobs(
+            ROOT,
+            scopes,
+            source=source,
+            periods=selected_periods,
+        )
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        record_task_event({
+            "action": "failed",
+            "task_id": history_task_id,
+            "label": COMMAND_LABELS["run_all_reports"],
+            "category": "report",
+            "source": source,
+            "detail": f"报告任务准备失败：{error}",
+            "failure_step": "读取报告算法目录",
+            "error": error,
+        })
+        return {
+            "ok": False,
+            "output": f"报告任务准备失败：{error}",
+            "task_id": history_task_id,
+            "generated": 0,
+            "failed": 1,
+            "skipped": 0,
+            "reports": [],
+            "failures": [{"algorithm": "report_catalog", "error": error}],
+            "skipped_items": [],
+            "periods": list(selected_periods),
+        }
     if not REPORT_BATCH_LOCK.acquire(blocking=False):
         return {
             "ok": False,
@@ -2374,23 +2416,23 @@ def generate_all_reports(
     started = dt.datetime.now()
     started_clock = time.perf_counter()
     period_text = "、".join(REPORT_PERIOD_LABELS[period] for period in selected_periods) or "无"
-    record_task_event({
-        "action": "begin",
-        "task_id": history_task_id,
-        "label": COMMAND_LABELS["run_all_reports"],
-        "category": "report",
-        "source": source,
-        "detail": (
-            f"{detail_prefix}；报告范围：{period_text}；准备生成 {len(jobs)} 份全部范围报告，"
-            f"跳过 {len(skipped)} 个不可用算法周期；沪深/创业板/科创板请按需手动生成。"
-            if detail_prefix
-            else f"报告范围：{period_text}；准备生成 {len(jobs)} 份全部范围报告，跳过 {len(skipped)} 个不可用算法周期；沪深/创业板/科创板请按需手动生成。"
-        ),
-        "current_step": "准备算法、周期和市场范围",
-    })
     generated: list[dict] = []
     failures: list[dict] = []
     try:
+        record_task_event({
+            "action": "begin",
+            "task_id": history_task_id,
+            "label": COMMAND_LABELS["run_all_reports"],
+            "category": "report",
+            "source": source,
+            "detail": (
+                f"{detail_prefix}；报告范围：{period_text}；准备生成 {len(jobs)} 份全部范围报告，"
+                f"跳过 {len(skipped)} 个不可用算法周期；沪深/创业板/科创板请按需手动生成。"
+                if detail_prefix
+                else f"报告范围：{period_text}；准备生成 {len(jobs)} 份全部范围报告，跳过 {len(skipped)} 个不可用算法周期；沪深/创业板/科创板请按需手动生成。"
+            ),
+            "current_step": "准备算法、周期和市场范围",
+        })
         app = QuantApp()
         preparation = None
         preparation_seconds = 0.0
@@ -2419,6 +2461,16 @@ def generate_all_reports(
 
         def run_algorithm_jobs(group: list[tuple[int, dict]]) -> list[tuple[int, dict, bool]]:
             group_results: list[tuple[int, dict, bool]] = []
+            try:
+                configured_retries = int(getattr(app, "data_cfg", {}).get("report_generation_retries", 2))
+            except (TypeError, ValueError):
+                configured_retries = 2
+            try:
+                retry_delay = float(getattr(app, "data_cfg", {}).get("report_retry_delay_seconds", 2))
+            except (TypeError, ValueError):
+                retry_delay = 2.0
+            max_attempts = max(1, min(5, configured_retries + 1))
+            retry_delay = max(0.0, min(30.0, retry_delay))
             for index, job in group:
                 step = (
                     f"{index}/{total} {job['algorithm_label']} · {job['period_label']} · "
@@ -2432,8 +2484,31 @@ def generate_all_reports(
                     "current_step": f"并行生成：{step}",
                 })
                 job_started = time.perf_counter()
+                path = None
+                last_error = ""
+                attempts = 0
+                for attempt in range(1, max_attempts + 1):
+                    attempts = attempt
+                    try:
+                        path = app.run(job["period"], scope=job["scope"], algorithm=job["algorithm"])
+                        last_error = ""
+                        break
+                    except Exception as exc:
+                        last_error = f"{type(exc).__name__}: {exc}"
+                        if attempt < max_attempts:
+                            record_task_event({
+                                "action": "step",
+                                "task_id": history_task_id,
+                                "label": COMMAND_LABELS["run_all_reports"],
+                                "category": "report",
+                                "current_step": f"{step} 第{attempt}次失败，{retry_delay:.1f}秒后重试",
+                                "error": last_error,
+                            })
+                            if retry_delay:
+                                time.sleep(retry_delay)
                 try:
-                    path = app.run(job["period"], scope=job["scope"], algorithm=job["algorithm"])
+                    if last_error:
+                        raise RuntimeError(last_error)
                     try:
                         relative_path = Path(path).relative_to(ROOT).as_posix()
                     except ValueError:
@@ -2442,13 +2517,15 @@ def generate_all_reports(
                         **job,
                         "path": relative_path,
                         "duration_seconds": round(time.perf_counter() - job_started, 3),
+                        "attempts": attempts,
                     }
                     group_results.append((index, item, True))
                 except Exception as exc:
                     item = {
                         **job,
-                        "error": f"{type(exc).__name__}: {exc}",
+                        "error": last_error or f"{type(exc).__name__}: {exc}",
                         "duration_seconds": round(time.perf_counter() - job_started, 3),
+                        "attempts": attempts,
                     }
                     group_results.append((index, item, False))
             return group_results
@@ -2461,7 +2538,28 @@ def generate_all_reports(
         for _index, item, succeeded in sorted(completed_results, key=lambda row: row[0]):
             (generated if succeeded else failures).append(item)
         try:
-            sync_report_files()
+            try:
+                sync_retries = int(getattr(app, "data_cfg", {}).get("report_sync_retries", 2))
+            except (TypeError, ValueError):
+                sync_retries = 2
+            try:
+                sync_delay = float(getattr(app, "data_cfg", {}).get("report_retry_delay_seconds", 2))
+            except (TypeError, ValueError):
+                sync_delay = 2.0
+            sync_attempts = max(1, min(4, sync_retries + 1))
+            sync_error = ""
+            for attempt in range(1, sync_attempts + 1):
+                try:
+                    sync_report_files()
+                    sync_error = ""
+                    break
+                except Exception as exc:
+                    sync_error = f"{type(exc).__name__}: {exc}"
+                    if attempt < sync_attempts:
+                        if sync_delay:
+                            time.sleep(max(0.0, min(30.0, sync_delay)))
+            if sync_error:
+                raise RuntimeError(sync_error)
         except Exception as exc:
             failures.append({
                 "algorithm": "report_sync",
@@ -2471,6 +2569,7 @@ def generate_all_reports(
                 "scope": "",
                 "scope_label": "",
                 "error": f"{type(exc).__name__}: {exc}",
+                "attempts": locals().get("sync_attempts", 1),
             })
         duration_seconds = round(time.perf_counter() - started_clock, 3)
         duration_ms = int(duration_seconds * 1000)
@@ -2521,6 +2620,37 @@ def generate_all_reports(
                 "preparation_seconds": preparation_seconds,
                 "total_seconds": duration_seconds,
             },
+        }
+    except Exception as exc:
+        duration_seconds = round(time.perf_counter() - started_clock, 3)
+        error = f"{type(exc).__name__}: {exc}"
+        detail = (
+            f"报告批处理在准备或调度阶段异常中止：{error}；"
+            f"已生成 {len(generated)} 份，已发现 {len(failures)} 项失败。"
+        )
+        record_task_event({
+            "action": "failed",
+            "task_id": history_task_id,
+            "label": COMMAND_LABELS["run_all_reports"],
+            "category": "report",
+            "source": source,
+            "detail": detail,
+            "duration_ms": int(duration_seconds * 1000),
+            "failure_step": "报告批处理调度",
+            "error": error,
+        })
+        return {
+            "ok": False,
+            "output": detail,
+            "task_id": history_task_id,
+            "generated": len(generated),
+            "failed": len(failures) + 1,
+            "skipped": len(skipped),
+            "reports": generated,
+            "failures": [*failures, {"algorithm": "report_batch", "error": error}],
+            "skipped_items": skipped,
+            "periods": list(selected_periods),
+            "timing": {"workers": 0, "preparation_seconds": 0.0, "total_seconds": duration_seconds},
         }
     finally:
         REPORT_BATCH_LOCK.release()
@@ -4552,6 +4682,20 @@ def _data_update_config(root: Path | None = None) -> dict:
     }
 
 
+TASK_STALE_HOURS = {
+    "general": 2,
+    "report": 6,
+    "data": 6,
+    "portfolio": 4,
+    "training": 24,
+    "backtest": 24,
+}
+
+
+def task_stale_hours(category: str) -> int:
+    return int(TASK_STALE_HOURS.get(str(category or "general").strip().lower(), TASK_STALE_HOURS["general"]))
+
+
 def ensure_task_history_schema(db_path: Path | None = None) -> None:
     selected_db = db_path or DB_PATH
     selected_db.parent.mkdir(parents=True, exist_ok=True)
@@ -4570,13 +4714,18 @@ def ensure_task_history_schema(db_path: Path | None = None) -> None:
                 detail TEXT,
                 current_step TEXT,
                 failure_step TEXT,
-                error TEXT
+                error TEXT,
+                last_event_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_system_task_runs_recent
                 ON system_task_runs(started_at DESC, task_id DESC);
             CREATE INDEX IF NOT EXISTS idx_system_task_runs_status
                 ON system_task_runs(status, started_at DESC);
         """)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(system_task_runs)").fetchall()}
+        if "last_event_at" not in columns:
+            conn.execute("ALTER TABLE system_task_runs ADD COLUMN last_event_at TEXT")
+        conn.execute("UPDATE system_task_runs SET last_event_at = COALESCE(NULLIF(last_event_at, ''), started_at)")
 
 
 def _task_text(value, limit: int = 12000) -> str:
@@ -4610,30 +4759,31 @@ def record_task_event(payload: dict | None, db_path: Path | None = None) -> dict
             conn.execute("""
                 INSERT INTO system_task_runs (
                     task_id, label, category, source, status, requested_at,
-                    started_at, detail, current_step
-                ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?)
+                    started_at, detail, current_step, last_event_at
+                ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     label=excluded.label,
                     category=excluded.category,
                     source=excluded.source,
                     status='running',
                     detail=CASE WHEN excluded.detail != '' THEN excluded.detail ELSE system_task_runs.detail END,
-                    current_step=CASE WHEN excluded.current_step != '' THEN excluded.current_step ELSE system_task_runs.current_step END
-            """, (task_id, label, category, source, started_at, started_at, detail, current_step))
+                    current_step=CASE WHEN excluded.current_step != '' THEN excluded.current_step ELSE system_task_runs.current_step END,
+                    last_event_at=excluded.last_event_at
+            """, (task_id, label, category, source, started_at, started_at, detail, current_step, now_text))
         elif action == "step":
             if existing is None:
                 conn.execute("""
                     INSERT INTO system_task_runs (
                         task_id, label, category, source, status, requested_at,
-                        started_at, detail, current_step
-                    ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?)
-                """, (task_id, label, category, source, now_text, now_text, detail, current_step))
+                        started_at, detail, current_step, last_event_at
+                    ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)
+                """, (task_id, label, category, source, now_text, now_text, detail, current_step, now_text))
             else:
                 conn.execute("""
                     UPDATE system_task_runs
-                    SET current_step = ?, detail = CASE WHEN ? != '' THEN ? ELSE detail END
+                    SET current_step = ?, detail = CASE WHEN ? != '' THEN ? ELSE detail END, last_event_at = ?
                     WHERE task_id = ?
-                """, (current_step, detail, detail, task_id))
+                """, (current_step, detail, detail, now_text, task_id))
         else:
             status = "complete" if action == "complete" else "failed"
             if existing is None:
@@ -4659,7 +4809,8 @@ def record_task_event(payload: dict | None, db_path: Path | None = None) -> dict
                 INSERT INTO system_task_runs (
                     task_id, label, category, source, status, requested_at, started_at,
                     completed_at, duration_ms, detail, current_step, failure_step, error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    , last_event_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     label=excluded.label,
                     category=excluded.category,
@@ -4670,10 +4821,11 @@ def record_task_event(payload: dict | None, db_path: Path | None = None) -> dict
                     detail=CASE WHEN excluded.detail != '' THEN excluded.detail ELSE system_task_runs.detail END,
                     current_step=CASE WHEN excluded.current_step != '' THEN excluded.current_step ELSE system_task_runs.current_step END,
                     failure_step=excluded.failure_step,
-                    error=excluded.error
+                    error=excluded.error,
+                    last_event_at=excluded.last_event_at
             """, (
                 task_id, label, category, source, status, started_text, started_text,
-                now_text, duration_ms, detail, current_step or previous_step, failure_step, error,
+                now_text, duration_ms, detail, current_step or previous_step, failure_step, error, now_text,
             ))
     return {"ok": True, "task_id": task_id, "status": "running" if action in {"begin", "step"} else action}
 
@@ -4689,20 +4841,38 @@ def task_history_payload(
     selected_page_size = max(1, min(int(page_size or limit or 100), 500))
     selected_page = max(1, int(page or 1))
     offset = (selected_page - 1) * selected_page_size
-    stale_before = (dt.datetime.now() - dt.timedelta(hours=24)).isoformat(timespec="seconds")
     now_text = dt.datetime.now().isoformat(timespec="seconds")
     with TASK_HISTORY_LOCK, sqlite3.connect(selected_db, timeout=30) as conn:
         conn.row_factory = sqlite3.Row
-        conn.execute("""
+        for category, hours in TASK_STALE_HOURS.items():
+            stale_before = (dt.datetime.now() - dt.timedelta(hours=hours)).isoformat(timespec="seconds")
+            reason = f"任务超过{hours}小时未收到心跳，可能因服务中断或页面关闭而失联"
+            conn.execute("""
+                UPDATE system_task_runs
+                SET status='failed', completed_at=?,
+                    duration_ms=CAST(MAX(0, (JULIANDAY(?) - JULIANDAY(started_at)) * 86400000) AS INTEGER),
+                    failure_step=COALESCE(NULLIF(current_step, ''), '任务执行中'),
+                    error=?, last_event_at=?
+                WHERE status='running' AND LOWER(COALESCE(category, 'general'))=?
+                  AND COALESCE(NULLIF(last_event_at, ''), started_at) < ?
+            """, (now_text, now_text, reason, now_text, category, stale_before))
+        # 未在上面列出的历史类别按通用任务处理。
+        stale_before = (dt.datetime.now() - dt.timedelta(hours=TASK_STALE_HOURS["general"])).isoformat(timespec="seconds")
+        reason = f"任务超过{TASK_STALE_HOURS['general']}小时未收到心跳，可能因服务中断或页面关闭而失联"
+        placeholders = ",".join("?" for _ in TASK_STALE_HOURS)
+        conn.execute(f"""
             UPDATE system_task_runs
-            SET status='failed', completed_at=?, failure_step='任务超过24小时未结束，可能因服务中断或页面关闭而失联',
-                error='任务状态失联'
-            WHERE status='running' AND started_at < ?
-        """, (now_text, stale_before))
+            SET status='failed', completed_at=?,
+                duration_ms=CAST(MAX(0, (JULIANDAY(?) - JULIANDAY(started_at)) * 86400000) AS INTEGER),
+                failure_step=COALESCE(NULLIF(current_step, ''), '任务执行中'),
+                error=?, last_event_at=?
+            WHERE status='running' AND LOWER(COALESCE(category, 'general')) NOT IN ({placeholders})
+              AND COALESCE(NULLIF(last_event_at, ''), started_at) < ?
+        """, (now_text, now_text, reason, now_text, *TASK_STALE_HOURS.keys(), stale_before))
         total = int(conn.execute("SELECT COUNT(*) FROM system_task_runs").fetchone()[0])
         rows = [dict(row) for row in conn.execute("""
             SELECT task_id, label, category, source, status, requested_at, started_at,
-                   completed_at, duration_ms, detail, current_step, failure_step, error
+                   completed_at, duration_ms, detail, current_step, failure_step, error, last_event_at
             FROM system_task_runs
             ORDER BY started_at DESC, task_id DESC
             LIMIT ? OFFSET ?
@@ -4724,9 +4894,23 @@ def task_history_payload(
     }
 
 
-def delete_task_history(task_ids: list[str], db_path: Path | None = None) -> dict:
+def delete_task_history(
+    task_ids: list[str] | None = None,
+    db_path: Path | None = None,
+    delete_all: bool = False,
+) -> dict:
     selected_db = db_path or DB_PATH
     ensure_task_history_schema(selected_db)
+    if delete_all:
+        with TASK_HISTORY_LOCK, sqlite3.connect(selected_db, timeout=30) as conn:
+            cursor = conn.execute("DELETE FROM system_task_runs")
+            deleted = int(cursor.rowcount or 0)
+        return {
+            "ok": True,
+            "deleted": deleted,
+            "skipped_running": 0,
+            "message": f"已删除全部 {deleted} 条任务历史",
+        }
     safe_ids = []
     for value in task_ids or []:
         task_id = _task_text(value, 160)
@@ -4995,6 +5179,7 @@ def refresh_portfolio_validation_after_reports(
     scope: str = "all",
     task_id: str = "",
     source: str = "scheduler",
+    defer_window_end_date: dt.date | None = None,
 ) -> dict:
     """报告落库后重算组合、登记模拟委托，再用最新行情更新成交结果。"""
     selected_root = Path(root or ROOT)
@@ -5057,10 +5242,17 @@ def refresh_portfolio_validation_after_reports(
         "task_id": history_task_id,
         "label": "更新今日组合与模拟成交",
         "category": "portfolio",
-        "current_step": "按最新日线更新计划买入、持仓、卖出和收益状态",
+        "current_step": (
+            "按最新日线更新计划买入、持仓、卖出和收益状态"
+            + ("（午间暂不执行卖出窗口到期退出）" if defer_window_end_date else "")
+        ),
     }, selected_db)
     try:
-        validation_update = update_portfolio_validation(selected_root, selected_db)
+        validation_update = update_portfolio_validation(
+            selected_root,
+            selected_db,
+            defer_window_end_date=defer_window_end_date,
+        )
     except Exception as exc:
         validation_error = f"{type(exc).__name__}: {exc}"
     after_count = _portfolio_simulated_trade_count(selected_db)
@@ -5074,6 +5266,8 @@ def refresh_portfolio_validation_after_reports(
             f"改变 {validation_update.get('changed_trades', 0)} 笔，新完成 {validation_update.get('newly_completed', 0)} 笔；"
             f"行情截至 {validation_update.get('data_through') or '暂无可用日线'}。"
         )
+        if defer_window_end_date:
+            output_lines.append("午间仅更新行情和持仓状态，卖出窗口到期将在15:40收盘批次处理。")
     if failures:
         output_lines.append("组合刷新失败：" + "；".join(
             f"{item['algorithm_label']} {item['error']}" for item in failures
@@ -5118,6 +5312,23 @@ def _scheduled_report_periods(trigger: str = "", schedule_key: str = "") -> tupl
     if scheduled_time.startswith("12:"):
         return ("daily",)
     return REPORT_PERIODS
+
+
+def _scheduled_window_end_defer_date(
+    trigger: str = "",
+    schedule_key: str = "",
+    as_of_date: dt.date | None = None,
+) -> dt.date | None:
+    """午间批次不使用当天临时日K触发卖出窗口到期，其他退出条件不受影响。"""
+    scheduled_time = ""
+    match = re.search(r"scheduled@(\d{2}:\d{2})", str(trigger or ""))
+    if match:
+        scheduled_time = match.group(1)
+    elif "@" in str(schedule_key or ""):
+        scheduled_time = str(schedule_key).rsplit("@", 1)[-1]
+    if scheduled_time.startswith("12:"):
+        return as_of_date or dt.date.today()
+    return None
 
 
 def execute_data_update(
@@ -5222,6 +5433,10 @@ def execute_data_update(
         auto_reports = None
         portfolio_refresh = None
         if ok:
+            defer_window_end_date = _scheduled_window_end_defer_date(
+                trigger,
+                normalized_schedule_key or "",
+            )
             production_incremental_update = (
                 auto_generate_reports
                 and command == "update_all_data"
@@ -5260,12 +5475,17 @@ def execute_data_update(
                     report_result=auto_reports,
                     task_id=f"{history_task_id}:portfolio",
                     source="scheduler" if str(trigger).startswith("scheduled@") else "web",
+                    defer_window_end_date=defer_window_end_date,
                 )
                 validation_update = portfolio_refresh.get("validation_update")
                 validation_error = portfolio_refresh.get("validation_error") or None
             else:
                 try:
-                    validation_update = update_portfolio_validation(selected_root, selected_db)
+                    validation_update = update_portfolio_validation(
+                        selected_root,
+                        selected_db,
+                        defer_window_end_date=defer_window_end_date,
+                    )
                 except Exception as exc:
                     validation_error = f"{type(exc).__name__}: {exc}"
         completed_at = dt.datetime.now().isoformat(timespec="seconds")
@@ -6957,7 +7177,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/task-history/delete":
             try:
                 task_ids = payload.get("task_ids") if isinstance(payload, dict) else []
-                result = delete_task_history(task_ids if isinstance(task_ids, list) else [])
+                delete_all = bool(payload.get("delete_all")) if isinstance(payload, dict) else False
+                result = delete_task_history(
+                    task_ids if isinstance(task_ids, list) else [],
+                    delete_all=delete_all,
+                )
                 self.send_json(result, status=200 if result.get("ok") else int(result.get("status") or 500))
             except Exception as exc:
                 self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
@@ -7171,6 +7395,31 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
             return
 
+        if path == "/api/executable-portfolio/manual-selection":
+            try:
+                selection = set_portfolio_manual_selection(
+                    DB_PATH,
+                    payload if isinstance(payload, dict) else {},
+                )
+                portfolio = build_executable_portfolio(
+                    ROOT,
+                    DB_PATH,
+                    selection["scope"],
+                    selection["algorithm_key"],
+                    dt.date.fromisoformat(selection["as_of_date"]),
+                )
+                portfolio["manual_selection_message"] = (
+                    f"已人工选择 {selection['symbol']}，并按原有风险约束重新分配仓位"
+                    if selection["enabled"]
+                    else f"已取消 {selection['symbol']} 的人工选择"
+                )
+                self.send_json(portfolio)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
         if path == "/api/portfolio-holdings/delete":
             try:
                 deleted = delete_portfolio_holding(DB_PATH, str(payload.get("symbol") or ""))
@@ -7310,18 +7559,46 @@ class Handler(BaseHTTPRequestHandler):
             "category": "report" if command in REPORT_COMMANDS else "system",
             "current_step": "执行报告生成脚本" if command in REPORT_COMMANDS else "执行系统测试脚本",
         })
-        proc = subprocess.run(
-            cmd,
-            cwd=str(ROOT),
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=1800,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-        )
-        if proc.returncode == 0 and command in REPORT_COMMANDS:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(ROOT),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=1800,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+            return_code = int(proc.returncode)
+            output = str(proc.stdout or "")[-12000:]
+        except subprocess.TimeoutExpired as exc:
+            return_code = 124
+            output = str(exc.stdout or "")[-12000:]
+            output = f"{output}\n{task_label}运行超过30分钟，已终止并记录失败。".strip()
+        except Exception as exc:
+            return_code = 1
+            output = f"{task_label}启动失败：{type(exc).__name__}: {exc}"
+        report_sync_error = ""
+        if return_code == 0 and command in REPORT_COMMANDS:
             try:
-                sync_report_files()
+                try:
+                    raw_data_cfg = yaml.safe_load((ROOT / "configs" / "data.yaml").read_text(encoding="utf-8")) or {}
+                    sync_retries = int(raw_data_cfg.get("report_sync_retries", 2))
+                except Exception:
+                    sync_retries = 2
+                sync_attempts = max(1, min(4, sync_retries + 1))
+                sync_delay = 2.0
+                for attempt in range(1, sync_attempts + 1):
+                    try:
+                        sync_report_files()
+                        report_sync_error = ""
+                        break
+                    except Exception as exc:
+                        report_sync_error = f"{type(exc).__name__}: {exc}"
+                        if attempt < sync_attempts:
+                            time.sleep(sync_delay)
+                if report_sync_error:
+                    raise RuntimeError(report_sync_error)
                 portfolio_refresh = refresh_portfolio_validation_after_reports(
                     ROOT,
                     DB_PATH,
@@ -7338,9 +7615,11 @@ class Handler(BaseHTTPRequestHandler):
                     "selected_count": decision.get("selected_count", 0),
                 }
             except Exception as exc:
-                response_meta["portfolio_decision_error"] = f"{type(exc).__name__}: {exc}"
-        output = proc.stdout[-12000:]
-        ok = proc.returncode == 0
+                if report_sync_error:
+                    response_meta["report_sync_error"] = report_sync_error
+                else:
+                    response_meta["portfolio_decision_error"] = f"{type(exc).__name__}: {exc}"
+        ok = return_code == 0 and not report_sync_error
         record_task_event({
             "action": "complete" if ok else "failed", "task_id": task_id, "label": task_label,
             "category": "report" if command in REPORT_COMMANDS else "system",
@@ -7348,7 +7627,7 @@ class Handler(BaseHTTPRequestHandler):
             "failure_step": ("执行报告生成脚本" if command in REPORT_COMMANDS else "执行系统测试脚本") if not ok else "",
             "error": output[-4000:] if not ok else "",
         })
-        self.send_json({"ok": ok, "output": output, "task_id": task_id, **response_meta})
+        self.send_json({"ok": ok, "output": output, "task_id": task_id, "return_code": return_code, **response_meta})
 
     def log_message(self, format, *args):
         return

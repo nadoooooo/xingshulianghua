@@ -19,6 +19,11 @@ import yaml
 
 from src.backtest_engine import ensure_backtest_schema
 from src.cycle_engine import CYCLE_LABELS, CyclePredictor, ensure_cycle_schema
+from src.concentrated_fusion import (
+    ALGORITHM_KEY as CONCENTRATED_FUSION_ALGORITHM_KEY,
+    ENGINE_VERSION as CONCENTRATED_FUSION_ENGINE_VERSION,
+    select_concentrated_signals,
+)
 from src.incremental_update import (
     latest_frame_date,
     merge_incremental_frames,
@@ -51,6 +56,7 @@ from src.symbols import filter_non_beijing_stocks, is_beijing_stock
 
 
 RECOMMENDATION_DB_WRITE_LOCK = threading.Lock()
+STOCK_NAME_CACHE_LOCK = threading.Lock()
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORM_NAME = "星枢量化"
 DEFAULT_REPORT_TITLE = f"{PLATFORM_NAME}信号报告"
@@ -329,6 +335,26 @@ DEFAULT_RECOMMENDATION_ALGORITHMS = {
             "cycle_medium_top",
             "cycle_long_top",
         ],
+        "excluded_strategies": [],
+    },
+    CONCENTRATED_FUSION_ALGORITHM_KEY: {
+        "label": "单吊·趋势加速",
+        "version": "5.0",
+        "description": "独立筛选质量趋势股票，以趋势加速、严格首回和建设性回调三类买点执行，使用结构止损、2.0至2.2R目标、市场门控和相关性约束，最多持有2只股且允许空仓。",
+        "signal_engine": CONCENTRATED_FUSION_ENGINE_VERSION,
+        "concentrated_fusion": True,
+        "provisional_report_enabled": True,
+        "ml_enabled": False,
+        "automatic_report_update": True,
+        "production_gate": {
+            "required_periods": ["daily", "weekly", "monthly"],
+            "min_evaluated_count": 300,
+            "min_win_rate": 65.0,
+            "min_profit_factor": 1.5,
+            "min_avg_return_pct": 0.0,
+        },
+        "asset_weights": {"stock": 1.0, "etf": 0.0},
+        "strategy_weights": {},
         "excluded_strategies": [],
     },
     MULTI_TIMEFRAME_ALGORITHM_KEY: {
@@ -617,6 +643,7 @@ class QuantApp:
         self.last_run_id = ""
         self.today = dt.date.today()
         self._history_frame_cache: dict[tuple[str, str, str], pd.DataFrame] = {}
+        self._stock_history_name_cache: Optional[dict[str, str]] = None
         self._instrument_metrics_cache: dict[int, tuple[pd.DataFrame, Optional[dict]]] = {}
         self._period_signal_cache: dict[tuple[str, str, str], tuple[list[SignalRow], list[SignalRow]]] = {}
         self._report_market_cache: dict[tuple[str, str, str], dict] = {}
@@ -1335,7 +1362,8 @@ class QuantApp:
     ) -> None:
         self._ensure_recommendation_tables()
         config_hash, config_snapshot = self._config_snapshot()
-        date_window = _report_date_window(self.report_cfg, self.today, period)
+        window_period = "daily" if algorithm_key == CONCENTRATED_FUSION_ALGORITHM_KEY else period
+        date_window = _report_date_window(self.report_cfg, self.today, window_period)
         try:
             relative_report_path = report_path.relative_to(self.root).as_posix()
         except Exception:
@@ -1829,6 +1857,73 @@ class QuantApp:
     def _history_memory_key(self, asset_type: str, cache_key: str, target_day: dt.date) -> tuple[str, str, str]:
         return asset_type, cache_key, target_day.isoformat()
 
+    def _stock_history_name_map(self) -> dict[str, str]:
+        """读取当前正式股票名单中的代码和名称。
+
+        增量历史会并发处理大量标的，因此只在当前 ``QuantApp``
+        实例中加载一次，避免为每个新标的重复读取 CSV。
+        """
+        cached = getattr(self, "_stock_history_name_cache", None)
+        if isinstance(cached, dict):
+            return cached
+        with STOCK_NAME_CACHE_LOCK:
+            cached = getattr(self, "_stock_history_name_cache", None)
+            if isinstance(cached, dict):
+                return cached
+            universe = self._stock_list_universe()
+            if isinstance(universe, pd.DataFrame) and not universe.empty:
+                cached = {
+                    _normalize_code(str(row["symbol"])): str(row.get("name") or "").strip()
+                    for _, row in universe.iterrows()
+                }
+            else:
+                cached = {}
+            self._stock_history_name_cache = cached
+            return cached
+
+    def _is_first_day_listing_symbol(self, cache_key: str) -> bool:
+        """N 前缀是交易所对首日上市股票的当日标记。"""
+        name = self._stock_history_name_map().get(_normalize_code(cache_key), "")
+        return str(name).lstrip().upper().startswith("N")
+
+    def _mark_pre_target_new_listings_checked(
+        self,
+        symbols: list[str],
+        target_day: dt.date,
+        requested_start: dt.date,
+    ) -> list[str]:
+        """将目标交易日之后才首日上市的 N 股记为“已检查无历史”。
+
+        午间更新的历史目标是上一个已收盘交易日。若当天刚上市的
+        ``N`` 股已进入实时名单，它在该目标日本来就没有任何日线。
+        AkShare 的腾讯/新浪备用接口在这种情况下会抛出 ``IndexError`` 或
+        ``KeyError('date')``，不应被误判为数据更新失败。
+        """
+        current_day = self._data_update_clock().date()
+        if target_day > current_day:
+            return []
+        marked: list[str] = []
+        for raw_symbol in dict.fromkeys(str(value) for value in symbols if str(value).strip()):
+            cache_key = _normalize_code(raw_symbol)
+            if not self._is_first_day_listing_symbol(cache_key):
+                continue
+            history_path = self._cache_path("stock_hist", cache_key)
+            meta = self._read_history_coverage("stock", cache_key)
+            if history_path.exists() or parse_date_value(meta.get("latest_available")) is not None:
+                continue
+            # 当日刚上市的 N 股在目标日通常还没有可用完整日线，先记为已检查无历史。
+            # 下一交易日名称不再带 N 时，计划器会重新尝试获取首个真实交易日。
+            self._record_history_attempt(
+                "stock",
+                cache_key,
+                target_day,
+                requested_start,
+                0,
+                checked=True,
+            )
+            marked.append(cache_key)
+        return marked
+
     def _remember_history(
         self,
         asset_type: str,
@@ -1922,6 +2017,18 @@ class QuantApp:
         # 页面、报告、扫描、回测和训练只能读本地历史。缺文件时也不在这里偷偷联网。
         if not self._remote_refresh_allowed():
             return self._remember_history(asset_type, cache_key, requested_start, cached_history)
+
+        # 当日刚上市的 N 股在上一个已收盘交易日并无历史可下载。
+        # 这项检查放在失败冷却之前，以便旧版留下的 KeyError 状态可以
+        # 立即自愈，无需等待冷却期结束。
+        if asset_type == "stock" and cached_history.empty:
+            marked = self._mark_pre_target_new_listings_checked(
+                [cache_key], target_end, requested_start
+            )
+            if marked:
+                return self._remember_history(
+                    asset_type, cache_key, requested_start, cached_history
+                )
 
         range_requested = self._history_range_was_requested(asset_type, cache_key, requested_start)
         latest_cached = (
@@ -2037,6 +2144,17 @@ class QuantApp:
                 asset_type, cache_key, target_end, request_start, 0, checked=True,
             )
         else:
+            # 新股首日收盘后，历史接口可能暂时还没有生成日线，且 AkShare 备用接口会用
+            # KeyError('date')/IndexError 表示无数据。这不应阻断其他 1850 只标的的入库。
+            if (
+                asset_type == "stock"
+                and cached_history.empty
+                and self._is_first_day_listing_symbol(cache_key)
+            ):
+                self._record_history_attempt(
+                    asset_type, cache_key, target_end, request_start, 0, checked=True
+                )
+                return self._remember_history(asset_type, cache_key, requested_start, cached_history)
             self._record_history_attempt(
                 asset_type,
                 cache_key,
@@ -3036,15 +3154,18 @@ class QuantApp:
             live_valuation = valuations.get(code, {})
             pe_ttm = _to_float(live_valuation.get("pe_ttm"))
             pb = _to_float(live_valuation.get("pb"))
+            fundamental = fundamental_rows.get(code, {})
+            pool_industry = str(row.get("industry") or "").strip()
+            fundamental_industry = str(fundamental.get("industry") or "").strip()
             stock_records.append({
+                **fundamental,
                 "symbol": symbol,
                 "name": str(row.get("name") or symbol),
-                "industry": str(row.get("industry") or "未分类"),
+                "industry": pool_industry if pool_industry not in {"", "未分类"} else (fundamental_industry or "未分类"),
                 "category": str(row.get("category") or ""),
                 "history": history,
                 "pe_ttm": pe_ttm if np.isfinite(pe_ttm) else _to_float(row.get("pe_ttm")),
                 "pb": pb if np.isfinite(pb) else _to_float(row.get("pb")),
-                **fundamental_rows.get(code, {}),
             })
 
         etf_config = config["etf"]
@@ -3451,6 +3572,10 @@ class QuantApp:
             held_mask = selected["symbol"].map(normalize_multi_timeframe_code).isin(held_normalized)
             return selected[held_mask | stock_entry_mask(selected, period, config)].copy()
 
+        if period == "daily":
+            # 日报先在完整候选池上执行周期资格过滤；日线买点过滤完成后再按
+            # 综合分截取最多15只，避免排名靠前但不满足日报条件时阻断后续合格标的。
+            return filter_new_entries(eligible)
         if period == "monthly":
             return filter_new_entries(eligible.head(int(config.get("monthly_pool_size", 50))))
         target_size = int(config.get("weekly_target_size", 15))
@@ -3637,12 +3762,25 @@ class QuantApp:
                     <= _to_float(row.get("volume_ratio20"))
                     <= float(config.get("breakout_volume_ratio_max", 2.5))
                 )
+                strong_pullback = bool(
+                    row.get("strong_pullback_available")
+                    and row.get("pullback_support_ok")
+                    and row.get("restart_confirmed")
+                )
                 not_extended = _to_float(row.get("ma20_atr")) <= float(config.get("daily_max_ma20_atr", 2.0))
-                if not row.get("limit_blocked") and not_extended and (pullback or breakout):
+                if not row.get("limit_blocked") and not_extended and (pullback or breakout or strong_pullback):
                     executable_indexes.append(index)
-                    daily_setups[str(row["symbol"])] = "回调企稳" if pullback else "温和突破"
+                    daily_setups[str(row["symbol"])] = (
+                        "强势首回再启动" if strong_pullback else "回调企稳" if pullback else "温和突破"
+                    )
             if executable_indexes:
-                targets = targets.loc[executable_indexes].copy()
+                daily_target_size = int(config.get("daily_target_size", config.get("weekly_target_size", 15)))
+                targets = (
+                    targets.loc[executable_indexes]
+                    .sort_values(["composite_score", "symbol"], ascending=[False, True])
+                    .head(max(0, daily_target_size))
+                    .copy()
+                )
             else:
                 return signals
         weights = self._stock_target_weights(targets, config, market_weight_scale)
@@ -4288,6 +4426,83 @@ class QuantApp:
         etf_signals = signals_for_universe(self._etf_universe(), "etf")
         return stock_signals, etf_signals
 
+    def _concentrated_candidate_signals(self, period: str, ranked: pd.DataFrame) -> list[SignalRow]:
+        """从完整横截面建立单吊候选，不继承其他算法的入场阈值。"""
+        if ranked.empty:
+            return []
+        strategy_name = MULTI_TIMEFRAME_STOCK_STRATEGIES[period]
+        # 候选池只做流动性和价格层面的粗筛；三类趋势买点由
+        # concentrated_fusion 统一裁决，避免在入口处误删合法路线。
+        rows = ranked[
+            ranked.get("liquid", pd.Series(False, index=ranked.index)).fillna(False)
+        ]
+        signals: list[SignalRow] = []
+        for _, row in rows.iterrows():
+            close = _to_float(row.get("close"))
+            if not np.isfinite(close) or close <= 0:
+                continue
+            atr = _to_float(row.get("atr14"))
+            fallback_risk = max(close * 0.035, 1.5 * atr) if np.isfinite(atr) and atr > 0 else close * 0.035
+            stop = max(0.01, close - fallback_risk)
+            score = _to_float(row.get("composite_score"))
+            if not np.isfinite(score):
+                score = 50.0
+            signals.append(SignalRow(
+                symbol=str(row.get("symbol") or ""),
+                name=str(row.get("name") or row.get("symbol") or ""),
+                asset_type="stock",
+                strategy_name=strategy_name,
+                signal_type="单吊集中候选",
+                score=round(float(score), 2),
+                base_score=round(float(score), 2),
+                entry_price=round(close, 2),
+                invalid_price=round(stop, 2),
+                stop_loss=round(stop, 2),
+                predicted_sell_price=round(close + 2.0 * (close - stop), 2),
+                take_profit_rule="由单吊趋势加速裁决器设置结构止损和2.0至2.2R目标。",
+                max_position_pct=0.50,
+                reason="完整质量强度横截面中的趋势加速、严格首回或建设性回调候选。",
+                risk_note="尚未通过单吊三条入场路线的硬门槛，不可直接执行。",
+                **self._multi_timeframe_volume_kwargs(row),
+            ))
+        return signals
+
+    def _apply_concentrated_fusion(
+        self,
+        signals: list[SignalRow],
+        period: str,
+        scope: str,
+        market: dict,
+        profile: dict,
+    ) -> tuple[dict, list[SignalRow], dict]:
+        """用质量强度横截面和三类趋势买点裁决0–2只集中持仓。"""
+        ranked = self._multi_timeframe_records(scope).get("stock_ranked", pd.DataFrame())
+        factor_rows = {
+            str(row.get("symbol") or ""): row.to_dict()
+            for _, row in ranked.iterrows()
+        } if isinstance(ranked, pd.DataFrame) and not ranked.empty else {}
+        candidates = self._concentrated_candidate_signals(period, ranked)
+        raw_config = self.strategy_cfg.get("concentrated_fusion", {})
+        selected, runtime = select_concentrated_signals(
+            candidates,
+            period,
+            {},
+            factor_rows,
+            market,
+            raw_config if isinstance(raw_config, dict) else {},
+        )
+        resolved_profile = dict(profile)
+        resolved_profile["ml_runtime"] = {"enabled": False, "reason": "元标签需在新规则积累无泄漏样本后再启用"}
+        resolved_profile["concentrated_runtime"] = runtime
+        resolved_market = dict(market)
+        resolved_market["position"] = float(runtime.get("target_total_position", 0.0))
+        resolved_market["reason"] = (
+            f"{market.get('reason', '')} 单吊趋势裁决：{runtime.get('position_mode', '空仓')}；"
+            f"入口{runtime.get('input_count', 0)}条、硬门槛后{runtime.get('eligible_count', 0)}只、"
+            f"最终{runtime.get('selected_count', 0)}只。"
+        ).strip()
+        return resolved_profile, selected, resolved_market
+
     def _aux_cache_specs(self) -> dict[str, dict]:
         return {
             "lhb": {
@@ -4459,9 +4674,37 @@ class QuantApp:
                 summary["updated"] += 1
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
-                item.update({"status": "failed", "error": error})
-                component_state.update({"last_error": error, "last_result_rows": 0})
-                summary["failed"] += 1
+                # AkShare 的上交所融资融券接口在目标日期暂无记录时，部分版本
+                # 会在给空 DataFrame 设置固定表头时抛出 Length mismatch。这个
+                # 情况代表“已检查但无数据”，不是网络或数据更新失败。
+                empty_margin_response = (
+                    key == "margin"
+                    and isinstance(exc, ValueError)
+                    and re.search(
+                        r"Length mismatch:\s*Expected axis has 0 elements,\s*new values have \d+ elements",
+                        str(exc),
+                        flags=re.IGNORECASE,
+                    )
+                )
+                if empty_margin_response:
+                    item.update({
+                        "status": "checked_no_rows",
+                        "rows_received": 0,
+                        "latest_after": latest.isoformat() if latest else "",
+                        "error": "",
+                    })
+                    component_state.update({
+                        "last_checked_at": now_text,
+                        "last_checked_through": target_day.isoformat(),
+                        "last_result_rows": 0,
+                        "latest_available": latest.isoformat() if latest else "",
+                        "last_error": "",
+                    })
+                    summary["updated"] += 1
+                else:
+                    item.update({"status": "failed", "error": error})
+                    component_state.update({"last_error": error, "last_result_rows": 0})
+                    summary["failed"] += 1
             components[key] = component_state
             summary["components"][key] = item
 
@@ -4506,12 +4749,13 @@ class QuantApp:
     ) -> str:
         lines = []
         title = self.report_cfg.get("report_title", DEFAULT_REPORT_TITLE)
-        date_window = _report_date_window(self.report_cfg, self.today, period)
         profile = algorithm_profile or _deep_merge_dict(
             DEFAULT_RECOMMENDATION_ALGORITHMS[DEFAULT_RECOMMENDATION_ALGORITHM],
             {"key": DEFAULT_RECOMMENDATION_ALGORITHM},
         )
         algorithm_key = _normalize_algorithm_key(profile.get("key", DEFAULT_RECOMMENDATION_ALGORITHM))
+        window_period = "daily" if algorithm_key == CONCENTRATED_FUSION_ALGORITHM_KEY else period
+        date_window = _report_date_window(self.report_cfg, self.today, window_period)
         algorithm_label = str(profile.get("label", algorithm_key))
         algorithm_version = str(profile.get("version", "1.0"))
         base_count = len(signals) if base_candidate_count is None else int(base_candidate_count)
@@ -4522,6 +4766,9 @@ class QuantApp:
         lines.append(f"- 推荐算法：{algorithm_label}（{algorithm_key} v{algorithm_version}）")
         if algorithm_key == "cycle_turning":
             lines.append("- 基础信号引擎：cycle_turning_v2（短10日 / 中20日 / 长60日顶底规则基线 + 分方向机器学习概率）")
+        elif algorithm_key == CONCENTRATED_FUSION_ALGORITHM_KEY:
+            lines.append(f"- 基础信号引擎：{CONCENTRATED_FUSION_ENGINE_VERSION}（质量趋势池 + 趋势加速/严格首回/建设性回调）")
+            lines.append("- 验证状态：65%胜率是完成300笔交易以后的样本外准入目标，不是实盘保证。")
         elif algorithm_key == MULTI_TIMEFRAME_ALGORITHM_KEY:
             lines.append(f"- 基础信号引擎：{MULTI_TIMEFRAME_ENGINE_VERSION}（月度定方向、周度选标的、日度定交易）")
             lines.append("- 验证状态：当前为新增规则策略，可生成研究与模拟报告；完成历史盲测和模拟盘前不应直接据此放大实盘资金。")
@@ -4544,6 +4791,14 @@ class QuantApp:
                 f"其余方向使用周期规则回退。"
             )
             lines.append(f"- 周期模型训练版本：{'、'.join(cycle_versions) if cycle_versions else '暂无可用模型，当前为规则回退'}")
+        elif algorithm_key == CONCENTRATED_FUSION_ALGORITHM_KEY:
+            runtime = profile.get("concentrated_runtime", {}) if isinstance(profile.get("concentrated_runtime"), dict) else {}
+            lines.append(
+                f"- 集中裁决：{runtime.get('position_mode', '空仓')}；"
+                f"筛选后 {runtime.get('eligible_count', 0)} 只，最终 {runtime.get('selected_count', 0)} 只，"
+                f"目标总仓 {float(runtime.get('target_total_position', 0.0)):.0%}。"
+            )
+            lines.append("- 机器学习融合：只使用已通过时序验证的周期顶/底方向能力；不可用时回退到周期规则概率。")
         else:
             lines.append("- 机器学习融合：当前算法未启用，使用规则模型基线。")
         lines.append("- 记录说明：本次算法、参数快照、推荐点位和日期窗口已写入 SQLite，后续可按实验编号回测。")
@@ -4701,6 +4956,14 @@ class QuantApp:
             lines.extend(render_block("中线周周期顶部风险", medium_top))
             lines.append("")
             lines.extend(render_block("长线大周期顶部风险", long_top))
+        elif algorithm_key == CONCENTRATED_FUSION_ALGORITHM_KEY:
+            lines.extend(render_block("单吊目标持仓", df))
+            lines.append("")
+            lines.append("## 单吊执行规则")
+            lines.append("- 报告最多只给出2只股；无合格股或市场风险开关关闭时保持100%现金。")
+            lines.append("- 半仓模式只持1只；满仓双股默认55%/45%，两股必须不同行业且最近60日相关系数不高于配置门槛。")
+            lines.append("- 满仓单股只在强市、只有1只明显优势股且综合分达到例外门槛时出现；仍建议分两笔成交。")
+            lines.append("- 趋势加速要求新高附近确认，严格首回要求缩量回踩后重新转强，建设性回调只在市场广度改善时启用；三条路线都执行结构止损且不向下补仓。")
         elif algorithm_key == MULTI_TIMEFRAME_ALGORITHM_KEY:
             stock = df[df["asset_type"] == "stock"]
             etf = df[df["asset_type"] == "etf"]
@@ -4795,32 +5058,33 @@ class QuantApp:
         algorithm: str | None = None,
     ) -> Path:
         scope_key = _normalize_scope(scope)
-        requested_algorithm_key, _ = self._algorithm_profile(algorithm)
+        requested_algorithm_key, requested_algorithm_profile = self._algorithm_profile(algorithm)
         cycle_run = requested_algorithm_key == "cycle_turning"
         multi_timeframe_run = requested_algorithm_key == MULTI_TIMEFRAME_ALGORITHM_KEY
+        concentrated_fusion_run = requested_algorithm_key == CONCENTRATED_FUSION_ALGORITHM_KEY
         refresh_snapshot = period == "daily" and bool(self.data_cfg.get("force_refresh_daily", True))
-        if cycle_run or multi_timeframe_run:
+        if cycle_run or multi_timeframe_run or concentrated_fusion_run:
             refresh_snapshot = True
         snapshot = {} if refresh_snapshot else self._load_snapshot(scope_key)
-        if snapshot and period == "daily" and not cycle_run and not multi_timeframe_run:
+        if snapshot and period == "daily" and not cycle_run and not multi_timeframe_run and not concentrated_fusion_run:
             market = snapshot.get("market", {"regime": "unknown", "position": 0.3, "reason": "快照读取失败，采用防守仓位。"})
             signals = [SignalRow(**item) for item in snapshot.get("signals", [])]
             aux = snapshot.get("aux", {})
         else:
-            market_engine = "multi_timeframe" if multi_timeframe_run else "period_rules"
+            market_engine = "multi_timeframe" if (multi_timeframe_run or concentrated_fusion_run) else "period_rules"
             market_cache_key = (market_engine, str(period), scope_key)
             if market_cache_key in self._report_market_cache:
                 market = dict(self._report_market_cache[market_cache_key])
             else:
                 market = (
                     self._multi_timeframe_market_regime(period, scope_key)
-                    if multi_timeframe_run
+                    if (multi_timeframe_run or concentrated_fusion_run)
                     else self._market_regime_for_period(period)
                 )
                 self._report_market_cache[market_cache_key] = dict(market)
             if cycle_run:
                 stock_signals, etf_signals = self._collect_cycle_signals(period, scope_key)
-            elif multi_timeframe_run:
+            elif multi_timeframe_run or concentrated_fusion_run:
                 stock_signals, etf_signals = self._collect_multi_timeframe_signals(period, scope_key, market)
             else:
                 # 三种报告统一使用周期化 V2 规则。历史盲测也调用同一评分器，确保生产、
@@ -4828,26 +5092,36 @@ class QuantApp:
                 stock_signals, etf_signals = self._collect_period_signals(period, scope_key)
             signals = etf_signals + stock_signals
             aux = self._load_aux_data()
-            if period == "daily" and not cycle_run and not multi_timeframe_run:
+            if period == "daily" and not cycle_run and not multi_timeframe_run and not concentrated_fusion_run:
                 self._save_snapshot(market, signals, aux, scope_key)
         base_signals = sorted(signals, key=lambda x: x.score, reverse=True)
-        apply_algorithm = self._apply_recommendation_algorithm
-        if getattr(apply_algorithm, "__func__", None) is QuantApp._apply_recommendation_algorithm:
-            # 批量报告会按算法并行，显式传入本次市场状态，避免共享实例上的上下文串线。
-            algorithm_key, algorithm_profile, selected_signals = apply_algorithm(
+        if concentrated_fusion_run:
+            algorithm_key = requested_algorithm_key
+            algorithm_profile, selected_signals, market = self._apply_concentrated_fusion(
                 base_signals,
                 period,
-                algorithm,
-                market=market,
+                scope_key,
+                market,
+                requested_algorithm_profile,
             )
         else:
-            # 保持旧脚本和测试替换三参数方法时的兼容性。
-            self._recommendation_market_context = market
-            algorithm_key, algorithm_profile, selected_signals = apply_algorithm(
-                base_signals,
-                period,
-                algorithm,
-            )
+            apply_algorithm = self._apply_recommendation_algorithm
+            if getattr(apply_algorithm, "__func__", None) is QuantApp._apply_recommendation_algorithm:
+                # 批量报告会按算法并行，显式传入本次市场状态，避免共享实例上的上下文串线。
+                algorithm_key, algorithm_profile, selected_signals = apply_algorithm(
+                    base_signals,
+                    period,
+                    algorithm,
+                    market=market,
+                )
+            else:
+                # 保持旧脚本和测试替换三参数方法时的兼容性。
+                self._recommendation_market_context = market
+                algorithm_key, algorithm_profile, selected_signals = apply_algorithm(
+                    base_signals,
+                    period,
+                    algorithm,
+                )
         run_id = f"{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{algorithm_key}-{uuid.uuid4().hex[:8]}"
         text = self._build_summary(
             selected_signals,

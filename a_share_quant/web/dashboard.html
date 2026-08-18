@@ -1234,6 +1234,7 @@
           </div>
           <div id="portfolioDecision"></div>
           <div class="stat-grid" id="portfolioSummaryStats" style="margin-bottom:12px;"></div>
+          <div id="portfolioMarketPositionReason"></div>
 
           <div class="subsection-title">来源报告与最终裁决</div>
           <div class="portfolio-source-list" id="portfolioSourceReports"></div>
@@ -1242,6 +1243,7 @@
           <div class="table-wrap"><table id="portfolioSelectedTable"></table></div>
 
           <div class="subsection-title">全部信号裁决（包含等待、冲突、否决和风控剔除）</div>
+          <div class="backtest-note">多周期质量趋势轮动中，已达到执行门槛的个股可以人工选择并优先参与当天组合分配；人工选择仍须通过有效止损、风险预算、单票上限、行业上限和相关性约束。</div>
           <div class="table-wrap"><table class="portfolio-signal-table" id="portfolioSignalsTable"></table></div>
 
           <div class="subsection-title">真实持仓与动作</div>
@@ -1476,6 +1478,7 @@
           <div class="actions">
             <button id="taskHistoryRefreshBtn">刷新任务历史</button>
             <button class="danger" id="taskHistoryDeleteBtn" disabled>删除选中</button>
+            <button class="danger" id="taskHistoryDeleteAllBtn">全部删除</button>
           </div>
         </div>
         <div class="panel-body">
@@ -2192,6 +2195,17 @@
         activeOperationTasks.delete(label);
       }
 
+      function heartbeatActiveOperationTasks() {
+        activeOperationTasks.forEach((task, label) => {
+          task.currentStep = task.currentStep || '任务执行中';
+          persistTaskEvent('step', label, task.currentStep, {
+            taskId: task.taskId,
+            category: task.category,
+            currentStep: task.currentStep,
+          });
+        });
+      }
+
       function armAsyncOperation(key, label, detail = '') {
         const taskId = beginOperation(label, detail);
         asyncOperationWatch[key] = { armed: true, label, taskId };
@@ -2589,6 +2603,32 @@
         }
       }
 
+      async function deleteAllTaskHistory() {
+        if (!window.confirm('确定删除全部永久任务历史吗？此操作不可恢复。')) return;
+        const label = '删除全部永久任务历史';
+        document.getElementById('runStatus').textContent = `${label}：执行中`;
+        appendSystemLog('执行中', label, '准备删除全部任务历史。');
+        try {
+          const result = await api('/api/task-history/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ delete_all: true }),
+          });
+          if (result.ok === false) throw new Error(result.error || '删除失败');
+          const detail = result.message || `已删除 ${formatCount(result.deleted || 0)} 条任务历史。`;
+          document.getElementById('runStatus').textContent = `${label}：完成`;
+          appendSystemLog('完成', label, detail);
+          showOperationToast('完成', label, detail);
+          taskHistoryState.selected.clear();
+          await loadTaskHistory({ page: 1 });
+        } catch (err) {
+          const detail = String(err || '未知错误');
+          document.getElementById('runStatus').textContent = `${label}：失败`;
+          appendSystemLog('失败', label, detail);
+          showOperationToast('失败', label, detail);
+        }
+      }
+
       function renderFreshness(freshness = {}) {
         const items = freshness.items || [];
         document.getElementById('freshnessGrid').innerHTML = items.map((item) => `
@@ -2725,6 +2765,18 @@
           { label: '实际持仓', value: data.holdings_recorded ? `${formatCount((data.holdings || []).length)} 只已录入` : '待录入持仓' },
         ].map((item) => `<div class="stat"><div class="stat-label">${escapeHtml(item.label)}</div><div class="stat-value small">${escapeHtml(item.value)}</div></div>`).join('');
 
+        const zeroPositionReports = (data.source_reports || []).filter((row) => (
+          row.available && Number(row.market_position_pct || 0) <= 0
+        ));
+        document.getElementById('portfolioMarketPositionReason').innerHTML = Number(data.total_position_cap_pct || 0) <= 0 ? `
+          <div class="backtest-note" style="border-color:#edc16b;background:#fff9ec;color:#6d5318;margin-top:0;">
+            <strong>市场总仓位判断为 0 的具体原因</strong>
+            <div style="margin-top:5px;">${escapeHtml(data.total_position_cap_reason || '当前来源报告的市场仓位上限为0。')}</div>
+            ${zeroPositionReports.map((row) => `
+              <div style="margin-top:5px;"><strong>${escapeHtml(row.period_label || row.period)}：</strong>${escapeHtml(row.market_reason || '报告未记录具体市场判断原因。')}</div>
+            `).join('')}
+          </div>` : '';
+
         document.getElementById('portfolioSourceReports').innerHTML = (data.source_reports || []).map((row) => `
           <div class="portfolio-source-row">
             <strong>${escapeHtml(row.period_label || row.period)}</strong>
@@ -2749,16 +2801,28 @@
 
         const signals = data.all_signals || [];
         document.getElementById('portfolioSignalsTable').innerHTML = signals.length ? `
-          <thead><tr><th>标的</th><th>日报</th><th>周报</th><th>月报</th><th>最终裁决</th><th>目标仓位</th><th>裁决原因</th></tr></thead>
-          <tbody>${signals.map((row) => `<tr>
-            <td class="code nowrap">${escapeHtml(row.symbol)} ${escapeHtml(row.name || '')}</td>
-            <td>${portfolioSignalPill(row.period_directions?.daily, '日报')}</td>
-            <td>${portfolioSignalPill(row.period_directions?.weekly, '周报')}</td>
-            <td>${portfolioSignalPill(row.period_directions?.monthly, '月报')}</td>
-            <td class="${row.arbitration_status === '纳入组合' ? 'positive-text' : row.arbitration_status === '否决' ? 'negative-text' : 'warning-text'}">${escapeHtml(row.arbitration_status)}</td>
-            <td>${row.target_weight_pct ? escapeHtml(formatPct(Number(row.target_weight_pct) * 100)) : '-'}</td>
-            <td>${escapeHtml(row.arbitration_reason || '')}</td>
-          </tr>`).join('')}</tbody>` : '<tr><td class="muted">当前范围和算法没有可裁决信号。</td></tr>';
+          <thead><tr><th>标的</th><th>日报</th><th>周报</th><th>月报</th><th>最终裁决</th><th>目标仓位</th><th>人工操作</th><th>裁决原因</th></tr></thead>
+          <tbody>${signals.map((row) => {
+            const manualEligible = data.algorithm_key === 'multi_timeframe_rotation'
+              && row.asset_type === 'stock'
+              && Boolean(row.execution_threshold_met);
+            const manualEnabled = Boolean(row.manual_selection_enabled);
+            const manualLabel = manualEnabled
+              ? '取消人工选择'
+              : row.arbitration_status === '纳入组合' ? '锁定买入' : '选择买入';
+            const manualAction = manualEligible ? `
+              <button type="button" class="${manualEnabled ? 'danger' : 'success'}" data-portfolio-manual-symbol="${escapeHtml(row.symbol)}" data-portfolio-manual-enabled="${manualEnabled ? '0' : '1'}" title="人工选择仅在 ${escapeHtml(data.as_of_date || '当天')} 有效，且不会绕过止损和组合风险上限">${manualLabel}</button>` : '-';
+            return `<tr>
+              <td class="code nowrap">${escapeHtml(row.symbol)} ${escapeHtml(row.name || '')}</td>
+              <td>${portfolioSignalPill(row.period_directions?.daily, '日报')}</td>
+              <td>${portfolioSignalPill(row.period_directions?.weekly, '周报')}</td>
+              <td>${portfolioSignalPill(row.period_directions?.monthly, '月报')}</td>
+              <td class="${row.arbitration_status === '纳入组合' ? 'positive-text' : row.arbitration_status === '否决' ? 'negative-text' : 'warning-text'}">${escapeHtml(row.arbitration_status)}</td>
+              <td>${row.target_weight_pct ? escapeHtml(formatPct(Number(row.target_weight_pct) * 100)) : '-'}</td>
+              <td class="nowrap">${manualAction}</td>
+              <td>${escapeHtml(row.arbitration_reason || '')}</td>
+            </tr>`;
+          }).join('')}</tbody>` : '<tr><td class="muted">当前范围和算法没有可裁决信号。</td></tr>';
 
         const holdings = data.holding_actions || [];
         document.getElementById('holdingStatus').textContent = data.holdings_recorded
@@ -3492,6 +3556,31 @@
           await loadExecutablePortfolio();
         } catch (error) {
           failOperation('删除真实持仓', error);
+        }
+      }
+
+      async function setPortfolioManualSelection(symbol, enabled, button) {
+        if (enabled && !window.confirm(`确认人工选择 ${symbol} 买入？系统会优先分配，但仍保留止损、仓位和相关性风控。`)) return;
+        beginOperation(enabled ? '人工选择买入' : '取消人工选择', symbol);
+        if (button) button.disabled = true;
+        try {
+          const current = portfolioState.payload || {};
+          const result = await api('/api/executable-portfolio/manual-selection', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              as_of_date: current.as_of_date,
+              scope: current.scope || document.getElementById('portfolioScope').value,
+              algorithm: current.algorithm_key || document.getElementById('portfolioAlgorithm').value,
+              symbol,
+              enabled,
+            }),
+          });
+          renderExecutablePortfolio(result);
+          completeOperation(enabled ? '人工选择买入' : '取消人工选择', result.manual_selection_message || `${symbol} 已更新`);
+        } catch (error) {
+          failOperation(enabled ? '人工选择买入' : '取消人工选择', error);
+          if (button) button.disabled = false;
         }
       }
 
@@ -5709,6 +5798,7 @@
       }).catch(() => {}));
       document.getElementById('taskHistoryRefreshBtn').addEventListener('click', () => runRefreshAction('刷新永久任务历史', loadTaskHistory).catch(() => {}));
       document.getElementById('taskHistoryDeleteBtn').addEventListener('click', deleteSelectedTaskHistory);
+      document.getElementById('taskHistoryDeleteAllBtn').addEventListener('click', deleteAllTaskHistory);
       document.getElementById('taskHistoryPager').addEventListener('click', (event) => {
         const button = event.target.closest('button[data-task-history-page]');
         if (!button || button.disabled) return;
@@ -5735,6 +5825,15 @@
       document.getElementById('portfolioRefreshBtn').addEventListener('click', () => runRefreshAction('重新裁决今日可执行组合', loadExecutablePortfolio).catch(() => {}));
       document.getElementById('portfolioScope').addEventListener('change', () => loadExecutablePortfolio().catch((error) => failOperation('刷新今日可执行组合', error)));
       document.getElementById('portfolioAlgorithm').addEventListener('change', () => loadExecutablePortfolio().catch((error) => failOperation('刷新今日可执行组合', error)));
+      document.getElementById('portfolioSignalsTable').addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-portfolio-manual-symbol]');
+        if (!button) return;
+        setPortfolioManualSelection(
+          button.dataset.portfolioManualSymbol,
+          button.dataset.portfolioManualEnabled === '1',
+          button,
+        );
+      });
       document.getElementById('holdingForm').addEventListener('submit', saveHolding);
       document.getElementById('portfolioValidationUpdateBtn').addEventListener('click', updatePortfolioValidation);
       document.getElementById('portfolioValidationRefreshBtn').addEventListener('click', () => runRefreshAction('刷新真实验证闭环', () => loadPortfolioValidation({ page: 1 })).catch(() => {}));
@@ -6018,6 +6117,7 @@
         document.getElementById('configDebugOutput').textContent = String(err);
       });
       setInterval(() => pollDashboardStatus().catch(() => {}), 10000);
+      setInterval(heartbeatActiveOperationTasks, 30000);
     </script>
   </body>
 </html>

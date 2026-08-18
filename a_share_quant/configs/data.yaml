@@ -35,6 +35,9 @@ snapshot_retry_cooldown_minutes: 30 # 全市场快照接口失败后的冷却分
 data_update_workers: 12         # 批量更新个股/ETF历史行情的并发线程数；12 在提速和限流风险之间取上限平衡。
 report_prepare_workers: 12      # 一键生成所有报告时，并发预读本地历史数据并计算公共技术指标。
 report_generation_workers: 3    # 报告生成按算法并行；3个算法同时计算，各算法内部按日报/周报/月报顺序执行。
+report_generation_retries: 2    # 单份报告生成失败后的重试次数；只重试异常，不用旧报告冒充新报告。
+report_sync_retries: 2         # 报告文件同步失败后的重试次数。
+report_retry_delay_seconds: 2   # 报告生成/同步重试间隔，单位：秒。
 
 # ---------- 每日自动增量检查 ----------
 scheduled_incremental_update:   # 控制台内置的“检查并更新增量数据”任务；旧版 scheduled_full_update 仍兼容读取。

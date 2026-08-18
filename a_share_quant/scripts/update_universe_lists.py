@@ -19,6 +19,36 @@ def normalize_code(value) -> str:
     return text[:6].zfill(6)
 
 
+def load_cached_stock_industries(root: Path = ROOT) -> dict[str, str]:
+    """读取本地基本面缓存中的最新非空行业。"""
+    target_dir = Path(root) / "data" / "cache" / "fundamentals"
+    frames = []
+    for path in sorted(target_dir.glob("stock_yjbb_*.csv")):
+        try:
+            frame = pd.read_csv(path, dtype={"股票代码": str})
+        except Exception:
+            continue
+        if frame.empty or "股票代码" not in frame.columns or "所处行业" not in frame.columns:
+            continue
+        frame["code"] = frame["股票代码"].map(normalize_code)
+        frame["industry"] = frame["所处行业"].fillna("").astype(str).str.strip()
+        frame = frame[(frame["code"] != "") & (~frame["industry"].isin({"", "nan", "None", "未分类"}))]
+        if frame.empty:
+            continue
+        frame["report_date"] = pd.to_datetime(frame.get("报告期"), errors="coerce")
+        frame["announcement_date"] = pd.to_datetime(frame.get("最新公告日期"), errors="coerce")
+        frames.append(frame[["code", "industry", "report_date", "announcement_date"]])
+    if not frames:
+        return {}
+    data = pd.concat(frames, ignore_index=True)
+    data = data.sort_values(["code", "report_date", "announcement_date"]).drop_duplicates("code", keep="last")
+    return dict(zip(data["code"], data["industry"]))
+
+
+def _valid_industry(value) -> bool:
+    return str(value or "").strip() not in {"", "nan", "None", "未分类"}
+
+
 def enabled_value(value) -> bool:
     return str(value).strip().lower() not in {"false", "0", "no", "n", "否", "停用", "nan", "none", ""}
 
@@ -68,7 +98,7 @@ def preserve_existing_values(generated: pd.DataFrame, target: Path, columns: lis
     for column in columns:
         if column not in out.columns or column not in existing.columns:
             continue
-        missing = out[column].isna() | out[column].astype(str).str.strip().isin({"", "nan", "None"})
+        missing = out[column].isna() | out[column].astype(str).str.strip().isin({"", "nan", "None", "未分类"})
         out.loc[missing, column] = out.loc[missing, "code"].map(existing[column])
     return out
 
@@ -81,7 +111,7 @@ def finalize_stock_pool(generated: pd.DataFrame, target: Path) -> pd.DataFrame:
     out = preserve_existing_values(
         out,
         target,
-        ["market_cap", "float_market_cap", "amount", "price", "pct_change", "pe_ttm", "pb"],
+        ["market_cap", "float_market_cap", "amount", "price", "pct_change", "pe_ttm", "pb", "industry", "category"],
     )
     out = preserve_manual_rows(out, target)
     # 旧名单中的人工行也不能把北交所重新带回正式股票池。
@@ -165,6 +195,29 @@ def classify_stock(name: str) -> tuple[str, str]:
     return "未分类", "大市值核心"
 
 
+def apply_stock_classification(frame: pd.DataFrame, root: Path = ROOT) -> pd.DataFrame:
+    """行业优先使用已有值和基本面缓存，名称关键词仅作最后兜底。"""
+    out = frame.copy()
+    cached = load_cached_stock_industries(root)
+    guessed = out.get("name", pd.Series("", index=out.index)).map(classify_stock)
+    cached_industry = out.get("code", pd.Series("", index=out.index)).map(
+        lambda value: cached.get(normalize_code(value), "")
+    )
+    existing_industry = out.get("industry", pd.Series("", index=out.index))
+    out["industry"] = [
+        str(existing).strip()
+        if _valid_industry(existing)
+        else (str(cached_value).strip() if _valid_industry(cached_value) else guess[0])
+        for existing, cached_value, guess in zip(existing_industry, cached_industry, guessed)
+    ]
+    existing_category = out.get("category", pd.Series("", index=out.index))
+    out["category"] = [
+        str(existing).strip() if _valid_industry(existing) else guess[1]
+        for existing, guess in zip(existing_category, guessed)
+    ]
+    return out
+
+
 def classify_etf(name: str) -> tuple[str, str, str]:
     if any(x in name for x in ["沪深300", "中证500", "中证1000", "A500", "创业板", "科创50", "上证50", "宽基"]):
         return "宽基", "核心宽基", name.replace("ETF", "")
@@ -174,9 +227,9 @@ def classify_etf(name: str) -> tuple[str, str, str]:
         return "债券", "防守", name.replace("ETF", "")
     if "黄金" in name:
         return "商品", "防守", "黄金"
-    if any(x in name for x in ["恒生", "港股", "纳指", "标普", "中概", "日经", "德国"]):
+    if any(x in name for x in ["恒生", "港股", "纳指", "纳斯达克", "标普", "中概", "日经", "德国"]):
         return "跨境", "海外", name.replace("ETF", "")
-    if any(x in name for x in ["证券", "银行", "保险", "金融"]):
+    if any(x in name for x in ["证券", "券商", "银行", "保险", "金融"]):
         return "行业", "金融", name.replace("ETF", "")
     if any(x in name for x in ["医药", "医疗", "创新药"]):
         return "行业", "医药", name.replace("ETF", "")
@@ -188,6 +241,16 @@ def classify_etf(name: str) -> tuple[str, str, str]:
         return "行业", "新能源", name.replace("ETF", "")
     if any(x in name for x in ["军工", "国防"]):
         return "行业", "军工", name.replace("ETF", "")
+    if any(x in name for x in ["有色", "煤炭", "化工"]):
+        return "行业", "资源化工", name.replace("ETF", "")
+    if any(x in name for x in ["电力", "电网"]):
+        return "行业", "公用事业", name.replace("ETF", "")
+    if any(x in name for x in ["机器人", "卫星"]):
+        return "行业", "先进制造", name.replace("ETF", "")
+    if any(x in name for x in ["自由现金流", "高股息"]):
+        return "策略", "红利价值", name.replace("ETF", "")
+    if any(x in name for x in ["上证180", "上证指数", "科创创业"]):
+        return "宽基", "核心宽基", name.replace("ETF", "")
     if any(x in name for x in ["红利", "央企", "价值", "低波"]):
         return "策略", "红利价值", name.replace("ETF", "")
     return "主题", "其他", name.replace("ETF", "")
@@ -236,8 +299,7 @@ def update_stocks(ak, root: Path = ROOT, *, require_fresh_snapshot: bool = False
             "pb": np.nan,
         })
         df = df.drop_duplicates("code")
-        df["industry"] = df["name"].map(classify_stock).map(lambda x: x[0])
-        df["category"] = df["name"].map(classify_stock).map(lambda x: x[1])
+        df = apply_stock_classification(df, root)
         df["note"] = f"备用接口名单生成：{name_col or '代码名称列表'}；东方财富失败后自动回退"
         out = df[["code", "name", "market_cap", "float_market_cap", "amount", "price", "pct_change", "pe_ttm", "pb", "industry", "category", "note"]].copy()
         out.insert(2, "enabled", True)
@@ -284,9 +346,7 @@ def update_stocks(ak, root: Path = ROOT, *, require_fresh_snapshot: bool = False
         cache[column] = values
     cache.to_csv(spot_path, index=False, encoding="utf-8-sig")
     df = df[~df["name"].str.contains("ST|退", case=False, regex=True, na=False)]
-    classified = df["name"].map(classify_stock)
-    df["industry"] = classified.map(lambda x: x[0])
-    df["category"] = classified.map(lambda x: x[1])
+    df = apply_stock_classification(df, root)
     df["note"] = f"实时列表筛选：优先使用东方财富；{source_func or '备用代码名单'}；排除ST/退市，总市值100亿元以上，不限数量"
     out = df[["code", "name", "market_cap", "float_market_cap", "amount", "price", "pct_change", "pe_ttm", "pb", "industry", "category", "note"]].copy()
     out.insert(2, "enabled", True)

@@ -14,6 +14,9 @@ import pandas as pd
 import yaml
 
 from src.backtest_engine import evaluate_recommendation, load_backtest_config
+from src.concentrated_fusion import ALGORITHM_KEY as CONCENTRATED_FUSION_ALGORITHM_KEY
+from src.concentrated_fusion import select_concentrated_signals
+from src.multi_timeframe_strategy import rank_stock_records
 from src.quant_app import (
     QuantApp,
     _normalize_code,
@@ -205,6 +208,38 @@ def _sample_instruments(rng: random.Random, rows: list[dict], limit: int) -> lis
     if not rows or limit == 0 or limit >= len(rows):
         return list(rows)
     return rng.sample(rows, limit)
+
+
+def _historical_concentrated_market(ranked: pd.DataFrame, period: str) -> dict:
+    """用截点当日的个股广度估算市场开关，避免随机ETF子样本缺席。"""
+    if ranked.empty:
+        return {"regime": "历史数据不足", "position": 0.0, "reason": "截点无可用市场广度。"}
+    close = pd.to_numeric(ranked.get("close"), errors="coerce")
+    ma20 = pd.to_numeric(ranked.get("ma20"), errors="coerce")
+    ma60 = pd.to_numeric(ranked.get("ma60"), errors="coerce")
+    above20 = float((close > ma20).mean())
+    above60 = float((close > ma60).mean())
+    ret5 = float(pd.to_numeric(ranked.get("ret5"), errors="coerce").mean())
+    ret20 = float(pd.to_numeric(ranked.get("ret20"), errors="coerce").mean())
+    ret60 = float(pd.to_numeric(ranked.get("ret60"), errors="coerce").mean())
+    drawdown = float(pd.to_numeric(ranked.get("drawdown120"), errors="coerce").mean())
+    if period == "daily":
+        if above20 >= 0.55 and ret5 > 0.01:
+            return {"regime": "历史短线强势", "position": 1.0, "reason": "截点个股广度与5日动量同时走强。"}
+        if above20 < 0.35 or ret5 < -0.015:
+            return {"regime": "历史短线防守", "position": 0.20, "reason": "截点短线广度或动量转弱。"}
+        return {"regime": "历史短线震荡", "position": 0.35, "reason": "截点短线广度中性。"}
+    if period == "weekly":
+        if above60 >= 0.55 and ret20 > 0.03:
+            return {"regime": "历史周线强势", "position": 1.0, "reason": "截点周线广度与20日动量走强。"}
+        if above60 < 0.40 or ret20 < -0.03:
+            return {"regime": "历史周线偏弱", "position": 0.25, "reason": "截点周线广度或动量转弱。"}
+        return {"regime": "历史周线轮动", "position": 0.40, "reason": "截点周线广度中性。"}
+    if above60 >= 0.55 and ret60 > 0.05 and drawdown > -0.12:
+        return {"regime": "历史月度强势", "position": 1.0, "reason": "截点中期广度、动量和回撤结构健康。"}
+    if above60 < 0.35 or ret60 < -0.05 or drawdown < -0.18:
+        return {"regime": "历史月度防守", "position": 0.25, "reason": "截点中期广度、动量或回撤转弱。"}
+    return {"regime": "历史月度均衡", "position": 0.45, "reason": "截点中期广度中性。"}
 
 
 def _safe_float(value):
@@ -625,7 +660,8 @@ def run_historical_experiment(
                 base_signals.extend(signals)
             base_signals.sort(key=lambda item: (item.score, item.symbol), reverse=True)
             multi_timeframe_signals = None
-            date_window = _report_date_window(app.report_cfg, cutoff, period)
+            concentrated_signals = None
+            period_date_window = _report_date_window(app.report_cfg, cutoff, period)
             case_id = f"R{round_index:04d}-{cutoff.isoformat()}-{period}"
             for algorithm_key, profile in algorithm_profiles.items():
                 algorithm_base_signals = base_signals
@@ -643,9 +679,50 @@ def run_historical_experiment(
                         )
                         app._recommendation_market_context = market
                     algorithm_base_signals = multi_timeframe_signals
+                elif algorithm_key == CONCENTRATED_FUSION_ALGORITHM_KEY:
+                    if concentrated_signals is None:
+                        if multi_timeframe_signals is None:
+                            stock_rows, etf_rows, market = app._score_multi_timeframe_history_records(
+                                period,
+                                multi_timeframe_stock_records,
+                                multi_timeframe_etf_records,
+                            )
+                            multi_timeframe_signals = sorted(
+                                [*etf_rows, *stock_rows],
+                                key=lambda item: (item.score, item.symbol),
+                                reverse=True,
+                            )
+                        ranked = rank_stock_records(
+                            multi_timeframe_stock_records,
+                            app.strategy_cfg.get("multi_timeframe_rotation", {}),
+                        )
+                        factor_rows = {
+                            str(row.get("symbol") or ""): row.to_dict()
+                            for _, row in ranked.iterrows()
+                        } if not ranked.empty else {}
+                        market = _historical_concentrated_market(ranked, period)
+                        concentrated_signals, _runtime = select_concentrated_signals(
+                            app._concentrated_candidate_signals(period, ranked),
+                            period,
+                            {},
+                            factor_rows,
+                            market,
+                            app.strategy_cfg.get("concentrated_fusion", {}),
+                        )
+                    algorithm_base_signals = app._concentrated_candidate_signals(period, ranked)
+                    selected = concentrated_signals
+                    app._recommendation_market_context = market
                 else:
                     app._recommendation_market_context = {}
-                _, _, selected = app._apply_recommendation_algorithm(algorithm_base_signals, period, algorithm_key)
+                # 新单吊只有一个短中期交易事件；周报/月报是观察频率，不应把目标
+                # 延迟到旧月度窗口的第20个交易日才开始生效。
+                date_window = (
+                    _report_date_window(app.report_cfg, cutoff, "daily")
+                    if algorithm_key == CONCENTRATED_FUSION_ALGORITHM_KEY
+                    else period_date_window
+                )
+                if algorithm_key != CONCENTRATED_FUSION_ALGORITHM_KEY:
+                    _, _, selected = app._apply_recommendation_algorithm(algorithm_base_signals, period, algorithm_key)
                 meta_rows.append({
                     "experiment_id": experiment_id,
                     "case_id": case_id,

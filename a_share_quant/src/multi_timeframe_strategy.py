@@ -29,6 +29,7 @@ DEFAULT_CONFIG = {
         "minimum_price": 5.0,
         "minimum_average_amount": 100_000_000.0,
         "monthly_pool_size": 50,
+        "daily_target_size": 15,
         "weekly_target_size": 15,
         "weekly_keep_rank": 30,
         "weekly_exit_rank": 40,
@@ -172,6 +173,123 @@ def _trend(close: pd.Series, window: int) -> tuple[float, float]:
     return float(slope), float(np.clip(r2, 0.0, 1.0))
 
 
+def _strong_pullback_metrics(
+    close: pd.Series,
+    open_price: pd.Series,
+    high: pd.Series,
+    low: pd.Series,
+    volume: pd.Series,
+    ma20: float,
+    atr14: float,
+) -> dict:
+    """识别“突破后首次有序回踩，再启动确认”的截点特征。
+
+    所有计算只使用当前截点及以前的数据。这里不直接决定是否交易，只把
+    突破年龄、回踩幅度、量能收缩和再启动状态交给单吊裁决器统一判断。
+    """
+    empty = {
+        "strong_pullback_available": False,
+        "breakout_age": np.nan,
+        "breakout_level": np.nan,
+        "breakout_volume_ratio": np.nan,
+        "breakout_peak_gain": np.nan,
+        "pullback_days": np.nan,
+        "pullback_retracement": np.nan,
+        "pullback_volume_ratio": np.nan,
+        "pullback_low": np.nan,
+        "pullback_support_ok": False,
+        "restart_confirmed": False,
+        "restart_volume_ratio": np.nan,
+        "restart_body_pct": np.nan,
+    }
+    if len(close) < 80:
+        return empty
+
+    current_index = len(close) - 1
+    latest = float(close.iloc[-1])
+    latest_open = _number(open_price.iloc[-1], latest)
+    latest_high = _number(high.iloc[-1], latest)
+    previous_high = _number(high.iloc[-2], latest)
+    previous_close = _number(close.iloc[-2], latest)
+    current_volume = _number(volume.iloc[-1])
+    if not np.isfinite(latest) or latest <= 0:
+        return empty
+
+    # 最近一次符合条件的突破优先；至少留一天形成回踩，最多追溯18天。
+    # 12天以内在震荡市会漏掉大量“先横盘、后再启动”的有效首回。
+    for breakout_index in range(current_index - 2, max(60, current_index - 19), -1):
+        prior_high = _number(high.iloc[breakout_index - 60:breakout_index].max())
+        breakout_close = _number(close.iloc[breakout_index])
+        breakout_volume = _number(volume.iloc[breakout_index])
+        prior_volume = _number(volume.iloc[max(0, breakout_index - 20):breakout_index].mean())
+        if not np.isfinite(prior_high) or prior_high <= 0 or breakout_close < prior_high * 1.001:
+            continue
+        breakout_volume_ratio = (
+            breakout_volume / prior_volume
+            if np.isfinite(breakout_volume) and np.isfinite(prior_volume) and prior_volume > 0
+            else np.nan
+        )
+        if np.isfinite(breakout_volume_ratio) and breakout_volume_ratio < 1.02:
+            continue
+
+        pre_trigger_high = high.iloc[breakout_index:current_index]
+        if pre_trigger_high.empty:
+            continue
+        peak_position = breakout_index + int(np.nanargmax(pre_trigger_high.to_numpy(dtype=float)))
+        pullback_start = peak_position + 1
+        if pullback_start >= current_index:
+            continue
+        pullback_low_series = low.iloc[pullback_start:current_index]
+        if pullback_low_series.empty:
+            continue
+        peak = _number(high.iloc[peak_position])
+        pullback_low = _number(pullback_low_series.min())
+        swing_low = _number(low.iloc[max(0, breakout_index - 20):breakout_index].min())
+        leg = peak - swing_low
+        if not np.isfinite(peak) or not np.isfinite(pullback_low) or leg <= max(1e-12, atr14 * 0.20):
+            continue
+        retracement = (peak - pullback_low) / leg
+        pullback_volume = _number(volume.iloc[pullback_start:current_index].mean())
+        base_volume = _number(volume.iloc[max(0, breakout_index - 20):breakout_index].mean())
+        pullback_volume_ratio = (
+            pullback_volume / base_volume
+            if np.isfinite(pullback_volume) and np.isfinite(base_volume) and base_volume > 0
+            else np.nan
+        )
+        restart_volume_ratio = (
+            current_volume / pullback_volume
+            if np.isfinite(current_volume) and np.isfinite(pullback_volume) and pullback_volume > 0
+            else np.nan
+        )
+        # 首回允许小幅回到突破平台下方，但必须重新站回关键支撑。
+        support_floor = max(prior_high * 0.96, ma20 * 0.96 if np.isfinite(ma20) else 0.0)
+        support_ok = pullback_low >= support_floor and latest >= max(prior_high * 0.98, ma20 if np.isfinite(ma20) else 0.0)
+        restart_confirmed = bool(
+            latest > previous_close
+            and latest >= prior_high * 0.98
+            and latest > latest_open
+            and latest_high >= latest
+            and support_ok
+        )
+        return {
+            "strong_pullback_available": True,
+            "breakout_age": int(current_index - breakout_index),
+            "breakout_level": float(prior_high),
+            "breakout_volume_ratio": float(breakout_volume_ratio) if np.isfinite(breakout_volume_ratio) else np.nan,
+            "breakout_peak_gain": float(peak / prior_high - 1.0),
+            "pullback_days": int(current_index - peak_position - 1),
+            "pullback_retracement": float(retracement),
+            "pullback_volume_ratio": float(pullback_volume_ratio) if np.isfinite(pullback_volume_ratio) else np.nan,
+            "pullback_low": float(pullback_low),
+            "pullback_support_ok": bool(support_ok),
+            "restart_confirmed": restart_confirmed,
+            "restart_volume_ratio": float(restart_volume_ratio) if np.isfinite(restart_volume_ratio) else np.nan,
+            "restart_body_pct": float(latest / latest_open - 1.0) if latest_open > 0 else np.nan,
+        }
+
+    return empty
+
+
 def technical_snapshot(history: pd.DataFrame) -> dict | None:
     if history is None or history.empty:
         return None
@@ -183,6 +301,7 @@ def technical_snapshot(history: pd.DataFrame) -> dict | None:
     if not np.isfinite(current) or current <= 0:
         return None
 
+    open_price = _series(frame, "open").reindex(close.index).fillna(close)
     high = _series(frame, "high").reindex(close.index).fillna(close)
     low = _series(frame, "low").reindex(close.index).fillna(close)
     previous_close = close.shift(1)
@@ -220,6 +339,16 @@ def technical_snapshot(history: pd.DataFrame) -> dict | None:
     trade_date = frame.iloc[-1].get("trade_date", "")
     if hasattr(trade_date, "isoformat"):
         trade_date = trade_date.isoformat()
+
+    strong_pullback = _strong_pullback_metrics(
+        close,
+        open_price,
+        high,
+        low,
+        volume,
+        ma20,
+        atr14,
+    )
 
     return {
         "close": current,
@@ -266,6 +395,7 @@ def technical_snapshot(history: pd.DataFrame) -> dict | None:
         "turnover_rate": _number(frame.iloc[-1].get("turnover_rate")),
         "trade_date": str(trade_date),
         "returns60": returns.tail(60).reset_index(drop=True),
+        **strong_pullback,
     }
 
 
@@ -819,7 +949,10 @@ def load_fundamentals(root: Path, as_of: dt.date) -> dict[str, dict]:
     result = {}
     for _, row in data.iterrows():
         code = normalize_code(row.get("股票代码"))
+        industry_value = row.get("所处行业")
+        industry = "" if pd.isna(industry_value) else str(industry_value).strip()
         result[code] = {
+            "industry": industry,
             "roe": _number(row.get("净资产收益率")),
             "operating_cashflow_per_share": _number(row.get("每股经营现金流量")),
             "gross_margin": _number(row.get("销售毛利率")),

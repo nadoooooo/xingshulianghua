@@ -246,6 +246,107 @@ def test_external_stock_universe_is_filtered_before_planning(tmp_path):
     assert all("920045" not in item for item in result["plans"]["stock"]["selected_symbols"])
 
 
+def test_midday_new_listing_repairs_old_schema_error_without_network_request(tmp_path):
+    target = dt.date(2026, 8, 17)
+    now = dt.datetime(2026, 8, 18, 12, 32)
+
+    class NoHistoryRequestAk:
+        calls = 0
+
+        def stock_zh_a_hist(self, **_kwargs):
+            self.calls += 1
+            raise AssertionError("new listing must not request history before its listing day")
+
+    ak = NoHistoryRequestAk()
+    app = _minimal_quant_app(tmp_path, ak, target=target, now=now)
+    (tmp_path / "lists").mkdir(parents=True)
+    pd.DataFrame([
+        {"code": "688826", "name": "N频准", "enabled": True},
+    ]).to_csv(tmp_path / "lists" / "stocks.csv", index=False, encoding="utf-8-sig")
+    _write_json(
+        app.cache_dir / "history_meta" / "stock" / "688826.SH.json",
+        {
+            "asset_type": "stock",
+            "symbol": "688826.SH",
+            "last_attempted_at": "2026-08-18T12:20:00",
+            "last_attempted_target": target.isoformat(),
+            "last_result_rows": 0,
+            "last_error": "stock_zh_a_daily: KeyError: 'date'",
+        },
+    )
+
+    result = update_all_data.run_incremental_history_and_aux(
+        include_aux=False,
+        target_trade_date=target,
+        now=now,
+        universes={"stock": ["688826.SH"], "etf": []},
+        app=app,
+    )
+
+    plan = result["plans"]["stock"]
+    assert ak.calls == 0
+    assert plan["planned_requests"] == 0
+    assert plan["skipped_checked_no_history"] == 1
+    assert plan["skipped_retry_cooldown"] == 0
+    assert result["history"]["stock"]["failed"] == 0
+    state = json.loads(
+        (app.cache_dir / "history_meta" / "stock" / "688826.SH.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert state["last_checked_through"] == target.isoformat()
+    assert state["last_error"] == ""
+
+
+def test_first_day_listing_history_source_lag_is_checked_without_failing_batch(tmp_path):
+    target = dt.date(2026, 8, 18)
+    now = dt.datetime(2026, 8, 18, 15, 40)
+
+    class LaggingHistoryAk:
+        def __init__(self):
+            self.calls = []
+
+        def stock_zh_a_hist(self, **_kwargs):
+            self.calls.append("em")
+            raise RuntimeError("history source has not published the first-day bar")
+
+        def stock_zh_a_hist_tx(self, **_kwargs):
+            self.calls.append("tx")
+            raise IndexError("positional indexers are out-of-bounds")
+
+        def stock_zh_a_daily(self, **_kwargs):
+            self.calls.append("daily")
+            raise KeyError("date")
+
+    ak = LaggingHistoryAk()
+    app = _minimal_quant_app(tmp_path, ak, target=target, now=now)
+    (tmp_path / "lists").mkdir(parents=True)
+    pd.DataFrame([{"code": "688826", "name": "N频准", "enabled": True}]).to_csv(
+        tmp_path / "lists" / "stocks.csv", index=False, encoding="utf-8-sig"
+    )
+
+    result = update_all_data.run_incremental_history_and_aux(
+        include_aux=False,
+        target_trade_date=target,
+        now=now,
+        universes={"stock": ["688826.SH"], "etf": []},
+        app=app,
+    )
+
+    assert ak.calls == []
+    assert result["plans"]["stock"]["planned_requests"] == 0
+    assert result["plans"]["stock"]["skipped_checked_no_history"] == 1
+    assert result["history"]["stock"]["failed"] == 0
+    assert result["history"]["stock"]["checked_no_history"] == 0
+    state = json.loads(
+        (app.cache_dir / "history_meta" / "stock" / "688826.SH.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert state["last_checked_through"] == target.isoformat()
+    assert state["last_error"] == ""
+
+
 def test_etf_history_uses_qfq_tencent_fallback_after_eastmoney_failure(tmp_path):
     target = dt.date(2026, 8, 14)
     now = dt.datetime(2026, 8, 16, 17, 0)
@@ -508,6 +609,92 @@ def test_auxiliary_failures_are_cooled_down_instead_of_retried(tmp_path):
     assert first_summary["failed"] == 4
     assert second_summary["retry_cooldown"] == 4
     assert second_summary["planned"] == 0
+
+
+def test_empty_margin_response_schema_error_is_treated_as_checked_no_rows(tmp_path):
+    target = dt.date(2026, 8, 17)
+    now = dt.datetime(2026, 8, 17, 16, 0)
+
+    class EmptyMarginAk:
+        def stock_lhb_detail_em(self, **_kwargs):
+            return pd.DataFrame()
+
+        def stock_margin_detail_sse(self, **_kwargs):
+            raise ValueError("Length mismatch: Expected axis has 0 elements, new values have 13 elements")
+
+        def stock_notice_report(self, **_kwargs):
+            return pd.DataFrame()
+
+        def stock_hsgt_hist_em(self, **_kwargs):
+            return pd.DataFrame()
+
+    app = _minimal_quant_app(tmp_path, EmptyMarginAk(), target=target, now=now)
+    app.data_cfg.update({"refresh_aux_data": True, "aux_retry_cooldown_minutes": 30})
+
+    app.refresh_aux_data_incrementally(target)
+
+    summary = app.last_aux_update_summary
+    assert summary["failed"] == 0
+    assert summary["components"]["margin"]["status"] == "checked_no_rows"
+    assert summary["components"]["margin"]["error"] == ""
+    state = json.loads((app.cache_dir / "update_meta" / "auxiliary.json").read_text(encoding="utf-8"))
+    assert state["components"]["margin"]["last_checked_through"] == "2026-08-17"
+    assert state["components"]["margin"]["last_error"] == ""
+
+
+def test_optional_auxiliary_failure_warns_without_blocking_core_update(monkeypatch, tmp_path):
+    target = dt.date(2026, 8, 17)
+    fake_app = SimpleNamespace(
+        data_cfg={"calendar_retry_cooldown_minutes": 30, "snapshot_retry_cooldown_minutes": 30},
+    )
+    monkeypatch.setattr(update_all_data, "ROOT", tmp_path)
+    monkeypatch.setattr(update_all_data, "QuantApp", lambda: fake_app)
+    monkeypatch.setattr(
+        update_all_data,
+        "refresh_trade_calendar",
+        lambda *_args, **_kwargs: ([target], target, {"status": "updated", "error": ""}),
+    )
+    monkeypatch.setattr(
+        update_all_data,
+        "refresh_market_snapshots",
+        lambda *_args, **_kwargs: (
+            pd.DataFrame(),
+            pd.DataFrame(),
+            {
+                "stock": {"ok": True, "refreshed": False},
+                "etf": {"ok": True, "refreshed": False},
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        update_all_data,
+        "run_incremental_history_and_aux",
+        lambda **_kwargs: {
+            "history": {
+                "stock": {"failed": 0, "incomplete": 0, "changed_symbols": []},
+                "etf": {"failed": 0, "incomplete": 0, "changed_symbols": []},
+            },
+            "plans": {
+                "stock": {"skipped_retry_cooldown": 0, "skipped_checked_incomplete": 0},
+                "etf": {"skipped_retry_cooldown": 0, "skipped_checked_incomplete": 0},
+            },
+            "incremental_summary": {},
+            "auxiliary": {"failed": 1, "retry_cooldown": 0, "components": {}},
+            "fundamentals": {"errors": [], "retry_cooldown_count": 0},
+        },
+    )
+    monkeypatch.setattr(update_all_data, "sync_database", lambda *_args, **_kwargs: {})
+
+    result = update_all_data.run_incremental_data_update(
+        object(), now=dt.datetime(2026, 8, 17, 16, 35)
+    )
+
+    assert result["ok"] is True
+    assert result["errors"] == []
+    assert result["warnings"] == ["辅助数据更新失败 1 项，已沿用本地缓存继续执行"]
+    saved = json.loads((tmp_path / "data" / "data_update_summary.json").read_text(encoding="utf-8"))
+    assert saved["ok"] is True
+    assert saved["warnings"] == result["warnings"]
 
 
 def test_closed_fundamental_period_with_cache_is_not_downloaded_again(tmp_path):

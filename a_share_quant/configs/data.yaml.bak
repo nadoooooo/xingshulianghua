@@ -4,8 +4,9 @@
 # ---------- 资金与基础筛选 ----------
 capital: 200000                 # 模拟总资金/仓位计算基数，单位：元。
 min_market_cap: 10000000000    # 个股最低总市值，单位：元；10000000000 = 100 亿元。
-min_daily_amount: 100000000    # 个股最低日成交额，单位：元；用于过滤流动性不足股票。
-min_etf_amount: 50000000       # ETF 最低日成交额，单位：元；用于过滤流动性不足 ETF。
+min_etf_scale: 10000000000     # ETF 最低规模，单位：元；10000000000 = 100 亿元。
+min_daily_amount: 100000000    # 个股日成交额参考线，单位：元；只用于策略流动性评分，不缩减正式个股池。
+min_etf_amount: 50000000       # ETF 日成交额参考线，单位：元；只用于策略信号判断，不缩减正式 ETF 池。
 min_history_days: 80           # 生成技术指标所需的最少历史日线条数，单位：交易日。
 exclude_name_keywords:         # 名称中包含以下关键词的股票不进入候选池。
   - "ST"                      # 排除普通 ST 股票。
@@ -14,8 +15,8 @@ exclude_name_keywords:         # 名称中包含以下关键词的股票不进�
 
 # ---------- 当前正式股票池 ----------
 # 页面会实时读取下面两个 CSV，并显示实际启用数量；不再使用旧版十几只内嵌种子名单。
-stock_pool_file: lists/stocks.csv # 正式个股池文件；当前包含约 1000 只启用股票，可直接维护 CSV。
-etf_pool_file: lists/etfs.csv     # 正式 ETF 池文件；当前包含约 100 只启用 ETF，可直接维护 CSV。
+stock_pool_file: lists/stocks.csv # 正式个股池；每日保留全部非 ST/*ST/退市且总市值不低于100亿元的股票。
+etf_pool_file: lists/etfs.csv     # 正式 ETF 池；每日保留全部规模不低于100亿元的 ETF。
 prefer_local_stock_pool: true     # true=以正式个股池为扫描范围；false=尝试全市场实时列表后再筛选。
 
 # ---------- 本地目录与缓存 ----------
@@ -33,6 +34,7 @@ calendar_retry_cooldown_minutes: 30 # 交易日历接口失败后的冷却分钟
 snapshot_retry_cooldown_minutes: 30 # 全市场快照接口失败后的冷却分钟数。
 data_update_workers: 12         # 批量更新个股/ETF历史行情的并发线程数；12 在提速和限流风险之间取上限平衡。
 report_prepare_workers: 12      # 一键生成所有报告时，并发预读本地历史数据并计算公共技术指标。
+report_generation_workers: 3    # 报告生成按算法并行；3个算法同时计算，各算法内部按日报/周报/月报顺序执行。
 
 # ---------- 每日自动增量检查 ----------
 scheduled_incremental_update:   # 控制台内置的“检查并更新增量数据”任务；旧版 scheduled_full_update 仍兼容读取。
