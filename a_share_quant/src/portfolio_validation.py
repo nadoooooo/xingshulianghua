@@ -64,6 +64,21 @@ def _date(value: Any) -> dt.date | None:
         return None
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {str(row[1]) for row in conn.execute(f'PRAGMA table_info("{table}")')}
+    except sqlite3.Error:
+        return set()
+
+
+def _column_expr(columns: set[str], names: tuple[str, ...], alias: str) -> str:
+    available = [f'"{name}"' for name in names if name in columns]
+    if not available:
+        return f'NULL AS "{alias}"'
+    expression = available[0] if len(available) == 1 else f"COALESCE({', '.join(available)})"
+    return f'{expression} AS "{alias}"'
+
+
 def _trade_cycle_key(values: dict) -> str:
     identity = "|".join(str(values.get(key) or "") for key in (
         "algorithm_key", "scope", "symbol", "buy_start", "buy_end", "sell_start", "sell_end",
@@ -469,6 +484,7 @@ def _spot_bar(
     asset = str(asset_type or "stock").lower()
     code = str(symbol or "").split(".")[0].zfill(6)
     table = "etf_spot" if asset == "etf" else "stock_spot"
+    columns = _table_columns(conn, table)
     try:
         if asset == "etf":
             row = conn.execute(
@@ -484,9 +500,19 @@ def _spot_bar(
                 (code,),
             ).fetchone()
         else:
+            select_fields = ", ".join((
+                _column_expr(columns, ("最新价", "zxj"), "close_price"),
+                _column_expr(columns, ("涨跌幅", "zdf"), "change_pct"),
+                _column_expr(columns, ("开盘价",), "open_price"),
+                _column_expr(columns, ("最高价",), "high_price"),
+                _column_expr(columns, ("最低价",), "low_price"),
+                _column_expr(columns, ("昨收",), "previous_close"),
+                _column_expr(columns, ("数据日期",), "quote_date"),
+                _column_expr(columns, ("更新时间",), "updated_at"),
+            ))
             row = conn.execute(
-                """
-                SELECT zxj AS close_price, zdf AS change_pct
+                f"""
+                SELECT {select_fields}
                 FROM stock_spot
                 WHERE substr(code, -6) = ?
                    OR printf('%06d', CAST("代码" AS INTEGER)) = ?
@@ -513,18 +539,20 @@ def _spot_bar(
             updated = pd.to_datetime(values.get("updated_at"), errors="coerce")
             quote_date = updated.date() if not pd.isna(updated) else None
     else:
-        # 个股实时接口没有统一提供开高低和行情日期；文件更新时间可确认它属于哪一天。
-        quote_date = None
+        # 腾讯简表没有开高低，不能用昨收/现价伪造蜡烛；只有实时表确实包含
+        # 当日 OHLC 时才补临时日 K。现价仍可独立用于持仓盯市和页面报价。
+        quote_date = _date(values.get("quote_date"))
         spot_path = root / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv"
-        if spot_path.exists():
+        if quote_date is None and spot_path.exists():
             quote_date = dt.datetime.fromtimestamp(spot_path.stat().st_mtime).date()
         if quote_date is None:
             quote_date = as_of_date
-        change_pct = _float(values.get("change_pct"), 0.0) or 0.0
-        previous_close = close / (1.0 + change_pct / 100.0) if change_pct > -100 else close
-        open_price = previous_close
-        high_price = max(previous_close, close)
-        low_price = min(previous_close, close)
+        open_price = _float(values.get("open_price"))
+        high_price = _float(values.get("high_price"))
+        low_price = _float(values.get("low_price"))
+        previous_close = _float(values.get("previous_close"))
+        if any(value is None or value <= 0 for value in (open_price, high_price, low_price)):
+            return pd.DataFrame()
 
     # A-share/ETF 不在周末开市。部分实时文件会在周末被刷新，但那只是
     # 上一个收盘价，不能伪造一根周末 K 线或把持仓标记到周末。
@@ -1992,10 +2020,15 @@ def portfolio_trade_detail_payload(root: Path, db_path: Path, trade_id: str) -> 
                     LIMIT 1
                 """, (code,)).fetchone()
             else:
-                spot_quote = conn.execute("""
-                    SELECT COALESCE("最新价", zxj) AS current_price,
-                           COALESCE("涨跌幅", zdf) AS change_pct,
-                           NULL AS quote_date, NULL AS updated_at
+                columns = _table_columns(conn, "stock_spot")
+                select_fields = ", ".join((
+                    _column_expr(columns, ("最新价", "zxj"), "current_price"),
+                    _column_expr(columns, ("涨跌幅", "zdf"), "change_pct"),
+                    _column_expr(columns, ("数据日期",), "quote_date"),
+                    _column_expr(columns, ("更新时间",), "updated_at"),
+                ))
+                spot_quote = conn.execute(f"""
+                    SELECT {select_fields}
                     FROM stock_spot
                     WHERE substr(code, -6) = ?
                        OR printf('%06d', CAST("代码" AS INTEGER)) = ?
@@ -2034,12 +2067,24 @@ def portfolio_trade_detail_payload(root: Path, db_path: Path, trade_id: str) -> 
     if spot_quote is not None and _float(spot_quote["current_price"]) is not None:
         latest_history_date = history.iloc[-1]["trade_date"].isoformat() if not history.empty else None
         updated_at = str(spot_quote["updated_at"] or "")
+        quote_date = str(spot_quote["quote_date"] or updated_at[:10] or "")
+        if not quote_date and str(trade.get("asset_type") or "stock").lower() == "stock":
+            spot_path = root / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv"
+            if spot_path.exists():
+                quote_date = dt.datetime.fromtimestamp(spot_path.stat().st_mtime).date().isoformat()
         quote = {
             "current_price": round(float(spot_quote["current_price"]), 4),
             "change_pct": round(float(_float(spot_quote["change_pct"], 0.0) or 0.0), 4),
-            "quote_date": str(spot_quote["quote_date"] or updated_at[:10] or latest_history_date or ""),
+            "quote_date": quote_date or latest_history_date or "",
             "updated_at": updated_at or None,
             "source": "实时行情",
+            "history_through": latest_history_date,
+            "candle_note": (
+                "个股实时源缺少可靠开高低，今日未收盘行情只显示现价，不伪造当日K线。"
+                if quote_date and latest_history_date and quote_date > latest_history_date
+                and str(trade.get("asset_type") or "stock").lower() == "stock"
+                else None
+            ),
         }
     elif not history.empty:
         current_price = float(history.iloc[-1]["close"])

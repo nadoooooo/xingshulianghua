@@ -290,7 +290,7 @@ def _strong_pullback_metrics(
     return empty
 
 
-def technical_snapshot(history: pd.DataFrame) -> dict | None:
+def technical_snapshot(history: pd.DataFrame, *, include_strong_pullback: bool = True) -> dict | None:
     if history is None or history.empty:
         return None
     frame = history.copy().sort_values("trade_date") if "trade_date" in history.columns else history.copy()
@@ -348,7 +348,21 @@ def technical_snapshot(history: pd.DataFrame) -> dict | None:
         volume,
         ma20,
         atr14,
-    )
+    ) if include_strong_pullback else {
+        "strong_pullback_available": False,
+        "breakout_age": np.nan,
+        "breakout_level": np.nan,
+        "breakout_volume_ratio": np.nan,
+        "breakout_peak_gain": np.nan,
+        "pullback_days": np.nan,
+        "pullback_retracement": np.nan,
+        "pullback_volume_ratio": np.nan,
+        "pullback_low": np.nan,
+        "pullback_support_ok": False,
+        "restart_confirmed": False,
+        "restart_volume_ratio": np.nan,
+        "restart_body_pct": np.nan,
+    }
 
     return {
         "close": current,
@@ -444,7 +458,10 @@ def rank_stock_records(records: list[dict], config: dict | None = None) -> pd.Da
     cfg = merged_config(config)["stock"]
     rows = []
     for record in records:
-        metrics = record.get("metrics") or technical_snapshot(record.get("history"))
+        metrics = record.get("metrics") or technical_snapshot(
+            record.get("history"),
+            include_strong_pullback=bool(record.get("include_strong_pullback", True)),
+        )
         if not metrics:
             continue
         row = {key: value for key, value in record.items() if key not in {"history", "metrics"}}

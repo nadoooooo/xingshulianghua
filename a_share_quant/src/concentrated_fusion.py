@@ -1,6 +1,6 @@
 """“单吊·趋势加速与回撤再启动”集中持仓裁决。
 
-算法使用严格首回、趋势加速和建设性回调三条入口，统一经过质量、市场状态、
+算法只使用趋势加速和建设性回调两条入口，统一经过质量、市场状态、
 结构止损和盈亏比约束。模块不读取周期顶底概率，输出始终为0、1或2只股票。
 """
 
@@ -14,7 +14,7 @@ import pandas as pd
 
 
 ALGORITHM_KEY = "concentrated_fusion"
-ENGINE_VERSION = "concentrated_trend_acceleration_v5"
+ENGINE_VERSION = "concentrated_trend_acceleration_v6"
 
 DEFAULT_CONFIG = {
     "maximum_holdings": 2,
@@ -52,6 +52,9 @@ DEFAULT_CONFIG = {
     "minimum_restart_body_pct": 0.001,
     "maximum_restart_body_pct": 0.075,
     "maximum_stop_risk": 0.050,
+    "initial_stop_max_risk": 0.045,
+    "continuation_stop_atr": 0.35,
+    "acceleration_stop_atr": 0.50,
     "continuation_minimum_market_position": 0.55,
     "acceleration_minimum_market_position": 0.35,
     "full_single_maximum_stop_risk": 0.025,
@@ -211,7 +214,7 @@ def select_concentrated_signals(
         "position_mode": "空仓",
         "rejection_counts": {},
         "market_position": round(market_position, 4),
-        "setup_label": "趋势加速 + 严格首回 + 建设性回调三入口",
+        "setup_label": "趋势加速 + 建设性回调两入口",
     }
 
     def reject(reason: str) -> None:
@@ -244,12 +247,9 @@ def select_concentrated_signals(
         if bool(factors.get("limit_blocked")):
             reject("涨停或追价风险")
             continue
+        # 强势首回路线已停用。保留字段读取仅为兼容历史因子快照，不能重新进入候选。
         pullback_detected = bool(factors.get("strong_pullback_available"))
-        strong_setup = bool(
-            pullback_detected
-            and factors.get("pullback_support_ok")
-            and factors.get("restart_confirmed")
-        )
+        strong_setup = False
         ret5 = _number(factors.get("ret5"))
         ret1 = _number(factors.get("ret1"), 0.0)
         volume_ratio20 = _number(factors.get("volume_ratio20"))
@@ -294,21 +294,12 @@ def select_concentrated_signals(
             and (bool(factors.get("breakout20")) or near_breakout20)
         )
         if not strong_setup and not continuation_setup and not acceleration_setup:
-            if pullback_detected and not bool(factors.get("pullback_support_ok")):
-                reject("回踩破坏支撑")
-            elif pullback_detected and not bool(factors.get("restart_confirmed")):
-                reject("尚未重新转强")
-            else:
-                reject("没有有效趋势买点")
+            reject("没有有效趋势买点")
             continue
 
-        # 同一标的可能同时具备首回和加速形态。加速形态的触发更接近
-        # 当前可执行价格，优先使用它，避免首回硬条件阻断新高确认。
         setup_route = (
             "trend_acceleration"
             if acceleration_setup
-            else "strong_pullback"
-            if strong_setup
             else "constructive_continuation"
         )
 
@@ -360,49 +351,20 @@ def select_concentrated_signals(
             reject("距离均线过远")
             continue
 
-        if setup_route == "strong_pullback":
-            bounds = [
-                ("breakout_age", "minimum_breakout_age", "maximum_breakout_age", "突破时间不合格"),
-                ("breakout_volume_ratio", "minimum_breakout_volume_ratio", "maximum_breakout_volume_ratio", "突破量能不合格"),
-                ("breakout_peak_gain", "minimum_breakout_peak_gain", "maximum_breakout_peak_gain", "突破幅度不合格"),
-                ("pullback_days", "minimum_pullback_days", "maximum_pullback_days", "回踩天数不合格"),
-                ("pullback_retracement", "minimum_pullback_retracement", "maximum_pullback_retracement", "回踩深度不合格"),
-                ("restart_body_pct", "minimum_restart_body_pct", "maximum_restart_body_pct", "再启动K线不合格"),
-            ]
-            failed = False
-            for value_key, minimum_key, maximum_key, reason in bounds:
-                value = _number(factors.get(value_key))
-                if not _number(config.get(minimum_key), -np.inf) <= value <= _number(config.get(maximum_key), np.inf):
-                    reject(reason)
-                    failed = True
-                    break
-            if failed:
-                continue
-            if _number(factors.get("pullback_volume_ratio"), np.inf) > _number(config.get("maximum_pullback_volume_ratio"), 1.35):
-                reject("回踩没有缩量")
-                continue
-            if _number(factors.get("restart_volume_ratio"), 0.0) < _number(config.get("minimum_restart_volume_ratio"), 0.85):
-                reject("再启动量能不足")
-                continue
-
         atr = _number(factors.get("atr14"), price * 0.025)
-        pullback_low = _number(factors.get("pullback_low"))
-        if setup_route == "strong_pullback":
-            stop = pullback_low - max(0.10 * atr, price * 0.002)
-            reward_risk = _number(config.get("target_reward_risk"), 2.00)
-        elif acceleration_setup:
+        if acceleration_setup:
             support = max(ma20, ma60) if np.isfinite(ma20) and np.isfinite(ma60) else price * 0.97
-            stop = max(support - 0.80 * atr, price * (1.0 - _number(config.get("maximum_stop_risk"), 0.050)))
+            stop = max(support - _number(config.get("acceleration_stop_atr"), 0.50) * atr, price * (1.0 - _number(config.get("initial_stop_max_risk"), 0.045)))
             reward_risk = _number(config.get("acceleration_target_reward_risk"), 2.20)
         else:
             support = max(ma20, ma60) if np.isfinite(ma20) and np.isfinite(ma60) else price * 0.97
-            stop = max(support - 0.65 * atr, price * (1.0 - _number(config.get("maximum_stop_risk"), 0.050)))
+            stop = max(support - _number(config.get("continuation_stop_atr"), 0.35) * atr, price * (1.0 - _number(config.get("initial_stop_max_risk"), 0.045)))
             reward_risk = _number(config.get("target_reward_risk"), 2.00)
         if not np.isfinite(stop) or stop <= 0 or stop >= price:
             reject("没有有效结构止损")
             continue
         stop_risk = (price - stop) / price
-        if stop_risk > _number(config.get("maximum_stop_risk"), 0.050):
+        if stop_risk > _number(config.get("initial_stop_max_risk"), _number(config.get("maximum_stop_risk"), 0.050)):
             reject("结构止损距离过大")
             continue
         target = price + reward_risk * (price - stop)
@@ -414,8 +376,6 @@ def select_concentrated_signals(
         setup = (
             _acceleration_setup_score(factors)
             if setup_route == "trend_acceleration"
-            else _setup_score(factors)
-            if setup_route == "strong_pullback"
             else _continuation_setup_score(factors)
         )
         trend = float(np.clip(50.0 + r2_60 * 35.0 + min(ret60, 0.30) / 0.30 * 15.0, 0.0, 100.0))
@@ -501,24 +461,14 @@ def select_concentrated_signals(
         signal_base = _number(getattr(signal, "base_score", getattr(signal, "score", 0.0)), 0.0)
         close = _number(factors.get("close"), getattr(signal, "entry_price", 0.0))
         setup_label = {
-            "strong_pullback": "强势突破后首次缩量回踩再启动",
             "trend_acceleration": "趋势加速温和突破",
             "constructive_continuation": "建设性回调/温和突破",
         }[meta["setup_route"]]
         signal_route_label = {
-            "strong_pullback": "强势首回",
             "trend_acceleration": "趋势加速",
             "constructive_continuation": "建设性回调",
         }[meta["setup_route"]]
-        if meta["setup_route"] == "strong_pullback":
-            route_detail = (
-                f"突破距今{int(_number(factors.get('breakout_age'), 0))}日，"
-                f"回踩{int(_number(factors.get('pullback_days'), 0))}日、"
-                f"回撤突破段{_number(factors.get('pullback_retracement'), 0):.1%}、"
-                f"回踩量比{_number(factors.get('pullback_volume_ratio'), 0):.2f}、"
-                f"再启动量比{_number(factors.get('restart_volume_ratio'), 0):.2f}"
-            )
-        elif meta["setup_route"] == "trend_acceleration":
+        if meta["setup_route"] == "trend_acceleration":
             route_detail = (
                 f"20日涨幅{_number(factors.get('ret20'), 0):.1%}、"
                 f"5日涨幅{_number(factors.get('ret5'), 0):.1%}、"
@@ -558,8 +508,8 @@ def select_concentrated_signals(
                 "A股T+1下买入当日无法止损，禁止向下补仓。"
             ),
             take_profit_rule=(
-                f"初始目标{meta['reward_risk']:.1f}R；盈利达到1R后保护成本，达到1.5R后分段兑现，"
-                "剩余仓位按2ATR跟踪；4个交易日未达到0.5R执行时间止损。"
+                f"初始目标{meta['reward_risk']:.1f}R；盈利达到1R后保护成本，达到1.5R后锁定至少0.5R，"
+                "剩余仓位按1.8ATR跟踪；3个交易日未达到0.5R执行时间止损，最长持有8日。"
             ),
             market_regime_bucket=str(market.get("regime") or "range"),
             cycle_used=False,

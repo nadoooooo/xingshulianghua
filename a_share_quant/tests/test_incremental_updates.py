@@ -104,6 +104,16 @@ def test_holiday_snapshot_reuses_last_close_bucket():
     assert snapshot_bucket(now, target, is_trading_day=False) == "2026-09-30@close"
 
 
+def test_trading_day_snapshot_uses_multiple_intraday_buckets():
+    target = dt.date(2026, 8, 20)
+    assert snapshot_bucket(dt.datetime(2026, 8, 20, 9, 40), target) == "2026-08-20@open"
+    assert snapshot_bucket(dt.datetime(2026, 8, 20, 10, 35), target) == "2026-08-20@morning"
+    assert snapshot_bucket(dt.datetime(2026, 8, 20, 11, 35), target) == "2026-08-20@midday"
+    assert snapshot_bucket(dt.datetime(2026, 8, 20, 13, 35), target) == "2026-08-20@afternoon"
+    assert snapshot_bucket(dt.datetime(2026, 8, 20, 14, 35), target) == "2026-08-20@late"
+    assert snapshot_bucket(dt.datetime(2026, 8, 20, 15, 20), target) == "2026-08-20@close"
+
+
 def test_trade_calendar_is_downloaded_once_then_reused_same_day(tmp_path):
     class CalendarAk:
         calls = 0
@@ -471,6 +481,91 @@ def test_empty_history_response_is_not_requested_twice_for_same_target(tmp_path)
     assert first["history"]["stock"]["checked_no_history"] == 1
     assert second["plans"]["stock"]["skipped_checked_no_history"] == 1
     assert second["plans"]["stock"]["planned_requests"] == 0
+
+
+def test_legacy_history_overclaim_is_retried_on_next_day(tmp_path):
+    cache = tmp_path / "cache"
+    target = dt.date(2026, 8, 19)
+    start = dt.date(2019, 1, 1)
+    (cache / "stock_hist").mkdir(parents=True)
+    _history_frame(dt.date(2026, 8, 18)).to_csv(
+        cache / "stock_hist" / "600001_SH.csv", index=False
+    )
+    _write_json(
+        cache / "history_meta" / "stock" / "600001.SH.json",
+        {
+            "requested_start": start.isoformat(),
+            "latest_available": "2026-08-18",
+            "last_checked_through": target.isoformat(),
+            "last_attempted_target": target.isoformat(),
+            "last_attempted_at": "2026-08-19T15:40:00",
+            "last_result_rows": 12,
+            "rows": 100,
+            "last_error": "",
+        },
+    )
+
+    plan = plan_history_updates(
+        cache,
+        "stock",
+        ["600001.SH"],
+        target,
+        start,
+        now=dt.datetime(2026, 8, 20, 12, 0),
+    )
+
+    assert plan["planned_requests"] == 1
+    assert plan["incremental"] == 1
+    assert plan["details"][0]["legacy_overclaim"] is True
+
+
+def test_lagging_history_source_continues_to_fallback_source(tmp_path):
+    target = dt.date(2026, 8, 19)
+    now = dt.datetime(2026, 8, 20, 12, 0)
+
+    class MixedHistoryAk:
+        def __init__(self):
+            self.calls = []
+
+        def stock_zh_a_hist(self, **_kwargs):
+            self.calls.append("em")
+            return _history_frame(dt.date(2026, 8, 18), close=10.0)
+
+        def stock_zh_a_hist_tx(self, **_kwargs):
+            self.calls.append("tx")
+            return _history_frame(target, close=10.5)
+
+    ak = MixedHistoryAk()
+    app = _minimal_quant_app(tmp_path, ak, target=target, now=now)
+    history = app._get_stock_hist("600001.SH")
+    meta = app._read_history_coverage("stock", "600001.SH")
+
+    assert ak.calls == ["em", "tx"]
+    assert pd.Timestamp(history["trade_date"].max()).date() == target
+    assert meta["latest_available"] == target.isoformat()
+    assert meta["last_checked_through"] == target.isoformat()
+
+
+def test_all_lagging_history_sources_are_warning_not_failure(tmp_path):
+    target = dt.date(2026, 8, 19)
+    previous = dt.date(2026, 8, 18)
+    start = dt.date(2019, 1, 1)
+    now = dt.datetime(2026, 8, 20, 16, 0)
+
+    class LaggingHistoryAk:
+        def stock_zh_a_hist(self, **_kwargs):
+            return _history_frame(previous)
+
+    app = _minimal_quant_app(tmp_path, LaggingHistoryAk(), target=target, now=now)
+    _write_complete_history(app, "600001.SH", previous, start)
+    plan = plan_history_updates(app.cache_dir, "stock", ["600001.SH"], target, start, now=now)
+    result = update_all_data._update_history_assets(
+        app, {"stock": plan, "etf": {"selected_symbols": []}}
+    )
+
+    assert result["stock"]["source_lag"] == 1
+    assert result["stock"]["failed"] == 0
+    assert result["stock"]["incomplete"] == 0
 
 
 def test_failed_initial_backfill_enters_cooldown(tmp_path):

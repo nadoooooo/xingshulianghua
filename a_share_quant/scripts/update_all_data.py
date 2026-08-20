@@ -28,6 +28,7 @@ from src.quant_app import (
     _normalize_code,
 )
 from src.multi_timeframe_strategy import refresh_fundamental_cache
+from src.runtime_paths import nonblocking_process_lock
 from src.symbols import is_beijing_stock
 
 
@@ -464,8 +465,10 @@ def _update_history_assets(app: QuantApp, plans: dict[str, dict]) -> dict[str, d
             "updated": 0,
             "checked_no_rows": 0,
             "checked_no_history": 0,
-            "failed": 0,
-            "incomplete": 0,
+                    "failed": 0,
+                    "deferred": 0,
+                    "incomplete": 0,
+            "source_lag": 0,
             "ready_after": 0,
             "changed_symbols": [],
             "details": [],
@@ -483,6 +486,11 @@ def _update_history_assets(app: QuantApp, plans: dict[str, dict]) -> dict[str, d
         for asset_type, plan in plans.items()
         for symbol in plan.get("selected_symbols", [])
     ]
+    planned_modes = {
+        (asset_type, str(item.get("symbol") or "")): str(item.get("mode") or "")
+        for asset_type, plan in plans.items()
+        for item in plan.get("details", [])
+    }
     if not selected:
         return results
 
@@ -518,8 +526,18 @@ def _update_history_assets(app: QuantApp, plans: dict[str, dict]) -> dict[str, d
                     "latest_available": latest.isoformat() if latest else "",
                     "error": error,
                 })
-                if error and attempted_target == target_end and (checked is None or checked < target_end):
-                    status = "failed"
+                source_lag = error.startswith("history source has not published ")
+                plan_mode = planned_modes.get((asset_type, symbol), "")
+                if error and not source_lag and attempted_target == target_end and (checked is None or checked < target_end):
+                    status = "deferred" if _is_deferred_history_error(error) else "failed"
+                elif source_lag and plan_mode != "initial_backfill" and (result_rows > 0 or rows > 0):
+                    # 源接口只返回了上一交易日：这是供应商发布时间差，
+                    # 不是网络/程序失败。下一轮补抓会再次确认目标日。
+                    status = "source_lag"
+                elif not coverage_ok and rows > 0:
+                    # 只有近期片段、尚未确认统一历史起点的标的仍是真正不完整，
+                    # 不能因目标日数据源延迟而降级成普通等待状态。
+                    status = "incomplete"
                 elif checked is not None and checked >= target_end:
                     if rows <= 0:
                         # 新上市、已退市或源接口明确无该标的数据：当天不再重复访问。
@@ -544,8 +562,13 @@ def _update_history_assets(app: QuantApp, plans: dict[str, dict]) -> dict[str, d
                 ):
                     bucket["ready_after"] += 1
             except Exception as exc:
-                detail.update({"status": "failed", "error": f"{type(exc).__name__}: {exc}"})
-                bucket["failed"] += 1
+                error = f"{type(exc).__name__}: {exc}"
+                if _is_deferred_history_error(error):
+                    detail.update({"status": "deferred", "error": error})
+                    bucket["deferred"] += 1
+                else:
+                    detail.update({"status": "failed", "error": error})
+                    bucket["failed"] += 1
             bucket["details"].append(detail)
             if bucket["processed"] % 50 == 0 or bucket["processed"] == bucket["planned_requests"]:
                 print(
@@ -557,6 +580,18 @@ def _update_history_assets(app: QuantApp, plans: dict[str, dict]) -> dict[str, d
         bucket["changed_symbols"] = list(dict.fromkeys(bucket["changed_symbols"]))
         bucket["details"].sort(key=lambda item: item["symbol"])
     return results
+
+
+def _is_deferred_history_error(error: str) -> bool:
+    """临时断连或限流只影响单标的，保留缓存并在下一批补抓。"""
+    text = str(error or "").lower()
+    markers = (
+        "brokenpipeerror", "broken pipe", "connectionreseterror",
+        "connection aborted", "connection reset", "remotedisconnected",
+        "timeout", "timed out", "temporarily unavailable", "rate limit",
+        "too many requests", "429", "502", "503", "504",
+    )
+    return any(marker in text for marker in markers)
 
 
 def write_history_audit(app: QuantApp, universes: dict[str, list[str]]) -> dict:
@@ -698,7 +733,9 @@ def _compact_history_summary(plan: dict, result: dict) -> dict:
         "checked_no_rows": int(result.get("checked_no_rows") or 0),
         "checked_no_history": int(result.get("checked_no_history") or 0),
         "failed": int(result.get("failed") or 0),
+        "deferred": int(result.get("deferred") or 0),
         "incomplete": int(result.get("incomplete") or 0),
+        "source_lag": int(result.get("source_lag") or 0),
         "ready_after": int(result.get("ready_after") or 0),
         "changed_symbols": len(result.get("changed_symbols") or []),
     })
@@ -765,8 +802,9 @@ def run_incremental_history_and_aux(
                     "updated": 0,
                     "checked_no_rows": 0,
                     "checked_no_history": 0,
-                    "failed": 0,
-                    "incomplete": 0,
+            "failed": 0,
+            "deferred": 0,
+            "incomplete": 0,
                     "ready_after": 0,
                     "changed_symbols": [],
                     "details": [],
@@ -1094,6 +1132,25 @@ def write_update_summary(
     return payload
 
 
+def merge_update_summary(*, counts: dict[str, int] | None = None, **changes) -> dict:
+    """更新单个数据维护阶段的状态，同时保留其他阶段最近一次摘要。"""
+    current = read_json(ROOT / "data" / "data_update_summary.json")
+    snapshots = changes.get("snapshots", current.get("snapshots") or current.get("list_refresh") or {})
+    return write_update_summary(
+        snapshots,
+        counts if counts is not None else current.get("database_counts", {}),
+        target_trade_date=changes.get("target_trade_date", current.get("target_trade_date", "")),
+        calendar=changes.get("calendar", current.get("calendar", {})),
+        snapshots=snapshots,
+        incremental_summary=changes.get("incremental_summary", current.get("incremental_summary", {})),
+        auxiliary=changes.get("auxiliary", current.get("auxiliary", {})),
+        fundamentals=changes.get("fundamentals", current.get("fundamentals", {})),
+        ok=changes.get("ok", current.get("ok", True)),
+        errors=changes.get("errors", current.get("errors", [])),
+        warnings=changes.get("warnings", current.get("warnings", [])),
+    )
+
+
 def run_incremental_data_update(ak, *, now: dt.datetime | None = None) -> dict:
     """完整数据维护入口：检查全部范围，但只下载和入库缺失增量。"""
     current = (now or dt.datetime.now()).replace(tzinfo=None)
@@ -1206,15 +1263,27 @@ def run_incremental_data_update(ak, *, now: dt.datetime | None = None) -> dict:
     for asset_type, result in incremental["history"].items():
         if int(result.get("failed") or 0):
             errors.append(f"{asset_type} 历史增量失败 {int(result.get('failed') or 0)} 个")
-        if int(result.get("incomplete") or 0):
-            errors.append(f"{asset_type} 历史增量未完整确认 {int(result.get('incomplete') or 0)} 个")
+        deferred = int(result.get("deferred") or 0)
+        if deferred:
+            warnings.append(f"{asset_type} 有 {deferred} 个标的连接中断，已保留旧缓存并安排后续重试")
+        incomplete = int(result.get("incomplete") or 0)
+        source_lag = int(result.get("source_lag") or 0)
+        # 源滞后、首日上市和历史起始范围未证明都只影响个别标的，
+        # 不应阻断全市场快照和其他历史增量；真正请求失败仍在上面报错。
+        genuine_incomplete = max(0, incomplete - source_lag)
+        if genuine_incomplete:
+            warnings.append(f"{asset_type} 有 {genuine_incomplete} 个标的历史起始范围待补齐")
+        if source_lag:
+            warnings.append(
+                f"{asset_type} 数据源暂未发布目标交易日，{source_lag} 个标的等待下一批更新"
+            )
         plan = incremental["plans"].get(asset_type, {})
         cooldown_count = int(plan.get("skipped_retry_cooldown") or 0)
         if cooldown_count:
-            errors.append(f"{asset_type} 历史增量仍在失败冷却期 {cooldown_count} 个")
+            warnings.append(f"{asset_type} 有 {cooldown_count} 个标的处于失败冷却期，已保留旧缓存并等待下一轮重试")
         checked_incomplete = int(plan.get("skipped_checked_incomplete") or 0)
         if checked_incomplete:
-            errors.append(f"{asset_type} 历史起始范围尚未完整确认 {checked_incomplete} 个")
+            warnings.append(f"{asset_type} 有 {checked_incomplete} 个标的历史起始范围尚未完整确认")
     auxiliary = incremental.get("auxiliary") or {}
     if int(auxiliary.get("failed") or 0):
         warnings.append(
@@ -1265,7 +1334,11 @@ def run_incremental_data_update(ak, *, now: dt.datetime | None = None) -> dict:
 if __name__ == "__main__":
     import akshare as ak
 
-    result = run_incremental_data_update(ak)
+    with nonblocking_process_lock(ROOT / "data" / "runtime" / "data_update.lock") as acquired:
+        if not acquired:
+            print("incremental_update_skipped=another_update_process_running")
+            raise SystemExit(0)
+        result = run_incremental_data_update(ak)
     print(f"target_trade_date={result['target_trade_date']}")
     for asset_type in ("stock", "etf"):
         item = result["incremental"]["incremental_summary"].get(f"{asset_type}_history", {})

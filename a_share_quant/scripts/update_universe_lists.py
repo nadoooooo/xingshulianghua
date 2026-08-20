@@ -338,10 +338,14 @@ def update_stocks(ak, root: Path = ROOT, *, require_fresh_snapshot: bool = False
     # 全市场接口即使返回北交所，也不写入本地快照缓存。
     df = df[~df["code"].map(is_beijing_stock)].copy()
     cache = raw.loc[df.index].copy()
+    snapshot_time = pd.Timestamp.now(tz="Asia/Shanghai")
     for column, values in {
         "代码": df["code"], "名称": df["name"], "最新价": df["price"],
         "涨跌幅": df["pct_change"], "成交额": df["amount"], "总市值": df["market_cap"],
         "流通市值": df["float_market_cap"], "市盈率-动态": df["pe_ttm"], "市净率": df["pb"],
+        "数据日期": snapshot_time.date().isoformat(),
+        "更新时间": snapshot_time.isoformat(timespec="seconds"),
+        "行情源": source_func or "未知实时接口",
     }.items():
         cache[column] = values
     cache.to_csv(spot_path, index=False, encoding="utf-8-sig")

@@ -65,6 +65,7 @@ from src.portfolio_engine import (
     upsert_portfolio_holding,
 )
 from src.portfolio_validation import (
+    _spot_bar,
     ensure_portfolio_validation_schema,
     industry_volume_ranking_payload,
     portfolio_pnl_calendar_payload,
@@ -188,9 +189,41 @@ def test_dashboard_contains_editable_algorithm_guide_tabs_and_local_api():
 
 def test_full_update_runs_at_midday_and_after_close():
     config = dashboard_server._data_update_config()
-    assert {"12:00", "15:40"}.issubset(config["times"])
-    assert "12:30" not in config["times"]
+    assert config["times"] == ["12:00", "20:30"]
+    assert config["snapshot_times"] == []
+    assert config["history_retry_times"] == []
     assert config["run_missed_after_start"] is True
+
+
+def test_snapshot_command_does_not_generate_reports_or_revalue_portfolio(monkeypatch, tmp_path):
+    db_path = tmp_path / "quant.sqlite"
+    calls = []
+
+    monkeypatch.setattr(
+        dashboard_server.subprocess,
+        "run",
+        lambda *_args, **_kwargs: calls.append("snapshot") or SimpleNamespace(returncode=0, stdout="snapshot complete"),
+    )
+    monkeypatch.setattr(
+        dashboard_server,
+        "generate_all_reports",
+        lambda **_kwargs: calls.append("reports"),
+    )
+    monkeypatch.setattr(
+        dashboard_server,
+        "update_portfolio_validation",
+        lambda *_args, **_kwargs: calls.append("validation"),
+    )
+
+    result = dashboard_server.execute_data_update(
+        "update_market_snapshot",
+        "scheduled@09:40/snapshot",
+        schedule_key="2026-08-20@09:40@snapshot",
+        db_path=db_path,
+    )
+
+    assert result["ok"] is True
+    assert calls == ["snapshot"]
 
 
 def test_scheduled_report_periods_split_midday_and_after_close():
@@ -3305,6 +3338,71 @@ def test_midday_defers_window_end_but_keeps_stop_and_target_exits_active():
     assert targeted["exit_reason"] == "predicted_sell"
 
 
+def test_concentrated_dynamic_exit_uses_time_stop_and_profit_protection():
+    cfg = _zero_cost_backtest_config()
+    weak = evaluate_recommendation(
+        _backtest_item(
+            strategy_name="concentrated_fusion",
+            signal_type="单吊·建设性回调·半仓一只",
+            stop_loss=9.5,
+            invalid_price=9.5,
+            sell_end="2026-07-20",
+        ),
+        _backtest_history([
+            ("2026-07-01", 10.0, 10.1, 9.9, 10.0),
+            ("2026-07-02", 10.0, 10.1, 9.9, 10.0),
+            ("2026-07-03", 10.0, 10.15, 9.95, 10.1),
+            ("2026-07-06", 10.1, 10.2, 10.0, 10.05),
+        ]),
+        dt.date(2026, 7, 6),
+        cfg,
+    )
+    assert weak["exit_reason"] == "time_stop"
+    assert weak["holding_trade_days"] == 3
+
+    protected = evaluate_recommendation(
+        _backtest_item(
+            strategy_name="concentrated_fusion",
+            signal_type="单吊·趋势加速·半仓一只",
+            stop_loss=9.5,
+            invalid_price=9.5,
+            sell_end="2026-07-20",
+        ),
+        _backtest_history([
+            ("2026-07-01", 10.0, 10.1, 9.9, 10.0),
+            ("2026-07-02", 10.1, 10.6, 10.0, 10.5),
+            ("2026-07-03", 10.0, 10.2, 9.9, 10.0),
+        ]),
+        dt.date(2026, 7, 3),
+        cfg,
+    )
+    assert protected["exit_reason"] == "breakeven_stop_gap"
+    assert protected["exit_price"] == 10.0
+
+
+def test_concentrated_dynamic_exit_locks_half_r_after_one_and_half_r():
+    cfg = _zero_cost_backtest_config()
+    result = evaluate_recommendation(
+        _backtest_item(
+            strategy_name="concentrated_fusion",
+            signal_type="单吊·趋势加速·半仓一只",
+            stop_loss=9.5,
+            invalid_price=9.5,
+            sell_end="2026-07-20",
+        ),
+        _backtest_history([
+            ("2026-07-01", 10.0, 10.1, 9.9, 10.0),
+            ("2026-07-02", 10.1, 10.8, 10.0, 10.7),
+            ("2026-07-03", 10.4, 10.5, 10.2, 10.3),
+        ]),
+        dt.date(2026, 7, 3),
+        cfg,
+    )
+    assert result["exit_reason"] == "profit_lock_stop"
+    assert result["exit_price"] == 10.25
+    assert result["return_pct"] == 2.5
+
+
 def test_cycle_top_warning_backtest_scores_avoided_loss_instead_of_buying():
     result = evaluate_recommendation(
         _backtest_item(cycle_signal="top", entry_price=5.0),
@@ -4765,10 +4863,17 @@ def test_portfolio_validation_uses_intraday_spot_as_temporary_today_bar(tmp_path
         conn.execute("INSERT INTO stock_hist VALUES ('600001.SH', '2026-08-12', 10, 10.2, 9.8, 10)")
         conn.execute("""
             CREATE TABLE stock_spot (
-                code TEXT, zxj REAL, zdf REAL, "代码" INTEGER
+                code TEXT, zxj REAL, zdf REAL, "代码" INTEGER,
+                "开盘价" REAL, "最高价" REAL, "最低价" REAL, "昨收" REAL,
+                "数据日期" TEXT, "更新时间" TEXT
             )
         """)
-        conn.execute("INSERT INTO stock_spot VALUES ('sh600001', 10.8, 8.0, 600001)")
+        conn.execute("""
+            INSERT INTO stock_spot VALUES (
+                'sh600001', 10.8, 8.0, 600001, 10.1, 10.9, 10.0, 10.0,
+                '2026-08-13', '2026-08-13T12:30:00+08:00'
+            )
+        """)
         conn.execute("""
             INSERT INTO portfolio_simulated_trades (
                 trade_id, decision_id, created_at, recommendation_date, scope,
@@ -4795,6 +4900,20 @@ def test_portfolio_validation_uses_intraday_spot_as_temporary_today_bar(tmp_path
     detail = portfolio_trade_detail_payload(root, db_path, "intraday-1")
     assert detail["candles"][-1]["date"] == "2026-08-13"
     assert detail["quote"]["quote_date"] == "2026-08-13"
+
+
+def test_stock_spot_without_real_ohlc_does_not_fabricate_intraday_candle(tmp_path):
+    root = tmp_path / "project"
+    spot_path = root / "data" / "cache" / "spot" / "stock_zh_a_spot_em.csv"
+    spot_path.parent.mkdir(parents=True)
+    spot_path.write_text("code,zxj,zdf\nsh600001,10.8,8.0\n", encoding="utf-8")
+    with sqlite3.connect(":memory:") as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute('CREATE TABLE stock_spot (code TEXT, zxj REAL, zdf REAL, "代码" INTEGER)')
+        conn.execute("INSERT INTO stock_spot VALUES ('sh600001', 10.8, 8.0, 600001)")
+        bar = _spot_bar(conn, root, "stock", "600001.SH", dt.date.today())
+
+    assert bar.empty
 
 
 def test_portfolio_trade_chart_supports_candle_details_and_toggleable_price_levels():

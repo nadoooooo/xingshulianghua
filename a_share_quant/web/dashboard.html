@@ -601,6 +601,9 @@
         white-space: pre-wrap;
         font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       }
+      .email-settings-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+      .email-settings-grid .wide { grid-column: span 2; }
+      .email-settings-note { margin: 8px 0 12px; color: var(--muted); font-size: 12px; }
       .modal-backdrop {
         position: fixed;
         inset: 0;
@@ -1177,6 +1180,27 @@
           <textarea class="config-editor" id="configReportEditor" data-config-editor="report" spellcheck="false" aria-label="报告和日期窗口参数"></textarea>
           <div class="config-hint">英文键名由程序识别，每个参数旁已注明中文含义、单位和调节影响。日报、周报、月报生成前会自动校验并保存全部 YAML 参数；“调试当前范围”只做影响预览，不保存修改。</div>
           <div class="config-debug" id="configDebugOutput">等待参数校验或调试。</div>
+          <div class="subsection-title" style="margin-top:18px;">自动邮件通知</div>
+          <div class="email-settings-note">授权码只保存在本机私有数据文件中，页面不会回显原文。QQ、163、Gmail 等邮箱通常需要填写“SMTP授权码”，不是网页登录密码。</div>
+          <div class="email-settings-grid">
+            <label class="field"><span>启用自动发送</span><input type="checkbox" id="emailEnabled" /></label>
+            <label class="field"><span>SMTP主机</span><input type="text" id="emailSmtpHost" placeholder="smtp.qq.com" /></label>
+            <label class="field"><span>SMTP端口</span><input type="number" id="emailSmtpPort" min="1" max="65535" value="465" /></label>
+            <label class="field"><span>加密方式</span><select id="emailSecurity"><option value="ssl">SSL</option><option value="starttls">STARTTLS</option></select></label>
+            <label class="field"><span>发件邮箱</span><input type="email" id="emailUsername" placeholder="your@email.com" /></label>
+            <label class="field"><span>发件人显示地址（可留空）</span><input type="email" id="emailFrom" placeholder="同发件邮箱" /></label>
+            <label class="field wide"><span>收件邮箱（多个用逗号或分号分隔）</span><input type="text" id="emailRecipients" placeholder="you@example.com" /></label>
+            <label class="field wide"><span>抄送邮箱（可留空）</span><input type="text" id="emailCc" placeholder="" /></label>
+            <label class="field"><span>SMTP授权码</span><input type="password" id="emailPassword" placeholder="留空表示保持原授权码" autocomplete="new-password" /></label>
+            <label class="field"><span>发送报告附件</span><input type="checkbox" id="emailAttachReports" checked /></label>
+            <label class="field"><span>发送午间邮件</span><input type="checkbox" id="emailSendNoon" checked /></label>
+            <label class="field"><span>发送晚间邮件</span><input type="checkbox" id="emailSendEvening" checked /></label>
+          </div>
+          <div class="actions" style="margin-top:10px;">
+            <button class="success" id="emailSaveBtn">保存邮件设置</button>
+            <button id="emailTestBtn">发送测试邮件</button>
+            <span class="status" id="emailStatus">正在读取邮件设置</span>
+          </div>
         </div>
       </section>
 
@@ -3462,6 +3486,7 @@
             ['交易状态', trade.status_label || '-', ''],
             ['当前价格 / 当日涨跌', quoteValue, valueClass(quote.change_pct)],
             ['行情日期', `${quote.quote_date || '-'}${quote.updated_at ? ` ${String(quote.updated_at).slice(11, 19)}` : ''}`, ''],
+            ['K线截止', quote.history_through || quote.quote_date || '-', ''],
             ['计划买入窗口', `${trade.buy_start || '-'} 至 ${trade.buy_end || '-'}`, ''],
             ['计划卖出窗口', `${trade.sell_start || '-'} 至 ${trade.sell_end || '-'}`, ''],
             ['推荐买入价', trade.recommended_entry_price == null ? '-' : `¥${formatNumber(trade.recommended_entry_price, 3)}`, ''],
@@ -3473,7 +3498,8 @@
           const sellText = trade.actual_exit_date
             ? `${trade.actual_exit_date}，以 ¥${formatNumber(trade.actual_exit_price, 3)} 卖出`
             : trade.mark_date ? `仍在持仓；${trade.mark_date} 收盘价 ¥${formatNumber(trade.mark_price, 3)}` : '尚未卖出';
-          document.getElementById('portfolioTradeExecutions').innerHTML = `<div class="trade-execution-line positive-text">实际买入：${escapeHtml(buyText)}</div><div class="trade-execution-line ${trade.actual_exit_date ? 'negative-text' : ''}">实际卖出：${escapeHtml(sellText)}</div>`;
+          const candleNote = quote.candle_note ? `<div class="trade-execution-line">行情口径：${escapeHtml(quote.candle_note)}</div>` : '';
+          document.getElementById('portfolioTradeExecutions').innerHTML = `<div class="trade-execution-line positive-text">实际买入：${escapeHtml(buyText)}</div><div class="trade-execution-line ${trade.actual_exit_date ? 'negative-text' : ''}">实际卖出：${escapeHtml(sellText)}</div>${candleNote}`;
           renderPortfolioTradeChart(data.candles || [], data.markers || {});
           return data;
         } catch (error) {
@@ -5256,6 +5282,17 @@
         const unresolved = ['failed', 'incomplete', 'skipped_retry_cooldown', 'skipped_checked_incomplete']
           .reduce((sum, key) => sum + Number(stock[key] || 0) + Number(etf[key] || 0), 0);
         const target = update.target_trade_date ? `数据检查到 ${update.target_trade_date}` : '';
+        const snapshots = update.snapshot_summary || {};
+        const fileTimes = update.file_times || {};
+        const snapshotTimes = Object.entries(snapshots)
+          .map(([asset, item]) => {
+            const label = asset === 'stock' ? '个股' : asset === 'etf' ? 'ETF' : asset;
+            const time = item.last_success_at || item.updated_at || fileTimes[`${asset}_spot`] || '';
+            return time ? `${label}实时 ${String(time).replace('T', ' ')}` : '';
+          })
+          .filter(Boolean)
+          .join('、');
+        const snapshotText = snapshotTimes ? `；${snapshotTimes}` : '';
         const issueText = update.last_update_summary_ok === false
           ? `；上次检查尚未完成：${(update.last_update_summary_errors || []).join('；') || '仍有数据等待重试'}`
           : '';
@@ -5268,7 +5305,7 @@
           el.textContent = `正在检查并补齐缺失数据：${trigger} · ${update.started_at || '-'}${queue}。已是最新的标的会直接跳过，不会重复下载。`;
           return;
         }
-        el.textContent = `${schedule} · ${next} · ${last} · ${portfolio}${target ? ` · ${target}` : ''}。${batch}。人工点击只会重新检查缺口。`;
+        el.textContent = `${schedule} · ${next} · ${last} · ${portfolio}${target ? ` · ${target}` : ''}${snapshotText}。${batch}。人工点击只会重新检查缺口。`;
       }
 
       async function loadStatus(options = {}) {
@@ -5456,6 +5493,59 @@
         setConfigStatus(`已加载 ${data.loaded_at || ''}`);
         document.getElementById('configDebugOutput').textContent = '全部参数已加载。可先修改，再点“校验参数”或“调试当前范围”。';
         return data;
+      }
+
+      function emailFieldList(id) {
+        return String(document.getElementById(id)?.value || '')
+          .split(/[,;\s]+/).map((value) => value.trim()).filter(Boolean);
+      }
+
+      async function loadEmailSettings() {
+        const data = await api('/api/email/config');
+        document.getElementById('emailEnabled').checked = !!data.enabled;
+        document.getElementById('emailSmtpHost').value = data.smtp_host || '';
+        document.getElementById('emailSmtpPort').value = data.smtp_port || 465;
+        document.getElementById('emailSecurity').value = data.security || 'ssl';
+        document.getElementById('emailUsername').value = data.username || '';
+        document.getElementById('emailFrom').value = data.from || '';
+        document.getElementById('emailRecipients').value = (data.recipients || []).join(', ');
+        document.getElementById('emailCc').value = (data.cc || []).join(', ');
+        document.getElementById('emailPassword').value = '';
+        document.getElementById('emailAttachReports').checked = data.attach_reports !== false;
+        document.getElementById('emailSendNoon').checked = data.send_noon !== false;
+        document.getElementById('emailSendEvening').checked = data.send_evening !== false;
+        document.getElementById('emailStatus').textContent = data.password_configured ? '已配置授权码（不会显示原文）' : '尚未配置授权码';
+        return data;
+      }
+
+      async function saveEmailSettings() {
+        const result = await api('/api/email/config', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            enabled: document.getElementById('emailEnabled').checked,
+            smtp_host: document.getElementById('emailSmtpHost').value,
+            smtp_port: Number(document.getElementById('emailSmtpPort').value || 465),
+            security: document.getElementById('emailSecurity').value,
+            username: document.getElementById('emailUsername').value,
+            from: document.getElementById('emailFrom').value,
+            recipients: emailFieldList('emailRecipients'),
+            cc: emailFieldList('emailCc'),
+            password: document.getElementById('emailPassword').value,
+            attach_reports: document.getElementById('emailAttachReports').checked,
+            send_noon: document.getElementById('emailSendNoon').checked,
+            send_evening: document.getElementById('emailSendEvening').checked,
+          }),
+        });
+        document.getElementById('emailPassword').value = '';
+        document.getElementById('emailStatus').textContent = result.message || '邮件设置已保存';
+        return result;
+      }
+
+      async function testEmailSettings() {
+        document.getElementById('emailStatus').textContent = '正在发送测试邮件';
+        const result = await api('/api/email/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        document.getElementById('emailStatus').textContent = result.status === 'sent' ? '测试邮件已发送，请检查收件箱' : (result.message || '测试邮件未发送');
+        return result;
       }
 
       async function validateConfigs() {
@@ -6019,6 +6109,9 @@
       document.getElementById('configValidateBtn').addEventListener('click', () => runConfigAction('校验全部参数', validateConfigs));
       document.getElementById('configDebugBtn').addEventListener('click', () => runConfigAction('调试当前范围参数', debugConfigs));
       document.getElementById('configSaveBtn').addEventListener('click', () => runConfigAction('保存全部参数', saveConfigs));
+      document.getElementById('emailSaveBtn').addEventListener('click', () => runRefreshAction('保存邮件设置', saveEmailSettings).catch(() => {}));
+      document.getElementById('emailTestBtn').addEventListener('click', () => runRefreshAction('发送测试邮件', testEmailSettings).catch(() => {}));
+      loadEmailSettings().catch((error) => { document.getElementById('emailStatus').textContent = `邮件设置读取失败：${error.message}`; });
       document.getElementById('poolSearchBtn').addEventListener('click', () => searchPoolCandidates().catch(() => {}));
       document.getElementById('poolSearchClearBtn').addEventListener('click', clearPoolSearch);
       document.getElementById('poolSearchInput').addEventListener('keydown', (event) => {

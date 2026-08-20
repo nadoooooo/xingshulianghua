@@ -2,10 +2,10 @@
 
 星枢量化是一个放在桌面目录中的自用 A 股日频量化信号系统。当前目标不是自动下单，而是输出每日、每周、每月的机会识别、买入点、卖出点、止损点、仓位建议，并提供一个本地 HTML 控制台统一执行和查看状态。
 
-项目主目录固定为：
+项目主目录可以放在任意本地目录，所有脚本都会以自身位置自动定位项目根目录：
 
 ```text
-/Users/zmd/Desktop/量化系统方案/a_share_quant
+量化系统方案/a_share_quant
 ```
 
 从现在开始，量化系统相关代码、配置、名单、缓存、报告、本地 Python 环境和 vn.py 依赖都以这个目录为准。
@@ -62,9 +62,11 @@ a_share_quant/
   tests/                         基础测试
   web/                           HTML 控制台页面
     dashboard.html
-  一键启动控制台.command          macOS 双击启动脚本；安装并启动常驻服务
-  一键关闭后台.command             macOS 关闭常驻服务；关闭后不会自动重启
-  一键启动控制台.bat              Windows 风格启动脚本；当前机器主要用 .command
+  一键启动控制台.command          macOS 双击启动脚本
+  一键关闭后台.command             macOS 关闭后台脚本
+  一键启动控制台.bat              Windows 双击启动脚本
+  一键关闭后台.bat                 Windows 关闭后台脚本
+  安装Windows环境.bat              Windows 首次安装脚本
 ```
 
 ## Python 和 vn.py 放在哪里
@@ -109,22 +111,37 @@ akshare   1.18.80
 
 ## 如何启动网站
 
-推荐方式：
+### macOS
 
 1. 打开桌面文件夹：`量化系统方案/a_share_quant`
-2. 双击：`一键启动控制台.command`。macOS 会安装 `com.xingshu.quant.dashboard` 常驻服务；服务异常退出会自动拉起，关闭终端窗口不会影响控制台。
-3. 如需明确关闭后台，双击：`一键关闭后台.command`；再次启动时会重新启用常驻服务。
-4. 浏览器会打开：
+2. 双击：`一键启动控制台.command`
+3. 如需关闭后台，双击：`一键关闭后台.command`
+
+### Windows（无独显也可以）
+
+1. 建议安装 64 位 Python 3.11 或 3.12，并勾选 `Add Python to PATH`
+2. 第一次使用时双击：`安装Windows环境.bat`
+3. 安装完成后双击：`一键启动控制台.bat`
+4. 如需关闭后台，双击：`一键关闭后台.bat`
+
+Windows 默认以纯 CPU 模式运行，不需要 NVIDIA 显卡、CUDA 或其他 GPU 组件。模型训练速度会比高性能独显慢，但选股、数据更新、日报/周报/月报、回测和本地控制台都能运行。Windows 使用独立的 `.venv-windows`，不会覆盖 macOS 的 `.venv`。可以设置环境变量 `QUANT_CPU_THREADS` 控制最多使用的 CPU 线程数；不设置时系统自动限制并发，避免普通电脑长期满载。
+
+两种系统启动后浏览器都会打开：
 
 ```text
 http://127.0.0.1:8770
 ```
 
-手动启动方式：
+通用手动启动方式：
 
 ```bash
-cd /Users/zmd/Desktop/量化系统方案/a_share_quant
-.venv/bin/python -B scripts/dashboard_server.py 8770
+python scripts/dashboard_control.py start --port 8770
+```
+
+Windows PowerShell 或命令提示符也可运行：
+
+```text
+.venv-windows\Scripts\python.exe scripts\dashboard_control.py start --port 8770
 ```
 
 然后打开：
@@ -174,6 +191,8 @@ http://127.0.0.1:8770
 
 ## 日常运行顺序
 
+以下命令中的 Python 路径按系统选择：macOS 使用 `.venv/bin/python`，Windows 使用 `.venv-windows\Scripts\python.exe`。更简单的方式是直接点击控制台里的数据和报告按钮。
+
 建议每天按这个顺序：
 
 ```bash
@@ -194,6 +213,15 @@ cd /Users/zmd/Desktop/量化系统方案/a_share_quant
 .venv/bin/python -B scripts/run_monthly.py
 ```
 
+Windows 命令提示符示例：
+
+```text
+.venv-windows\Scripts\python.exe -B scripts\update_history_cache.py
+.venv-windows\Scripts\python.exe -B scripts\run_daily.py
+.venv-windows\Scripts\python.exe -B scripts\run_weekly.py
+.venv-windows\Scripts\python.exe -B scripts\run_monthly.py
+```
+
 也可以直接在控制台页面点击对应按钮。
 
 ## 行情数据现在是怎么来的
@@ -205,6 +233,38 @@ cd /Users/zmd/Desktop/量化系统方案/a_share_quant
 - ETF 实时列表：AKShare ETF 实时接口
 - ETF 历史行情：AKShare ETF 历史接口，失败后读本地旧缓存
 - 龙虎榜、北向资金、融资融券、公告：免费辅助接口，当前作为辅助数据，不强行伪造结论
+
+### 更新时点与可靠性边界
+
+系统把“盘中实时快照”和“正式历史日 K”分开处理：盘中快照按 `09:40`、`11:35`、`13:35`、`14:35`、`15:20` 刷新，正式增量检查在 `12:00` 和 `15:40` 执行；历史日线在 `16:45`、`18:30`、`20:30` 以及次日 `08:30` 继续补抓。所有时间均为北京时间，服务重启后会自动检查最近一批遗漏任务。
+
+免费行情接口通常在收盘后陆续发布完整日 K，不同标的可能相差几十分钟到数小时。因此盘中页面可以有最新成交价，但“历史 K 线截止日期”暂时仍停在上一交易日是正常的数据源时滞，不应把实时价反推成虚假的 OHLC。系统现在会把这种情况标成“等待下一批更新”，不会把它计为任务失败；真正的网络错误、接口异常或历史起始范围不完整仍会保留为失败并进入重试。
+
+系统可以保证在服务正常运行、网络可用时按计划发起抓取，并通过多轮补抓显著提高当天完整覆盖率；不能对第三方免费接口的发布时间作绝对保证。控制台的数据状态会同时显示实时快照时间、历史 K 线截止日和等待补齐数量，便于判断是数据源延迟还是系统执行异常。
+
+## 自动发送报告和执行计划到邮箱
+
+控制台“参数配置”页面底部提供“自动邮件通知”。配置完成后：
+
+- 每个交易日 `12:00` 数据更新、日报生成和组合裁决完成后，发送午间日报及可执行计划。
+- `15:40` 生成全部启用算法的日报、周报、月报；等 `20:30` 最后一轮历史日线补抓完成后，发送晚间完整报告及执行计划。
+- 邮件正文直接列出每个算法的裁决、可执行标的、仓位、买入价、止损价、目标价和理由；本批 Markdown 报告可作为附件发送。
+- 同一批邮件有发送去重记录，服务重启不会重复发送已经成功发送的批次。
+
+配置方法：
+
+1. 打开 `http://127.0.0.1:8770`，进入“参数配置”。
+2. 在“自动邮件通知”中填写 SMTP 主机、端口、发件邮箱、SMTP 授权码和收件邮箱。
+3. 点击“保存邮件设置”，再点击“发送测试邮件”。
+4. 收到测试邮件后，勾选“启用自动发送”，再次保存。
+
+常见邮箱参数：
+
+- QQ 邮箱：`smtp.qq.com`，端口 `465`，加密方式 `SSL`。
+- 163 邮箱：`smtp.163.com`，端口 `465`，加密方式 `SSL`。
+- Gmail：`smtp.gmail.com`，端口 `465` + `SSL`，或端口 `587` + `STARTTLS`。
+
+SMTP 授权码不是邮箱登录密码，需要先在邮箱网页的账号安全或 SMTP/IMAP 设置中开启 SMTP 服务并生成。授权码保存在本机 `data/private/email_credentials.json`，该目录已加入 `.gitignore`，不会提交到 Git；前端和状态接口只显示是否已经配置，不会回显授权码原文。
 
 重要原则：
 
@@ -502,6 +562,8 @@ CTP vnpy_ctp missing not_registered 期货网关，适合期货不是A股股票
 ## 重新安装环境的方法
 
 如果 `.venv` 被删掉，可以在项目目录中重新安装：
+
+Windows 直接双击 `安装Windows环境.bat`。它会创建 `.venv-windows\Scripts` 环境并安装 CPU 依赖，不会安装 CUDA。
 
 ```bash
 cd /Users/zmd/Desktop/量化系统方案/a_share_quant

@@ -2,9 +2,16 @@
 
 set -u
 
+SCRIPT_PATH="$0"
+PROJECT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+PYTHON="$PROJECT_DIR/.venv/bin/python"
+if [ ! -x "$PYTHON" ]; then
+  PYTHON="$(command -v python3)"
+fi
+
 PLIST_ID="com.xingshu.quant.dashboard"
 USER_ID="$(id -u)"
-
 launchctl disable "gui/${USER_ID}/${PLIST_ID}" >/dev/null 2>&1 || true
 launchctl bootout "gui/${USER_ID}/${PLIST_ID}" >/dev/null 2>&1 || true
-echo "星枢量化后台已关闭；再次运行“一键启动控制台.command”即可恢复常驻服务。"
+
+exec "$PYTHON" -B "$PROJECT_DIR/scripts/dashboard_control.py" stop

@@ -10,6 +10,10 @@ import uuid
 from pathlib import Path
 from typing import Callable, Iterable
 
+from .runtime_paths import configure_cpu_runtime, cpu_thread_count
+
+configure_cpu_runtime()
+
 import numpy as np
 import pandas as pd
 import yaml
@@ -728,7 +732,7 @@ def _model_bundle(model_key: str, seed: int):
                 ("model", RandomForestRegressor(
                     n_estimators=24, max_depth=8, min_samples_leaf=30,
                     max_features=0.50, max_samples=0.18, bootstrap=True,
-                    n_jobs=-1, random_state=seed,
+                    n_jobs=cpu_thread_count(), random_state=seed,
                 )),
             ]
         )
@@ -738,7 +742,7 @@ def _model_bundle(model_key: str, seed: int):
                 ("model", RandomForestClassifier(
                     n_estimators=24, max_depth=8, min_samples_leaf=30,
                     max_features=0.50, max_samples=0.18, bootstrap=True,
-                    class_weight="balanced_subsample", n_jobs=-1, random_state=seed,
+                    class_weight="balanced_subsample", n_jobs=cpu_thread_count(), random_state=seed,
                 )),
             ]
         )
@@ -749,7 +753,7 @@ def _model_bundle(model_key: str, seed: int):
                 ("model", ExtraTreesRegressor(
                     n_estimators=30, max_depth=10, min_samples_leaf=25,
                     max_features=0.55, max_samples=0.20, bootstrap=True,
-                    n_jobs=-1, random_state=seed,
+                    n_jobs=cpu_thread_count(), random_state=seed,
                 )),
             ]
         )
@@ -759,7 +763,7 @@ def _model_bundle(model_key: str, seed: int):
                 ("model", ExtraTreesClassifier(
                     n_estimators=30, max_depth=10, min_samples_leaf=25,
                     max_features=0.55, max_samples=0.20, bootstrap=True,
-                    class_weight="balanced", n_jobs=-1, random_state=seed,
+                    class_weight="balanced", n_jobs=cpu_thread_count(), random_state=seed,
                 )),
             ]
         )
@@ -780,8 +784,8 @@ def _model_bundle(model_key: str, seed: int):
         common = {
             "n_estimators": 100, "max_depth": 5, "learning_rate": 0.07,
             "subsample": 0.82, "colsample_bytree": 0.82, "min_child_weight": 8,
-            "reg_alpha": 0.10, "reg_lambda": 3.0, "tree_method": "hist",
-            "n_jobs": -1, "random_state": seed,
+            "reg_alpha": 0.10, "reg_lambda": 3.0, "tree_method": "hist", "device": "cpu",
+            "n_jobs": cpu_thread_count(), "random_state": seed,
         }
         regressor = Pipeline([
             ("imputer", SimpleImputer(strategy="median")),
@@ -796,7 +800,7 @@ def _model_bundle(model_key: str, seed: int):
             "n_estimators": 120, "num_leaves": 31, "max_depth": -1,
             "learning_rate": 0.06, "subsample": 0.82, "colsample_bytree": 0.82,
             "min_child_samples": 40, "reg_alpha": 0.10, "reg_lambda": 3.0,
-            "verbosity": -1, "n_jobs": -1, "random_state": seed,
+            "verbosity": -1, "n_jobs": cpu_thread_count(), "random_state": seed, "device_type": "cpu",
         }
         regressor = Pipeline([
             ("imputer", SimpleImputer(strategy="median")),
@@ -810,7 +814,7 @@ def _model_bundle(model_key: str, seed: int):
         common = {
             "iterations": 120, "depth": 7, "learning_rate": 0.06,
             "l2_leaf_reg": 5.0, "random_strength": 0.6, "random_seed": seed,
-            "verbose": False, "allow_writing_files": False, "thread_count": -1,
+            "verbose": False, "allow_writing_files": False, "thread_count": cpu_thread_count(), "task_type": "CPU",
         }
         regressor = Pipeline([
             ("imputer", SimpleImputer(strategy="median")),
@@ -841,27 +845,27 @@ def _model_bundle(model_key: str, seed: int):
         xgb_common = {
             "n_estimators": 70, "max_depth": 4, "learning_rate": 0.07,
             "subsample": 0.85, "colsample_bytree": 0.85, "min_child_weight": 10,
-            "reg_alpha": 0.1, "reg_lambda": 3.5, "tree_method": "hist",
-            "n_jobs": -1, "random_state": seed,
+            "reg_alpha": 0.1, "reg_lambda": 3.5, "tree_method": "hist", "device": "cpu",
+            "n_jobs": cpu_thread_count(), "random_state": seed,
         }
         lgb_common = {
             "n_estimators": 80, "num_leaves": 25, "learning_rate": 0.065,
             "min_child_samples": 50, "reg_alpha": 0.1, "reg_lambda": 3.5,
-            "verbosity": -1, "n_jobs": -1, "random_state": seed + 17,
+            "verbosity": -1, "n_jobs": cpu_thread_count(), "random_state": seed + 17, "device_type": "cpu",
         }
         regressor = Pipeline([
             ("imputer", SimpleImputer(strategy="median")),
             ("model", VotingRegressor([
                 ("xgb", XGBRegressor(objective="reg:squarederror", **xgb_common)),
                 ("lgb", LGBMRegressor(objective="regression_l1", **lgb_common)),
-            ], weights=[0.5, 0.5], n_jobs=-1)),
+            ], weights=[0.5, 0.5], n_jobs=cpu_thread_count())),
         ])
         classifier = Pipeline([
             ("imputer", SimpleImputer(strategy="median")),
             ("model", VotingClassifier([
                 ("xgb", XGBClassifier(objective="binary:logistic", eval_metric="logloss", **xgb_common)),
                 ("lgb", LGBMClassifier(objective="binary", class_weight="balanced", **lgb_common)),
-            ], voting="soft", weights=[0.5, 0.5], n_jobs=-1)),
+            ], voting="soft", weights=[0.5, 0.5], n_jobs=cpu_thread_count())),
         ])
     elif model_key == "online_sgd":
         regressor = Pipeline(

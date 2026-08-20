@@ -21,6 +21,10 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.runtime_paths import configure_cpu_runtime, runtime_dirs, virtualenv_python
+
+configure_cpu_runtime()
+
 import yaml
 import pandas as pd
 
@@ -60,6 +64,13 @@ from src.ml_engine import (
     validate_ml_training_config,
 )
 from src.incremental_update import parse_date_value, read_json
+from src.email_notifications import (
+    email_config_status,
+    latest_portfolio_refresh,
+    latest_report_entries,
+    save_email_config,
+    send_email_notification,
+)
 from src.model_governance import evaluate_challenger_promotion, model_governance_payload
 from src.portfolio_engine import (
     build_executable_portfolio,
@@ -189,14 +200,15 @@ CYCLE_DATA_REVALIDATION_STATE = {
     "config": None,
     "result": None,
 }
-PROJECT_PYTHON = ROOT / ".venv" / "bin" / "python"
-PYTHON = PROJECT_PYTHON if PROJECT_PYTHON.exists() else Path(sys.executable)
+PYTHON = virtualenv_python(ROOT)
+runtime_dirs(ROOT)
 FULL_TRAINING_MAX_ROWS = 500_000
 FULL_VALIDATION_MAX_ROWS = 200_000
 
 COMMANDS = {
     "update_all_data": [str(PYTHON), "-B", str(ROOT / "scripts" / "update_all_data.py")],
     "update_history_cache": [str(PYTHON), "-B", str(ROOT / "scripts" / "update_history_cache.py")],
+    "update_market_snapshot": [str(PYTHON), "-B", str(ROOT / "scripts" / "update_market_snapshot.py")],
     "run_daily": [str(PYTHON), "-B", str(ROOT / "scripts" / "run_daily.py")],
     "run_weekly": [str(PYTHON), "-B", str(ROOT / "scripts" / "run_weekly.py")],
     "run_monthly": [str(PYTHON), "-B", str(ROOT / "scripts" / "run_monthly.py")],
@@ -206,6 +218,7 @@ COMMANDS = {
 COMMAND_LABELS = {
     "update_all_data": "检查并更新增量数据",
     "update_history_cache": "检查历史增量",
+    "update_market_snapshot": "刷新盘中实时行情",
     "run_daily": "生成日报",
     "run_weekly": "生成周报",
     "run_monthly": "生成月报",
@@ -4673,6 +4686,16 @@ def _data_update_config(root: Path | None = None) -> dict:
     return {
         "enabled": bool(raw.get("enabled", False)),
         "times": sorted(set(times)),
+        "snapshot_times": sorted({
+            text for value in raw.get("snapshot_times", [])
+            if (text := str(value).strip()) and re.fullmatch(r"\d{2}:\d{2}", text)
+            and int(text[:2]) <= 23 and int(text[3:]) <= 59
+        }),
+        "history_retry_times": sorted({
+            text for value in raw.get("history_retry_times", [])
+            if (text := str(value).strip()) and re.fullmatch(r"\d{2}:\d{2}", text)
+            and int(text[:2]) <= 23 and int(text[3:]) <= 59
+        }),
         "weekdays_only": bool(raw.get("weekdays_only", True)),
         "run_missed_after_start": bool(raw.get("run_missed_after_start", False)),
         "timezone": timezone,
@@ -5117,7 +5140,7 @@ def _failed_schedule_retry_batch(
     with sqlite3.connect(selected_db, timeout=30) as conn:
         conn.row_factory = sqlite3.Row
         failed = conn.execute("""
-            SELECT run_id, schedule_key, requested_at, started_at, completed_at
+            SELECT run_id, schedule_key, requested_at, started_at, completed_at, return_code
             FROM data_update_runs
             WHERE command = 'update_all_data' AND status = 'failed'
               AND schedule_key IS NOT NULL
@@ -5147,11 +5170,19 @@ def _failed_schedule_retry_batch(
     schedule_key = str(failed["schedule_key"] or "")
     if "@" not in schedule_key:
         return None
+    failed_time = schedule_key.rsplit("@", 1)[-1]
+    # 配置删掉的旧批次（例如 15:40）不再自动重试，避免历史失败记录
+    # 在修改调度后持续触发过时任务。
+    if failed_time not in set(config.get("times") or []):
+        return None
     return {
-        "time": schedule_key.rsplit("@", 1)[-1],
+        "time": failed_time,
         "schedule_key": schedule_key,
         "retry_failed_schedule": True,
-        "trigger": f"scheduled@{schedule_key.rsplit('@', 1)[-1]}/failed-retry",
+        # 子进程被原生库 abort 时，整批 update_all_data 重跑只会再次触发
+        # 相同崩溃；先改为较轻量的历史专用入口，避免重复刷新辅助数据。
+        "command": "update_history_cache" if int(failed["return_code"] or 0) < 0 else "update_all_data",
+        "trigger": f"scheduled@{failed_time}/failed-retry",
     }
 
 
@@ -5343,7 +5374,7 @@ def execute_data_update(
     auto_generate_reports: bool = True,
 ) -> dict:
     """串行执行数据更新；每个手工请求都会排队后独立执行一次。"""
-    if command not in {"update_all_data", "update_history_cache"}:
+    if command not in {"update_all_data", "update_history_cache", "update_market_snapshot"}:
         raise ValueError(f"unsupported data update command: {command}")
     selected_db = db_path or DB_PATH
     selected_root = root or ROOT
@@ -5432,7 +5463,8 @@ def execute_data_update(
         validation_error = None
         auto_reports = None
         portfolio_refresh = None
-        if ok:
+        email_delivery = None
+        if ok and command != "update_market_snapshot":
             defer_window_end_date = _scheduled_window_end_defer_date(
                 trigger,
                 normalized_schedule_key or "",
@@ -5479,7 +5511,17 @@ def execute_data_update(
                 )
                 validation_update = portfolio_refresh.get("validation_update")
                 validation_error = portfolio_refresh.get("validation_error") or None
-            else:
+                if str(trigger).startswith("scheduled@"):
+                    match = re.search(r"scheduled@(\d{2}:\d{2})", str(trigger or ""))
+                    session = "noon" if match and match.group(1).startswith("12:") else "evening"
+                    email_delivery = send_email_notification(
+                        selected_root,
+                        selected_db,
+                        session=session,
+                        generated_reports=(auto_reports or {}).get("reports", []),
+                        portfolio_refresh=portfolio_refresh,
+                    )
+            elif command != "update_market_snapshot":
                 try:
                     validation_update = update_portfolio_validation(
                         selected_root,
@@ -5488,6 +5530,18 @@ def execute_data_update(
                     )
                 except Exception as exc:
                     validation_error = f"{type(exc).__name__}: {exc}"
+        if (
+            ok
+            and command == "update_history_cache"
+            and str(trigger).startswith("scheduled@20:30")
+        ):
+            email_delivery = send_email_notification(
+                selected_root,
+                selected_db,
+                session="evening",
+                generated_reports=latest_report_entries(selected_root),
+                portfolio_refresh=latest_portfolio_refresh(selected_db),
+            )
         completed_at = dt.datetime.now().isoformat(timespec="seconds")
         with sqlite3.connect(selected_db, timeout=30) as conn:
             conn.execute("""
@@ -5525,6 +5579,7 @@ def execute_data_update(
             "portfolio_validation_error": validation_error,
             "portfolio_refresh": portfolio_refresh,
             "auto_reports": auto_reports,
+            "email_delivery": email_delivery,
         }
     except Exception as exc:
         completed_at = dt.datetime.now().isoformat(timespec="seconds")
@@ -6160,6 +6215,10 @@ def data_update_status_payload(db_path: Path | None = None, root: Path | None = 
         "next_scheduled_at": _next_scheduled_data_update(config),
         "portfolio_refresh_at": portfolio_refresh_at,
         "target_trade_date": update_summary.get("target_trade_date", ""),
+        # 将“实时快照时间”和“历史日 K 截止日”分开返回，避免页面把
+        # 免费历史源尚未发布当日 OHLC 误显示成实时行情未更新。
+        "snapshot_summary": update_summary.get("snapshots") or update_summary.get("list_refresh", {}),
+        "file_times": update_summary.get("file_times", {}),
         "incremental_summary": update_summary.get("incremental_summary", {}),
         "auxiliary_summary": update_summary.get("auxiliary", {}),
         "fundamental_summary": update_summary.get("fundamentals", {}),
@@ -6182,11 +6241,28 @@ def _data_update_scheduler_loop(root: Path | None = None, db_path: Path | None =
             due_batches: list[dict] = []
             if config["enabled"] and eligible_day:
                 current_time = now.strftime("%H:%M")
-                if current_time in config["times"]:
+                if current_time in config.get("snapshot_times", []):
+                    due_batches.append({
+                        "time": current_time,
+                        "schedule_key": f"{now.date().isoformat()}@{current_time}@snapshot",
+                        "trigger": f"scheduled@{current_time}/snapshot",
+                        "command": "update_market_snapshot",
+                        "retry_failed_schedule": False,
+                    })
+                elif current_time in config.get("history_retry_times", []):
+                    due_batches.append({
+                        "time": current_time,
+                        "schedule_key": f"{now.date().isoformat()}@{current_time}@history",
+                        "trigger": f"scheduled@{current_time}/history-retry",
+                        "command": "update_history_cache",
+                        "retry_failed_schedule": False,
+                    })
+                elif current_time in config["times"]:
                     due_batches.append({
                         "time": current_time,
                         "schedule_key": f"{now.date().isoformat()}@{current_time}",
                         "trigger": f"scheduled@{current_time}",
+                        "command": "update_all_data",
                         "retry_failed_schedule": False,
                     })
             if first_cycle and config["enabled"] and config["run_missed_after_start"] and not due_batches:
@@ -6205,7 +6281,7 @@ def _data_update_scheduler_loop(root: Path | None = None, db_path: Path | None =
                 thread = threading.Thread(
                     target=execute_data_update,
                     kwargs={
-                        "command": "update_all_data",
+                        "command": batch.get("command", "update_all_data"),
                         "trigger": batch["trigger"],
                         "schedule_key": batch["schedule_key"],
                         "db_path": selected_db,
@@ -6794,6 +6870,7 @@ def status_payload() -> dict:
         # 页面每 10 秒轮询状态，因此磁盘报告更新后也会自动增量解析入库。
         "report_sync": report_sync,
         "data_update": data_update_status_payload(),
+        "email_notifications": email_config_status(ROOT),
         "freshness": freshness_payload(),
         "task_history": task_history_payload(page=1, page_size=20),
         "markdown_docs": {
@@ -6838,6 +6915,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/config":
             self.send_json(config_bundle_payload())
+            return
+        if path == "/api/email/config":
+            try:
+                self.send_json(email_config_status(ROOT))
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
             return
         if path == "/api/algorithms":
             self.send_json(algorithm_catalog_payload())
@@ -7156,6 +7239,32 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(record_task_event(payload))
             except ValueError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/email/config":
+            try:
+                result = save_email_config(ROOT, payload if isinstance(payload, dict) else {})
+                self.send_json(result)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/email/test":
+            try:
+                result = send_email_notification(
+                    ROOT,
+                    DB_PATH,
+                    session="test",
+                    generated_reports=[],
+                    portfolio_refresh={"decisions": [], "algorithm_count": 0},
+                    force=True,
+                    ignore_schedule=True,
+                )
+                self.send_json(result, status=200 if result.get("ok") else 400)
             except Exception as exc:
                 self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
             return

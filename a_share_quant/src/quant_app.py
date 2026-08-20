@@ -57,6 +57,7 @@ from src.symbols import filter_non_beijing_stocks, is_beijing_stock
 
 RECOMMENDATION_DB_WRITE_LOCK = threading.Lock()
 STOCK_NAME_CACHE_LOCK = threading.Lock()
+TENCENT_HISTORY_REQUEST_LOCK = threading.Lock()
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORM_NAME = "星枢量化"
 DEFAULT_REPORT_TITLE = f"{PLATFORM_NAME}信号报告"
@@ -340,7 +341,7 @@ DEFAULT_RECOMMENDATION_ALGORITHMS = {
     CONCENTRATED_FUSION_ALGORITHM_KEY: {
         "label": "单吊·趋势加速",
         "version": "5.0",
-        "description": "独立筛选质量趋势股票，以趋势加速、严格首回和建设性回调三类买点执行，使用结构止损、2.0至2.2R目标、市场门控和相关性约束，最多持有2只股且允许空仓。",
+        "description": "独立筛选质量趋势股票，以趋势加速和建设性回调两类买点执行，使用分阶段止损、时间止损、ATR跟踪、市场门控和相关性约束，最多持有2只股且允许空仓。",
         "signal_engine": CONCENTRATED_FUSION_ENGINE_VERSION,
         "concentrated_fusion": True,
         "provisional_report_enabled": True,
@@ -1763,10 +1764,19 @@ class QuantApp:
             return False
 
     def _history_checked_through(self, asset_type: str, cache_key: str, target_day: dt.date) -> bool:
-        checked = parse_date_value(
-            self._read_history_coverage(asset_type, cache_key).get("last_checked_through")
-        )
-        return checked is not None and checked >= target_day
+        payload = self._read_history_coverage(asset_type, cache_key)
+        checked = parse_date_value(payload.get("last_checked_through"))
+        if checked is None or checked < target_day:
+            return False
+        latest = parse_date_value(payload.get("latest_available"))
+        if latest is not None and latest >= target_day:
+            return True
+        # 旧版会把“返回了旧数据”误写成已检查到目标日。该状态不能永久
+        # 阻止重试；真正的空响应只在当日批次内去重，下一天继续核验。
+        if latest is not None and checked > latest and int(payload.get("last_result_rows") or 0) > 0:
+            return False
+        checked_at = pd.to_datetime(payload.get("last_checked_at"), errors="coerce")
+        return not pd.isna(checked_at) and checked_at.date() >= self._data_update_clock().date()
 
     def _write_history_state(self, asset_type: str, cache_key: str, updates: dict) -> dict:
         path = self._history_coverage_path(asset_type, cache_key)
@@ -1817,7 +1827,7 @@ class QuantApp:
             "updated_at": now_text,
             "last_checked_at": now_text,
             "last_attempted_at": now_text,
-            "last_attempted_target": (checked_through or requested_end or request_end or dates.max().date()).isoformat(),
+            "last_attempted_target": (requested_end or request_end or checked_through or dates.max().date()).isoformat(),
             "last_checked_through": (checked_through or dates.max().date()).isoformat(),
             "last_request_start": (request_start or requested_start).isoformat(),
             "last_request_end": (request_end or requested_end or dates.max().date()).isoformat(),
@@ -2045,9 +2055,11 @@ class QuantApp:
         meta = self._read_history_coverage(asset_type, cache_key)
         attempted_target = parse_date_value(meta.get("last_attempted_target"))
         attempted_at = pd.to_datetime(meta.get("last_attempted_at"), errors="coerce")
+        source_lag = str(meta.get("last_error") or "").startswith("history source has not published ")
         cooldown_minutes = max(0, int(self.data_cfg.get("history_retry_cooldown_minutes", 30)))
         if (
             meta.get("last_error")
+            and not source_lag
             and attempted_target == target_end
             and not pd.isna(attempted_at)
             and pd.Timestamp(self._data_update_clock()) - attempted_at < pd.Timedelta(minutes=cooldown_minutes)
@@ -2080,36 +2092,48 @@ class QuantApp:
             funcs = [
                 ("stock_zh_a_hist", {"symbol": code, "period": "daily", "start_date": start, "end_date": end, "adjust": "qfq"}),
                 ("stock_zh_a_hist_tx", {"symbol": _ak_market_code(symbol), "start_date": start, "end_date": end, "adjust": "qfq"}),
-                ("stock_zh_a_daily", {"symbol": _ak_market_code(symbol), "start_date": start, "end_date": end, "adjust": "qfq"}),
-                ("stock_zh_a_hist", {"symbol": code, "period": "daily", "start_date": start, "end_date": end, "adjust": ""}),
-                ("stock_zh_a_daily", {"symbol": _ak_market_code(symbol), "start_date": start, "end_date": end, "adjust": ""}),
             ]
 
         retries = max(1, int(self.data_cfg.get("history_request_retries", 3)))
         delay = max(0.0, float(self.data_cfg.get("history_retry_delay_seconds", 1.5)))
         successful_response = False
+        successful_latest: dt.date | None = None
+        source_lag_latest: dt.date | None = None
+        source_lag_result_rows = 0
         errors: list[str] = []
         for func, kwargs in funcs:
             if not hasattr(ak, func):
                 continue
             for attempt in range(retries):
                 try:
-                    frame = getattr(ak, func)(**kwargs)
+                    request = getattr(ak, func)
+                    if func == "stock_zh_a_hist_tx":
+                        with TENCENT_HISTORY_REQUEST_LOCK:
+                            frame = request(**kwargs)
+                    else:
+                        frame = request(**kwargs)
                     if not isinstance(frame, pd.DataFrame):
                         errors.append(f"{func}: invalid response type {type(frame).__name__}")
                         break
                     if frame.empty:
-                        # 只有接口明确成功返回空表时，才可把目标日记为“已检查无新增”。
+                        # 接口明确返回空表，只能证明这次请求成功，不能证明目标交易日
+                        # 已经发布。普通股票若本地仍落后目标日，下一批必须继续检查。
                         successful_response = True
                         break
                     incoming = self._standardize_hist(frame)
                     if not incoming.empty:
                         result_rows = int(len(incoming))
+                        successful_latest = pd.Timestamp(incoming["trade_date"].max()).date()
                         hist = incoming
                         if not cached_history.empty:
                             hist = pd.concat([cached_history, incoming], ignore_index=True)
                             hist = hist.drop_duplicates("trade_date", keep="last").sort_values("trade_date")
                         self._write_cache(category, cache_key, hist)
+                        # 数据源有时在收盘后仍只返回前一交易日。此时只记录实际
+                        # 覆盖日期，不能把 requested_end 冒充为已检查完成日期。
+                        checked_through = (
+                            target_end if successful_latest >= target_end else successful_latest
+                        )
                         self._write_history_coverage(
                             asset_type,
                             cache_key,
@@ -2121,9 +2145,19 @@ class QuantApp:
                             request_start=request_start,
                             request_end=target_end,
                             result_rows=result_rows,
-                            checked_through=target_end,
+                            checked_through=checked_through,
                         )
-                        return self._remember_history(asset_type, cache_key, requested_start, hist)
+                        if successful_latest >= target_end:
+                            return self._remember_history(asset_type, cache_key, requested_start, hist)
+                        cached_history = hist
+                        source_lag_latest = max(
+                            [value for value in (source_lag_latest, successful_latest) if value is not None]
+                        )
+                        source_lag_result_rows = max(source_lag_result_rows, result_rows)
+                        errors.append(
+                            f"{func}: latest {successful_latest.isoformat()} behind target {target_end.isoformat()}"
+                        )
+                        break
                     # 非空但字段无法识别不是“无新增”，必须继续尝试备用源并在
                     # 全部失败后进入冷却，避免把损坏响应误标为已补齐。
                     errors.append(f"{func}: response schema cannot be standardized")
@@ -2137,12 +2171,36 @@ class QuantApp:
                 # 该目标日记为已检查，下一交易日再重新评估。
                 break
 
-        # 接口成功返回空集通常表示停牌、尚未上市或该目标日无新增行；当天记为已检查，
-        # 下一交易日再检查。纯网络失败只记错误，绝不能误标为已补齐。
-        if successful_response:
+        if source_lag_latest is not None:
             self._record_history_attempt(
-                asset_type, cache_key, target_end, request_start, 0, checked=True,
+                asset_type, cache_key, target_end, request_start, source_lag_result_rows,
+                error=(
+                    f"history source has not published {target_end.isoformat()} yet; "
+                    f"latest={source_lag_latest.isoformat()}"
+                ),
+                checked=False,
             )
+            return self._remember_history(asset_type, cache_key, requested_start, cached_history)
+
+        # 空响应只有在本地已经覆盖目标日，或该标的确实没有任何历史（新股/退市
+        # 等）时才能记为已检查。普通股票本地落后目标日时保留缺口，下一批继续抓取。
+        if successful_response:
+            latest_cached = (
+                pd.Timestamp(cached_history["trade_date"].max()).date()
+                if not cached_history.empty and "trade_date" in cached_history.columns
+                else None
+            )
+            checked = latest_cached is None or latest_cached >= target_end
+            if checked:
+                self._record_history_attempt(
+                    asset_type, cache_key, target_end, request_start, 0, checked=True,
+                )
+            else:
+                self._record_history_attempt(
+                    asset_type, cache_key, target_end, request_start, 0,
+                    error=f"history source has not published {target_end.isoformat()} yet",
+                    checked=False,
+                )
         else:
             # 新股首日收盘后，历史接口可能暂时还没有生成日线，且 AkShare 备用接口会用
             # KeyError('date')/IndexError 表示无数据。这不应阻断其他 1850 只标的的入库。
@@ -4431,7 +4489,7 @@ class QuantApp:
         if ranked.empty:
             return []
         strategy_name = MULTI_TIMEFRAME_STOCK_STRATEGIES[period]
-        # 候选池只做流动性和价格层面的粗筛；三类趋势买点由
+        # 候选池只做流动性和价格层面的粗筛；两类趋势买点由
         # concentrated_fusion 统一裁决，避免在入口处误删合法路线。
         rows = ranked[
             ranked.get("liquid", pd.Series(False, index=ranked.index)).fillna(False)
@@ -4461,8 +4519,8 @@ class QuantApp:
                 predicted_sell_price=round(close + 2.0 * (close - stop), 2),
                 take_profit_rule="由单吊趋势加速裁决器设置结构止损和2.0至2.2R目标。",
                 max_position_pct=0.50,
-                reason="完整质量强度横截面中的趋势加速、严格首回或建设性回调候选。",
-                risk_note="尚未通过单吊三条入场路线的硬门槛，不可直接执行。",
+                reason="完整质量强度横截面中的趋势加速或建设性回调候选。",
+                risk_note="尚未通过单吊两条入场路线的硬门槛，不可直接执行。",
                 **self._multi_timeframe_volume_kwargs(row),
             ))
         return signals
@@ -4475,7 +4533,7 @@ class QuantApp:
         market: dict,
         profile: dict,
     ) -> tuple[dict, list[SignalRow], dict]:
-        """用质量强度横截面和三类趋势买点裁决0–2只集中持仓。"""
+        """用质量强度横截面和两类趋势买点裁决0–2只集中持仓。"""
         ranked = self._multi_timeframe_records(scope).get("stock_ranked", pd.DataFrame())
         factor_rows = {
             str(row.get("symbol") or ""): row.to_dict()
@@ -4767,7 +4825,7 @@ class QuantApp:
         if algorithm_key == "cycle_turning":
             lines.append("- 基础信号引擎：cycle_turning_v2（短10日 / 中20日 / 长60日顶底规则基线 + 分方向机器学习概率）")
         elif algorithm_key == CONCENTRATED_FUSION_ALGORITHM_KEY:
-            lines.append(f"- 基础信号引擎：{CONCENTRATED_FUSION_ENGINE_VERSION}（质量趋势池 + 趋势加速/严格首回/建设性回调）")
+            lines.append(f"- 基础信号引擎：{CONCENTRATED_FUSION_ENGINE_VERSION}（质量趋势池 + 趋势加速/建设性回调）")
             lines.append("- 验证状态：65%胜率是完成300笔交易以后的样本外准入目标，不是实盘保证。")
         elif algorithm_key == MULTI_TIMEFRAME_ALGORITHM_KEY:
             lines.append(f"- 基础信号引擎：{MULTI_TIMEFRAME_ENGINE_VERSION}（月度定方向、周度选标的、日度定交易）")
@@ -4963,7 +5021,7 @@ class QuantApp:
             lines.append("- 报告最多只给出2只股；无合格股或市场风险开关关闭时保持100%现金。")
             lines.append("- 半仓模式只持1只；满仓双股默认55%/45%，两股必须不同行业且最近60日相关系数不高于配置门槛。")
             lines.append("- 满仓单股只在强市、只有1只明显优势股且综合分达到例外门槛时出现；仍建议分两笔成交。")
-            lines.append("- 趋势加速要求新高附近确认，严格首回要求缩量回踩后重新转强，建设性回调只在市场广度改善时启用；三条路线都执行结构止损且不向下补仓。")
+            lines.append("- 趋势加速要求新高附近确认，建设性回调只在市场广度改善时启用；两条路线都执行结构止损，盈利后逐级保护，弱势单执行时间止损且不向下补仓。")
         elif algorithm_key == MULTI_TIMEFRAME_ALGORITHM_KEY:
             stock = df[df["asset_type"] == "stock"]
             etf = df[df["asset_type"] == "etf"]

@@ -1,0 +1,7 @@
+# Local secrets and runtime credentials
+data/private/
+
+# Local Python environments and OS metadata
+.venv/
+.venv-windows/
+.DS_Store

@@ -102,6 +102,7 @@ cycle_turning:                    # 独立的周期顶底标签、训练、模�
 # ---------- 单吊·趋势加速 ----------
 concentrated_fusion:              # 集中持仓专用参数；只选个股，永远不超过2只。
   maximum_holdings: 2             # 组合持股数硬上限。
+  enable_strong_pullback: false   # 强势首回路线永久关闭，不得由历史因子字段重新启用。
   minimum_price: 5.0              # 排除5元以下低价股。
   minimum_average_amount: 100000000 # 最近20日日均成交额至少1亿元，降低冲击成本。
   minimum_final_score: {daily: 66, weekly: 66, monthly: 66} # 趋势、质量、形态与风险的综合门槛。
@@ -127,7 +128,19 @@ concentrated_fusion:              # 集中持仓专用参数；只选个股，�
   maximum_pullback_days: 6        # 回踩过久视为趋势衰减。
   maximum_pullback_volume_ratio: 1.35 # 相对突破阶段仍需缩量，容许横截面成交量口径误差。
   minimum_restart_volume_ratio: 0.85 # 再启动必须恢复量能。
-  maximum_stop_risk: 0.050        # 结构止损超过5%放弃。
+  maximum_stop_risk: 0.050        # 兼容旧配置；新入口使用更严格的初始止损上限。
+  initial_stop_max_risk: 0.045    # 新入场初始止损最多4.5%。
+  continuation_stop_atr: 0.35     # 建设性回调使用支撑下方0.35ATR。
+  acceleration_stop_atr: 0.50     # 趋势加速使用MA20/MA60下方0.50ATR。
+  dynamic_exit: true              # 单吊信号启用动态保护、时间止损和ATR跟踪。
+  time_stop_days: 3               # 第3个交易日仍未达到0.5R则退出。
+  time_stop_min_r: 0.50           # 时间止损要求的最低进展。
+  max_hold_days: 8                # 最长持有8个交易日。
+  breakeven_trigger_r: 1.0        # 达到1R后上移到含成本的保本位。
+  profit_lock_trigger_r: 1.5      # 达到1.5R后锁定0.5R利润。
+  profit_lock_r: 0.5              # 锁定的利润R倍数。
+  trailing_trigger_r: 1.0         # 达到1R后允许启动ATR跟踪。
+  trailing_atr_multiple: 1.8      # 最高收盘价下方1.8ATR跟踪。
   continuation_minimum_market_position: 0.55 # 建设性回调只在市场广度明显改善后启用。
   acceleration_minimum_market_position: 0.35 # 中性市场允许半仓趋势加速，但仍需新高附近确认。
   target_reward_risk: 2.00        # 首回与建设性回调目标为2.0R。
@@ -413,9 +426,9 @@ recommendation_algorithms:        # 多算法推荐总配置。
 
     concentrated_fusion:          # 集中持仓算法 ID。
       label: 单吊·趋势加速  # 前台、日报、周报和月报的显示名称。
-      version: "5.0"             # v5使用趋势加速、严格首回和建设性回调三入口，并修复路线优先级。
-      description: 质量趋势股票的严格首回、趋势加速和建设性回调三入口，使用结构止损、2.0至2.2R目标、市场门控和相关性约束，最多2只股且允许空仓。 # 算法定位。
-      signal_engine: concentrated_trend_acceleration_v5 # v5集中裁决引擎。
+      version: "6.0"             # v6关闭强势首回，只保留趋势加速和建设性回调两入口。
+      description: 质量趋势股票的趋势加速和建设性回调两入口，配合分阶段止损、时间止损和ATR跟踪，最多2只股且允许空仓。 # 算法定位。
+      signal_engine: concentrated_trend_acceleration_v6 # v6集中裁决引擎。
       concentrated_fusion: true  # 使用0至2只的专用仓位逻辑。
       provisional_report_enabled: true # 样本未达实盘准入门槛前仍每日生成研究/模拟报告，不得标记为已验证实盘策略。
       automatic_report_update: true # 每日自动任务纳入本算法的日/周/月报。

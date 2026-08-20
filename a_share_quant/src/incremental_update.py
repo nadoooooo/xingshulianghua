@@ -171,10 +171,16 @@ def snapshot_bucket(
     trading_today = now.weekday() < 5 if is_trading_day is None else bool(is_trading_day)
     if not trading_today:
         return f"{target_trade_date.isoformat()}@close"
-    if now.time() < dt.time(11, 30):
+    if now.time() < dt.time(10, 30):
+        phase = "open"
+    elif now.time() < dt.time(11, 30):
         phase = "morning"
-    elif now.time() < dt.time(15, 15):
+    elif now.time() < dt.time(13, 30):
         phase = "midday"
+    elif now.time() < dt.time(14, 30):
+        phase = "afternoon"
+    elif now.time() < dt.time(15, 15):
+        phase = "late"
     else:
         phase = "close"
     return f"{now.date().isoformat()}@{phase}"
@@ -187,8 +193,11 @@ def snapshot_bucket_boundary(now: dt.datetime, bucket: str) -> dt.datetime:
     except ValueError:
         day = now.date()
     clock = {
+        "open": dt.time(9, 15),
         "morning": dt.time(9, 15),
         "midday": dt.time(11, 30),
+        "afternoon": dt.time(13, 30),
+        "late": dt.time(14, 30),
         "close": dt.time(15, 15),
     }.get(phase, dt.time.min)
     return dt.datetime.combine(day, clock, tzinfo=now.tzinfo)
@@ -262,8 +271,16 @@ def plan_history_updates(
             latest = history_file_latest_date(history_path)
         requested = _parse_meta_date(meta, "requested_start")
         checked_through = _parse_meta_date(meta, "last_checked_through")
+        result_rows = int(meta.get("last_result_rows") or 0)
         attempted_target = _parse_meta_date(meta, "last_attempted_target")
         attempted_at = _parse_meta_datetime(meta, "last_attempted_at") or _parse_meta_datetime(meta, "last_checked_at")
+        source_lag = str(meta.get("last_error") or "").startswith("history source has not published ")
+        legacy_overclaim = bool(
+            latest is not None
+            and checked_through is not None
+            and checked_through > latest
+            and result_rows > 0
+        )
         has_history = history_path.exists() and latest is not None
         coverage_complete = has_history and requested is not None and requested <= requested_start
 
@@ -271,7 +288,7 @@ def plan_history_updates(
         reason = ""
         if coverage_complete and latest >= target_trade_date:
             mode, reason = "skipped_current", "history_reaches_target"
-        elif checked_through is not None and checked_through >= target_trade_date:
+        elif checked_through is not None and checked_through >= target_trade_date and not legacy_overclaim:
             if coverage_complete:
                 mode, reason = "skipped_checked", "source_checked_no_new_row"
             elif has_history:
@@ -280,6 +297,7 @@ def plan_history_updates(
                 mode, reason = "skipped_checked_no_history", "source_checked_no_history"
         elif (
             meta.get("last_error")
+            and not source_lag
             and attempted_target == target_trade_date
             and attempted_at is not None
             and current - attempted_at < dt.timedelta(minutes=max(0, int(retry_cooldown_minutes)))
@@ -299,6 +317,7 @@ def plan_history_updates(
             "latest_available": latest.isoformat() if latest else "",
             "requested_start": requested.isoformat() if requested else "",
             "last_checked_through": checked_through.isoformat() if checked_through else "",
+            "legacy_overclaim": legacy_overclaim,
             "target_trade_date": target_trade_date.isoformat(),
         })
 

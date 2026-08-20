@@ -24,6 +24,15 @@ DEFAULT_BACKTEST_CONFIG = {
     "same_day_conflict": "stop_first",
     "use_invalid_price_as_stop": True,
     "ranking_min_samples": 5,
+    "concentrated_dynamic_exit": True,
+    "concentrated_time_stop_days": 3,
+    "concentrated_time_stop_min_r": 0.5,
+    "concentrated_max_hold_days": 8,
+    "concentrated_breakeven_trigger_r": 1.0,
+    "concentrated_profit_lock_trigger_r": 1.5,
+    "concentrated_profit_lock_r": 0.5,
+    "concentrated_trailing_trigger_r": 1.0,
+    "concentrated_trailing_atr_multiple": 1.8,
 }
 
 OUTCOME_LABELS = {
@@ -46,6 +55,14 @@ EXIT_REASON_LABELS = {
     "invalidated": "触及信号失效位",
     "invalidated_gap": "低开越过信号失效位",
     "window_end": "卖出窗口到期",
+    "time_stop": "弱势时间止损",
+    "max_hold_exit": "达到最长持有期",
+    "breakeven_stop": "盈利后成本保护",
+    "profit_lock_stop": "盈利后锁定利润",
+    "trailing_stop": "ATR跟踪止盈",
+    "breakeven_stop_gap": "低开越过成本保护位",
+    "profit_lock_stop_gap": "低开越过锁盈位",
+    "trailing_stop_gap": "低开越过跟踪止盈位",
     "cycle_top_window_end": "周期顶部风险观察窗口到期",
 }
 
@@ -195,6 +212,22 @@ def load_backtest_config(root: Path) -> dict:
         raw = {}
     supplied = raw.get("backtest", {}) if isinstance(raw, dict) else {}
     cfg = {**DEFAULT_BACKTEST_CONFIG, **(supplied if isinstance(supplied, dict) else {})}
+    concentrated = raw.get("concentrated_fusion", {}) if isinstance(raw, dict) else {}
+    if isinstance(concentrated, dict):
+        mapping = {
+            "dynamic_exit": "concentrated_dynamic_exit",
+            "time_stop_days": "concentrated_time_stop_days",
+            "time_stop_min_r": "concentrated_time_stop_min_r",
+            "max_hold_days": "concentrated_max_hold_days",
+            "breakeven_trigger_r": "concentrated_breakeven_trigger_r",
+            "profit_lock_trigger_r": "concentrated_profit_lock_trigger_r",
+            "profit_lock_r": "concentrated_profit_lock_r",
+            "trailing_trigger_r": "concentrated_trailing_trigger_r",
+            "trailing_atr_multiple": "concentrated_trailing_atr_multiple",
+        }
+        for source, target in mapping.items():
+            if source in concentrated:
+                cfg[target] = concentrated[source]
     cfg["commission_pct"] = max(0.0, _to_float(cfg.get("commission_pct"), 0.0003))
     cfg["slippage_pct"] = max(0.0, _to_float(cfg.get("slippage_pct"), 0.0005))
     cfg["stock_stamp_duty_pct"] = max(0.0, _to_float(cfg.get("stock_stamp_duty_pct"), 0.0005))
@@ -281,6 +314,36 @@ def _protective_level(item: dict, entry_fill: float, cfg: dict) -> tuple[float |
     if not candidates:
         return None, ""
     return max(candidates, key=lambda pair: pair[0])
+
+
+def _is_concentrated_trade(item: dict, cfg: dict) -> bool:
+    if not bool(cfg.get("concentrated_dynamic_exit", True)):
+        return False
+    return (
+        str(item.get("strategy_name") or "") == "concentrated_fusion"
+        or str(item.get("algorithm_key") or "") == "concentrated_fusion"
+        or str(item.get("signal_type") or "").startswith("单吊·")
+    )
+
+
+def _break_even_price(entry_price: float, asset_type: str, cfg: dict) -> float:
+    buy_cost = cfg["commission_pct"] + cfg["slippage_pct"]
+    stamp = cfg["etf_stamp_duty_pct"] if str(asset_type).lower() == "etf" else cfg["stock_stamp_duty_pct"]
+    sell_cost = cfg["commission_pct"] + cfg["slippage_pct"] + stamp
+    return entry_price * (1.0 + buy_cost) / max(1e-12, 1.0 - sell_cost)
+
+
+def _atr14(history: pd.DataFrame) -> pd.Series:
+    high = pd.to_numeric(history.get("high"), errors="coerce")
+    low = pd.to_numeric(history.get("low"), errors="coerce")
+    close = pd.to_numeric(history.get("close"), errors="coerce")
+    previous_close = close.shift(1)
+    true_range = pd.concat([
+        high - low,
+        (high - previous_close).abs(),
+        (low - previous_close).abs(),
+    ], axis=1).max(axis=1)
+    return true_range.rolling(14, min_periods=3).mean()
 
 
 def _evaluate_cycle_top_warning(item: dict, history: pd.DataFrame, as_of_date: dt.date) -> dict:
@@ -419,19 +482,59 @@ def evaluate_recommendation(
     exit_price = None
     exit_reason = ""
     after_entry = usable[usable["trade_date"] > entry_date].copy()
-    for _, row in after_entry.iterrows():
+    dynamic_exit = _is_concentrated_trade(item, cfg)
+    initial_risk = entry_fill - protective_level if protective_level is not None else float("nan")
+    if not np.isfinite(initial_risk) or initial_risk <= 0:
+        dynamic_exit = False
+    # 今日开盘前只能使用上一交易日已经完成的ATR，避免用当日高低价设置当日止损。
+    atr_values = _atr14(usable).shift(1) if dynamic_exit else pd.Series(index=usable.index, dtype=float)
+    highest_high = entry_fill
+    highest_close = entry_fill
+    reached_r = 0.0
+    for holding_day, (row_index, row) in enumerate(after_entry.iterrows(), start=1):
         trade_date = row["trade_date"]
         open_price = _to_float(row.get("open"))
         high = _to_float(row.get("high"))
         low = _to_float(row.get("low"))
         close = _to_float(row.get("close"))
+        prior_reached_r = reached_r
+        prior_highest_close = highest_close
+        active_level = protective_level
+        active_reason = protective_reason
+        if dynamic_exit:
+            asset_type = item.get("asset_type", "stock")
+            if prior_reached_r >= _to_float(cfg.get("concentrated_breakeven_trigger_r"), 1.0):
+                active_level = max(
+                    active_level or 0.0,
+                    _break_even_price(entry_fill, asset_type, cfg),
+                )
+                active_reason = "breakeven_stop"
+            if prior_reached_r >= _to_float(cfg.get("concentrated_profit_lock_trigger_r"), 1.5):
+                active_level = max(
+                    active_level or 0.0,
+                    entry_fill + _to_float(cfg.get("concentrated_profit_lock_r"), 0.5) * initial_risk,
+                )
+                active_reason = "profit_lock_stop"
+            atr = _to_float(atr_values.get(row_index))
+            if (
+                prior_reached_r >= _to_float(cfg.get("concentrated_trailing_trigger_r"), 1.0)
+                and np.isfinite(atr)
+                and atr > 0
+            ):
+                trailing_level = prior_highest_close - _to_float(cfg.get("concentrated_trailing_atr_multiple"), 1.8) * atr
+                if trailing_level > (active_level or 0.0):
+                    active_level = trailing_level
+                    active_reason = "trailing_stop"
         target_active = sell_start is None or trade_date >= sell_start
-        stop_hit = protective_level is not None and np.isfinite(low) and low <= protective_level
+        current_reached_r = prior_reached_r
+        if dynamic_exit and np.isfinite(high):
+            current_reached_r = max(current_reached_r, (high - entry_fill) / initial_risk)
+        stop_hit = active_level is not None and np.isfinite(low) and low <= active_level
         target_hit = target_active and np.isfinite(target_exit) and np.isfinite(high) and high >= target_exit
 
-        if protective_level is not None and np.isfinite(open_price) and open_price <= protective_level:
+        if active_level is not None and np.isfinite(open_price) and open_price <= active_level:
             exit_date, exit_price = trade_date, open_price
-            exit_reason = protective_reason + "_gap"
+            exit_reason = active_reason + "_gap"
         elif target_active and np.isfinite(target_exit) and np.isfinite(open_price) and open_price >= target_exit:
             exit_date, exit_price = trade_date, open_price
             exit_reason = "predicted_sell_gap"
@@ -439,12 +542,29 @@ def evaluate_recommendation(
             if cfg.get("same_day_conflict") == "target_first":
                 exit_date, exit_price, exit_reason = trade_date, target_exit, "predicted_sell"
             else:
-                exit_date, exit_price, exit_reason = trade_date, protective_level, protective_reason
+                exit_date, exit_price, exit_reason = trade_date, active_level, active_reason
         elif stop_hit:
-            exit_date, exit_price, exit_reason = trade_date, protective_level, protective_reason
+            exit_date, exit_price, exit_reason = trade_date, active_level, active_reason
         elif target_hit:
             exit_date, exit_price, exit_reason = trade_date, target_exit, "predicted_sell"
         elif (
+            dynamic_exit
+            and holding_day >= int(_to_float(cfg.get("concentrated_time_stop_days"), 3))
+            and current_reached_r < _to_float(cfg.get("concentrated_time_stop_min_r"), 0.5)
+            and np.isfinite(close)
+            and close > 0
+        ):
+            exit_date, exit_price, exit_reason = trade_date, close, "time_stop"
+        elif (
+            dynamic_exit
+            and holding_day >= int(_to_float(cfg.get("concentrated_max_hold_days"), 8))
+            and np.isfinite(close)
+            and close > 0
+        ):
+            exit_date, exit_price, exit_reason = trade_date, close, "max_hold_exit"
+        elif (
+            not dynamic_exit
+            and
             trade_date >= sell_end
             and trade_date != defer_window_end_date
             and np.isfinite(close)
@@ -454,6 +574,12 @@ def evaluate_recommendation(
 
         if exit_date is not None:
             break
+        if dynamic_exit:
+            if np.isfinite(high):
+                highest_high = max(highest_high, high)
+                reached_r = max(reached_r, current_reached_r)
+            if np.isfinite(close):
+                highest_close = max(highest_close, close)
 
     outcome_status = "evaluated" if exit_date is not None else "open"
     if exit_date is not None:
