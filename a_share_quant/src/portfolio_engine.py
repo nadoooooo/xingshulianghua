@@ -472,7 +472,7 @@ def _period_summary(runs: dict) -> list[dict]:
 
 
 def _report_session(value: Any) -> str:
-    """将报告生成时间标记为午报或晚报。"""
+    """标记历史报告来源；旧午报记录仅用于兼容既有数据。"""
     try:
         clock = dt.datetime.fromisoformat(str(value or "").replace("Z", "+00:00")).time()
     except (TypeError, ValueError):

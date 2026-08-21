@@ -187,9 +187,9 @@ def test_dashboard_contains_editable_algorithm_guide_tabs_and_local_api():
     assert "beforeunload" in html
 
 
-def test_full_update_runs_at_midday_and_after_close():
+def test_full_update_runs_only_once_after_close():
     config = dashboard_server._data_update_config()
-    assert config["times"] == ["12:00", "20:30"]
+    assert config["times"] == ["20:30"]
     assert config["snapshot_times"] == []
     assert config["history_retry_times"] == []
     assert config["run_missed_after_start"] is True
@@ -226,23 +226,15 @@ def test_snapshot_command_does_not_generate_reports_or_revalue_portfolio(monkeyp
     assert calls == ["snapshot"]
 
 
-def test_scheduled_report_periods_split_midday_and_after_close():
-    assert dashboard_server._scheduled_report_periods("scheduled@12:00", "2026-08-17@12:00") == ("daily",)
-    assert dashboard_server._scheduled_report_periods("scheduled@12:30/startup-catchup", "2026-08-17@12:30") == ("daily",)
-    assert dashboard_server._scheduled_report_periods("scheduled@15:40", "2026-08-17@15:40") == dashboard_server.REPORT_PERIODS
+def test_scheduled_report_periods_always_include_daily_weekly_monthly():
+    assert dashboard_server._scheduled_report_periods("scheduled@20:30", "2026-08-17@20:30") == dashboard_server.REPORT_PERIODS
     assert dashboard_server._scheduled_report_periods("manual", "") == dashboard_server.REPORT_PERIODS
 
 
-def test_midday_schedule_defers_only_that_days_window_end_exit():
+def test_after_close_schedule_does_not_defer_window_end_exit():
     as_of = dt.date(2026, 8, 17)
     assert dashboard_server._scheduled_window_end_defer_date(
-        "scheduled@12:00", "2026-08-17@12:00", as_of
-    ) == as_of
-    assert dashboard_server._scheduled_window_end_defer_date(
-        "scheduled@12:30/startup-catchup", "2026-08-17@12:30", as_of
-    ) == as_of
-    assert dashboard_server._scheduled_window_end_defer_date(
-        "scheduled@15:40", "2026-08-17@15:40", as_of
+        "scheduled@20:30", "2026-08-17@20:30", as_of
     ) is None
     assert dashboard_server._scheduled_window_end_defer_date("manual", "", as_of) is None
 
@@ -297,6 +289,142 @@ def test_startup_catchup_accepts_a_later_manual_success(tmp_path):
             )
         """)
     assert dashboard_server._startup_catchup_batch(config, db_path, now) is None
+
+
+def test_evening_only_startup_catchup_runs_next_day_when_previous_evening_was_missed(tmp_path):
+    timezone = dashboard_server.ZoneInfo("Asia/Shanghai")
+    config = {
+        "enabled": True,
+        "times": ["20:30"],
+        "weekdays_only": True,
+        "run_missed_after_start": True,
+        "timezone": timezone,
+        "failed_retry_minutes": 30,
+    }
+    db_path = tmp_path / "quant.sqlite"
+    same_evening = dt.datetime(2026, 8, 20, 21, 0, tzinfo=timezone)
+    next_morning = dt.datetime(2026, 8, 21, 10, 0, tzinfo=timezone)
+    assert dashboard_server._startup_catchup_batch(config, db_path, same_evening)["schedule_key"] == "2026-08-20@20:30"
+    assert dashboard_server._startup_catchup_batch(config, db_path, next_morning)["schedule_key"] == "2026-08-20@20:30"
+
+
+def test_evening_failed_retry_runs_next_day_after_cooldown(tmp_path):
+    timezone = dashboard_server.ZoneInfo("Asia/Shanghai")
+    config = {
+        "enabled": True,
+        "times": ["20:30"],
+        "weekdays_only": True,
+        "run_missed_after_start": True,
+        "timezone": timezone,
+        "failed_retry_minutes": 30,
+    }
+    db_path = tmp_path / "quant.sqlite"
+    dashboard_server.ensure_data_update_schema(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            INSERT INTO data_update_runs (
+                run_id, command, trigger, schedule_key, requested_at, started_at,
+                completed_at, status, return_code
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'failed', 1)
+        """, (
+            "failed-evening", "update_all_data", "scheduled@20:30",
+            "2026-08-20@20:30", "2026-08-20T20:30:00",
+            "2026-08-20T20:30:05", "2026-08-20T20:32:00",
+        ))
+    same_evening = dashboard_server._failed_schedule_retry_batch(
+        config, db_path, dt.datetime(2026, 8, 20, 21, 5, tzinfo=timezone)
+    )
+    next_morning = dashboard_server._failed_schedule_retry_batch(
+        config, db_path, dt.datetime(2026, 8, 21, 10, 0, tzinfo=timezone)
+    )
+    assert same_evening["schedule_key"] == "2026-08-20@20:30"
+    assert next_morning["schedule_key"] == "2026-08-20@20:30"
+
+
+def test_startup_catchup_lists_every_missing_weekday_after_last_success(tmp_path):
+    timezone = dashboard_server.ZoneInfo("Asia/Shanghai")
+    config = {
+        "enabled": True,
+        "times": ["20:30"],
+        "weekdays_only": True,
+        "run_missed_after_start": True,
+        "timezone": timezone,
+        "failed_retry_minutes": 30,
+        "catchup_lookback_days": 60,
+    }
+    db_path = tmp_path / "quant.sqlite"
+    dashboard_server.ensure_data_update_schema(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            INSERT INTO data_update_runs (
+                run_id, command, trigger, schedule_key, requested_at, started_at,
+                completed_at, status, return_code
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'complete', 0)
+        """, (
+            "last-success", "update_all_data", "scheduled@20:30",
+            "2026-08-17@20:30", "2026-08-17T20:30:00",
+            "2026-08-17T20:30:05", "2026-08-17T20:35:00",
+        ))
+    batches = dashboard_server._startup_catchup_batches(
+        config, db_path, dt.datetime(2026, 8, 21, 10, 0, tzinfo=timezone)
+    )
+    keys = [batch["schedule_key"] for batch in batches]
+    assert keys == [
+        "2026-08-18@20:30",
+        "2026-08-19@20:30",
+        "2026-08-20@20:30",
+    ]
+
+
+def test_startup_catchup_keeps_an_older_gap_even_when_a_later_day_completed(tmp_path):
+    timezone = dashboard_server.ZoneInfo("Asia/Shanghai")
+    config = {
+        "enabled": True,
+        "times": ["20:30"],
+        "weekdays_only": True,
+        "run_missed_after_start": True,
+        "timezone": timezone,
+        "failed_retry_minutes": 30,
+        "catchup_lookback_days": 7,
+    }
+    db_path = tmp_path / "quant.sqlite"
+    dashboard_server.ensure_data_update_schema(db_path)
+    with sqlite3.connect(db_path) as conn:
+        for date in ("2026-08-17", "2026-08-19", "2026-08-20"):
+            conn.execute("""
+                INSERT INTO data_update_runs (
+                    run_id, command, trigger, schedule_key, requested_at, started_at,
+                    completed_at, status, return_code
+                ) VALUES (?, 'update_all_data', 'scheduled@20:30', ?, ?, ?, ?, 'complete', 0)
+            """, (
+                f"success-{date}", f"{date}@20:30", f"{date}T20:30:00",
+                f"{date}T20:30:05", f"{date}T20:35:00",
+            ))
+    batches = dashboard_server._startup_catchup_batches(
+        config, db_path, dt.datetime(2026, 8, 21, 10, 0, tzinfo=timezone)
+    )
+    assert [batch["schedule_key"] for batch in batches] == ["2026-08-18@20:30"]
+
+
+def test_scheduled_catchup_batches_execute_in_order_and_only_last_builds_reports(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_execute_data_update(**kwargs):
+        calls.append((kwargs["schedule_key"], kwargs["auto_generate_reports"]))
+        return {"ok": True}
+
+    monkeypatch.setattr(dashboard_server, "execute_data_update", fake_execute_data_update)
+    batches = [
+        {"schedule_key": "2026-08-18@20:30", "trigger": "scheduled@20:30/startup-catchup", "auto_generate_reports": False},
+        {"schedule_key": "2026-08-19@20:30", "trigger": "scheduled@20:30/startup-catchup", "auto_generate_reports": False},
+        {"schedule_key": "2026-08-20@20:30", "trigger": "scheduled@20:30/startup-catchup", "auto_generate_reports": True},
+    ]
+    dashboard_server._execute_scheduled_update_batches(batches, tmp_path, tmp_path / "quant.sqlite")
+    assert calls == [
+        ("2026-08-18@20:30", False),
+        ("2026-08-19@20:30", False),
+        ("2026-08-20@20:30", True),
+    ]
 
 
 def test_multi_timeframe_rotation_is_registered_for_all_report_periods(tmp_path):
@@ -2150,7 +2278,7 @@ def test_dashboard_operations_have_visible_terminal_notifications_and_system_log
     ]:
         assert helper in html
     for label in [
-        "检查并更新增量数据", "检查历史增量", "生成日报", "生成周报", "生成月报",
+        "检查并更新增量数据", "补齐历史缺口（手动）", "生成日报", "生成周报", "生成月报",
         "数据更新并重新验证机器学习模型", "数据更新并重新验证周期顶底模型", "周期顶底训练",
     ]:
         assert label in html

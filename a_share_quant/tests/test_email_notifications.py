@@ -145,3 +145,21 @@ def test_disabled_email_does_not_connect(tmp_path):
     root = _root(tmp_path)
     result = send_email_notification(root, tmp_path / "data.sqlite", session="noon")
     assert result["status"] == "disabled"
+
+
+def test_noon_email_is_always_disabled_even_when_legacy_payload_requests_it(tmp_path):
+    root = _root(tmp_path)
+    result = save_email_config(root, {
+        "enabled": True,
+        "smtp_host": "smtp.qq.com",
+        "smtp_port": 465,
+        "security": "ssl",
+        "username": "sender@example.com",
+        "recipients": ["receiver@example.com"],
+        "password": "secret-authorization-code",
+        "send_noon": True,
+        "send_evening": True,
+    })
+    assert result["send_noon"] is False
+    status = email_config_status(root)
+    assert status["send_noon"] is False

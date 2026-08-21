@@ -157,7 +157,7 @@ def refresh_market_snapshots(
     retry_cooldown_minutes: int = 30,
     is_trading_day: bool | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
-    """全市场快照源不支持逐标的增量，因此按上午/午间/收盘时间桶去重。"""
+    """全市场快照源不支持逐标的增量，因此按收盘时间桶去重。"""
     bucket = snapshot_bucket(now, target_trade_date, is_trading_day=is_trading_day)
     state_path = root / "data" / "cache" / "update_meta" / "snapshots.json"
     state = read_json(state_path)
@@ -852,8 +852,8 @@ def run_incremental_history_and_aux(
     }
 
     requested_start = quant_app._history_start_day()
-    # 实时名单在午间可能已包含当天首日上市的 N 股，而历史目标
-    # 仍是上一个已收盘交易日。先修复这类标的的检查状态，避免旧版
+    # 实时名单可能包含当天首日上市的 N 股，而历史目标
+    # 是最近一个已收盘交易日。先修复这类标的的检查状态，避免旧版
     # 留下的 KeyError 进入冷却后继续让整个更新任务失败。
     quant_app._mark_pre_target_new_listings_checked(
         selected_universes.get("stock", []),

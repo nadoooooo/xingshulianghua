@@ -53,7 +53,7 @@ def email_config_status(root: Path) -> dict:
         "recipients": _recipients(config),
         "cc": _recipients({"recipients": config.get("cc", [])}),
         "attach_reports": bool(config.get("attach_reports", True)),
-        "send_noon": bool(config.get("send_noon", True)),
+        "send_noon": bool(config.get("send_noon", False)),
         "send_evening": bool(config.get("send_evening", True)),
         "password_configured": bool(password),
     }
@@ -83,7 +83,8 @@ def save_email_config(root: Path, payload: dict) -> dict:
         "recipients": _recipients({"recipients": payload.get("recipients", [])}),
         "cc": _recipients({"recipients": payload.get("cc", [])}),
         "attach_reports": bool(payload.get("attach_reports", True)),
-        "send_noon": bool(payload.get("send_noon", True)),
+        # 午间流程已停用；即使旧版前端仍提交该字段，也不再开启午间邮件。
+        "send_noon": False,
         "send_evening": bool(payload.get("send_evening", True)),
         "password": password,
     }
@@ -567,8 +568,8 @@ def send_email_notification(
     config = load_email_config(root)
     if not ignore_schedule and not bool(config.get("enabled", False)):
         return {"ok": True, "status": "disabled", "message": "邮件通知未启用"}
-    if not ignore_schedule and session == "noon" and not bool(config.get("send_noon", True)):
-        return {"ok": True, "status": "session_disabled", "message": "午间邮件已关闭"}
+    if not ignore_schedule and session == "noon":
+        return {"ok": True, "status": "session_disabled", "message": "午间邮件已停用，仅发送晚间收盘邮件"}
     if not ignore_schedule and session == "evening" and not bool(config.get("send_evening", True)):
         return {"ok": True, "status": "session_disabled", "message": "晚间邮件已关闭"}
     recipients = _recipients(config)

@@ -166,7 +166,7 @@ def snapshot_bucket(
     """快照接口不支持逐行增量，用日内时段桶避免同一时段重复拉取。
 
     ``is_trading_day`` 由已更新的交易日历确认。周末和法定节假日共用最近
-    收盘桶，避免在没有新行情的日期按上午、午间、收盘重复访问全市场接口。
+    收盘桶，避免在没有新行情的日期重复访问全市场接口。
     """
     trading_today = now.weekday() < 5 if is_trading_day is None else bool(is_trading_day)
     if not trading_today:

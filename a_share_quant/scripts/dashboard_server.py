@@ -217,7 +217,7 @@ COMMANDS = {
 }
 COMMAND_LABELS = {
     "update_all_data": "检查并更新增量数据",
-    "update_history_cache": "检查历史增量",
+    "update_history_cache": "补齐历史缺口（手动）",
     "update_market_snapshot": "刷新盘中实时行情",
     "run_daily": "生成日报",
     "run_weekly": "生成周报",
@@ -1346,7 +1346,7 @@ def add_pool_instrument(
             "pool_path": display_project_path(path),
             "database_table": POOL_ASSETS[key]["pool_table"],
             "manual_preserved": True,
-            "update_hint": "下次点击“检查历史增量”或“检查并更新增量数据”时会自动补齐该标的行情；自动重建基础名单也不会移除它。",
+            "update_hint": "下次点击“补齐历史缺口（手动）”或“检查并更新增量数据”时会自动补齐该标的行情；自动重建基础名单也不会移除它。",
             "warning": markdown_warning,
         }
 
@@ -4660,7 +4660,7 @@ def _data_update_config(root: Path | None = None) -> dict:
     if not isinstance(raw, dict):
         raw = {}
     times = []
-    for value in raw.get("times", ["15:40"]):
+    for value in raw.get("times", ["20:30"]):
         text = str(value).strip()
         match = re.fullmatch(r"(\d{2}):(\d{2})", text)
         if match and int(match.group(1)) <= 23 and int(match.group(2)) <= 59:
@@ -4698,6 +4698,7 @@ def _data_update_config(root: Path | None = None) -> dict:
         }),
         "weekdays_only": bool(raw.get("weekdays_only", True)),
         "run_missed_after_start": bool(raw.get("run_missed_after_start", False)),
+        "catchup_lookback_days": max(7, int(raw.get("catchup_lookback_days", 60) or 60)),
         "timezone": timezone,
         "timezone_name": timezone_name,
         # 整批失败后等到底层最长冷却结束再补跑，避免冷却期内空转失败。
@@ -4995,7 +4996,7 @@ def recover_interrupted_background_tasks(db_path: Path | None = None) -> dict:
     ensure_task_history_schema(selected_db)
     ensure_data_update_schema(selected_db)
     now_text = dt.datetime.now().isoformat(timespec="seconds")
-    reason = "常驻服务已重启，原后台线程已经中断；系统将按调度规则自动补跑最新批次。"
+    reason = "常驻服务已重启，原后台线程已经中断；系统将扫描遗漏日期并按调度规则补跑。"
     with TASK_HISTORY_LOCK, sqlite3.connect(selected_db, timeout=30) as conn:
         data_cursor = conn.execute("""
             UPDATE data_update_runs
@@ -5078,51 +5079,102 @@ def _startup_catchup_batch(
     db_path: Path | None = None,
     now: dt.datetime | None = None,
 ) -> dict | None:
-    """启动时仅补最近一批；同批或更晚的成功增量检查都视为已经完成。"""
+    """兼容旧调用：返回启动时发现的最后一个遗漏批次。"""
+    batches = _startup_catchup_batches(config, db_path, now)
+    return batches[-1] if batches else None
+
+
+def _startup_catchup_batches(
+    config: dict,
+    db_path: Path | None = None,
+    now: dt.datetime | None = None,
+) -> list[dict]:
+    """扫描最近遗漏的晚间批次，按日期返回所有需要补跑的任务。"""
     if not config.get("run_missed_after_start"):
-        return None
-    batch = _latest_scheduled_data_update(config, now)
-    if not batch:
-        return None
+        return []
+    timezone = config["timezone"]
+    current = now or dt.datetime.now(timezone)
+    current_local = current.astimezone(timezone) if current.tzinfo else current.replace(tzinfo=timezone)
     selected_db = db_path or DB_PATH
     ensure_data_update_schema(selected_db)
-    scheduled_at = batch["scheduled_at"].replace(tzinfo=None).isoformat(timespec="seconds")
+    schedule_times = sorted(set(str(value) for value in config.get("times") or []))
+    if not schedule_times:
+        return []
+    # 扫描最近 60 个自然日，足够覆盖周末、节假日和多日关机；
+    # 没有任何成功记录时只补最近一批，避免首次部署凭空生成大量历史任务。
+    lookback_days = max(7, int(config.get("catchup_lookback_days", 60)))
+    candidates: list[dict] = []
+    for day_offset in range(lookback_days - 1, -1, -1):
+        candidate_date = current_local.date() - dt.timedelta(days=day_offset)
+        if config.get("weekdays_only") and candidate_date.weekday() >= 5:
+            continue
+        for value in schedule_times:
+            hour, minute = (int(part) for part in value.split(":"))
+            scheduled_at = dt.datetime.combine(candidate_date, dt.time(hour, minute), tzinfo=timezone)
+            if scheduled_at <= current_local:
+                candidates.append({
+                    "time": value,
+                    "scheduled_at": scheduled_at,
+                    "schedule_key": f"{candidate_date.isoformat()}@{value}",
+                })
+    if not candidates:
+        return []
+    selected_db = db_path or DB_PATH
     with sqlite3.connect(selected_db, timeout=30) as conn:
         conn.row_factory = sqlite3.Row
-        keyed = conn.execute(
-            """SELECT run_id, status, requested_at, started_at, completed_at
-               FROM data_update_runs WHERE schedule_key = ? LIMIT 1""",
-            (batch["schedule_key"],),
-        ).fetchone()
-        later_success = conn.execute("""
-            SELECT run_id, trigger, status, started_at, completed_at
+        rows = conn.execute(
+            """SELECT schedule_key, status, completed_at, started_at, requested_at
+               FROM data_update_runs
+               WHERE command = 'update_all_data' AND schedule_key IS NOT NULL"""
+        ).fetchall()
+        first_complete = conn.execute("""
+            SELECT COALESCE(completed_at, started_at, requested_at) AS covered_at
             FROM data_update_runs
-            WHERE command = 'update_all_data' AND status IN ('queued', 'running', 'complete')
-              AND COALESCE(started_at, requested_at) >= ?
-            ORDER BY COALESCE(started_at, requested_at) DESC LIMIT 1
-        """, (scheduled_at,)).fetchone()
-    if later_success is not None:
-        return None
-    if keyed is not None and str(keyed["status"] or "") in {"queued", "running", "complete"}:
-        return None
-    if keyed is not None and str(keyed["status"] or "") == "failed":
-        failed_at = pd.to_datetime(
-            keyed["completed_at"] or keyed["started_at"] or keyed["requested_at"],
-            errors="coerce",
+            WHERE command = 'update_all_data' AND status = 'complete'
+            ORDER BY COALESCE(completed_at, started_at, requested_at) ASC LIMIT 1
+        """).fetchone()
+    statuses = {str(row["schedule_key"]): str(row["status"] or "") for row in rows}
+    covered_at = pd.to_datetime(
+        first_complete["covered_at"] if first_complete else None,
+        errors="coerce",
+    )
+    if pd.isna(covered_at):
+        candidates = candidates[-1:]
+    else:
+        covered_naive = covered_at.to_pydatetime().replace(tzinfo=None)
+        candidates = [
+            batch for batch in candidates
+            if batch["scheduled_at"].replace(tzinfo=None) > covered_naive
+        ]
+    missing = []
+    for batch in candidates:
+        status = statuses.get(batch["schedule_key"])
+        if status in {"complete", "queued", "running"}:
+            continue
+        missing.append({
+            **batch,
+            "retry_failed_schedule": status == "failed",
+            "catchup": True,
+        })
+    return missing
+
+
+def _execute_scheduled_update_batches(
+    batches: list[dict],
+    selected_root: Path,
+    selected_db: Path,
+) -> None:
+    """按日期顺序串行补跑，最后一批才生成当前报告和邮件。"""
+    for batch in batches:
+        execute_data_update(
+            command=batch.get("command", "update_all_data"),
+            trigger=batch["trigger"],
+            schedule_key=batch["schedule_key"],
+            db_path=selected_db,
+            root=selected_root,
+            retry_failed_schedule=bool(batch.get("retry_failed_schedule")),
+            auto_generate_reports=bool(batch.get("auto_generate_reports", True)),
         )
-        current = now or dt.datetime.now(config["timezone"])
-        current_naive = current.astimezone(config["timezone"]).replace(tzinfo=None) if current.tzinfo else current
-        if (
-            not pd.isna(failed_at)
-            and current_naive
-            < failed_at.to_pydatetime().replace(tzinfo=None)
-            + dt.timedelta(minutes=max(0, int(config.get("failed_retry_minutes", 30))))
-        ):
-            return None
-    return {
-        **batch,
-        "retry_failed_schedule": bool(keyed is not None and str(keyed["status"] or "") == "failed"),
-    }
 
 
 def _failed_schedule_retry_batch(
@@ -5273,10 +5325,7 @@ def refresh_portfolio_validation_after_reports(
         "task_id": history_task_id,
         "label": "更新今日组合与模拟成交",
         "category": "portfolio",
-        "current_step": (
-            "按最新日线更新计划买入、持仓、卖出和收益状态"
-            + ("（午间暂不执行卖出窗口到期退出）" if defer_window_end_date else "")
-        ),
+        "current_step": "按最新收盘日线更新计划买入、持仓、卖出和收益状态",
     }, selected_db)
     try:
         validation_update = update_portfolio_validation(
@@ -5297,8 +5346,6 @@ def refresh_portfolio_validation_after_reports(
             f"改变 {validation_update.get('changed_trades', 0)} 笔，新完成 {validation_update.get('newly_completed', 0)} 笔；"
             f"行情截至 {validation_update.get('data_through') or '暂无可用日线'}。"
         )
-        if defer_window_end_date:
-            output_lines.append("午间仅更新行情和持仓状态，卖出窗口到期将在15:40收盘批次处理。")
     if failures:
         output_lines.append("组合刷新失败：" + "；".join(
             f"{item['algorithm_label']} {item['error']}" for item in failures
@@ -5333,15 +5380,7 @@ def refresh_portfolio_validation_after_reports(
 
 
 def _scheduled_report_periods(trigger: str = "", schedule_key: str = "") -> tuple[str, ...]:
-    """午间定时批次只算日报；晚间和人工批次保留日报、周报、月报。"""
-    scheduled_time = ""
-    match = re.search(r"scheduled@(\d{2}:\d{2})", str(trigger or ""))
-    if match:
-        scheduled_time = match.group(1)
-    elif "@" in str(schedule_key or ""):
-        scheduled_time = str(schedule_key).rsplit("@", 1)[-1]
-    if scheduled_time.startswith("12:"):
-        return ("daily",)
+    """自动和人工完整更新统一生成日报、周报、月报。"""
     return REPORT_PERIODS
 
 
@@ -5350,15 +5389,7 @@ def _scheduled_window_end_defer_date(
     schedule_key: str = "",
     as_of_date: dt.date | None = None,
 ) -> dt.date | None:
-    """午间批次不使用当天临时日K触发卖出窗口到期，其他退出条件不受影响。"""
-    scheduled_time = ""
-    match = re.search(r"scheduled@(\d{2}:\d{2})", str(trigger or ""))
-    if match:
-        scheduled_time = match.group(1)
-    elif "@" in str(schedule_key or ""):
-        scheduled_time = str(schedule_key).rsplit("@", 1)[-1]
-    if scheduled_time.startswith("12:"):
-        return as_of_date or dt.date.today()
+    """只保留收盘完整更新，不再需要午间卖出窗口延后规则。"""
     return None
 
 
@@ -6206,13 +6237,22 @@ def data_update_status_payload(db_path: Path | None = None, root: Path | None = 
     last_success = next((row for row in recent if row.get("status") == "complete"), None)
     if not state.get("last_success_at") and last_success:
         state["last_success_at"] = last_success.get("completed_at")
+    catchup_batches = _startup_catchup_batches(
+        config,
+        selected_db,
+        dt.datetime.now(config["timezone"]),
+    )
     return {
         **state,
         "enabled": config["enabled"],
         "times": config["times"],
+        "snapshot_times": config.get("snapshot_times", []),
+        "history_retry_times": config.get("history_retry_times", []),
         "timezone": config["timezone_name"],
         "weekdays_only": config["weekdays_only"],
         "next_scheduled_at": _next_scheduled_data_update(config),
+        "catchup_pending_count": len(catchup_batches),
+        "catchup_schedule_keys": [batch["schedule_key"] for batch in catchup_batches],
         "portfolio_refresh_at": portfolio_refresh_at,
         "target_trade_date": update_summary.get("target_trade_date", ""),
         # 将“实时快照时间”和“历史日 K 截止日”分开返回，避免页面把
@@ -6265,30 +6305,26 @@ def _data_update_scheduler_loop(root: Path | None = None, db_path: Path | None =
                         "command": "update_all_data",
                         "retry_failed_schedule": False,
                     })
-            if first_cycle and config["enabled"] and config["run_missed_after_start"] and not due_batches:
-                catchup = _startup_catchup_batch(config, selected_db, now)
-                if catchup:
-                    due_batches.append({
-                        **catchup,
-                        "trigger": f"scheduled@{catchup['time']}/startup-catchup",
-                    })
+            if first_cycle and config["enabled"] and config["run_missed_after_start"]:
+                catchups = _startup_catchup_batches(config, selected_db, now)
+                if catchups:
+                    due_batches = [
+                        {
+                            **catchup,
+                            "trigger": f"scheduled@{catchup['time']}/startup-catchup",
+                            "auto_generate_reports": index == len(catchups) - 1,
+                        }
+                        for index, catchup in enumerate(catchups)
+                    ]
             if config["enabled"] and not due_batches:
                 failed_retry = _failed_schedule_retry_batch(config, selected_db, now)
                 if failed_retry:
                     due_batches.append(failed_retry)
-            for batch in due_batches:
-                scheduled_time = batch["time"]
+            if due_batches:
                 thread = threading.Thread(
-                    target=execute_data_update,
-                    kwargs={
-                        "command": batch.get("command", "update_all_data"),
-                        "trigger": batch["trigger"],
-                        "schedule_key": batch["schedule_key"],
-                        "db_path": selected_db,
-                        "root": selected_root,
-                        "retry_failed_schedule": bool(batch.get("retry_failed_schedule")),
-                    },
-                    name=f"scheduled-data-update-{scheduled_time.replace(':', '')}",
+                    target=_execute_scheduled_update_batches,
+                    args=(due_batches, selected_root, selected_db),
+                    name="scheduled-data-update-batches",
                     daemon=True,
                 )
                 thread.start()
@@ -6529,9 +6565,9 @@ def _confirmed_snapshot_check(
 ) -> dict | None:
     """返回能证明当前目标交易日已经检查过的快照摘要。
 
-    全市场快照接口本身不支持逐行增量。更新流程按上午、午间、收盘三个
-    时间桶去重，同一桶再次执行时不会重写名单或行情文件，因此不能再仅凭
-    文件修改时间判断本轮更新失败。
+    全市场快照接口本身不支持逐行增量。当前仅在晚间收盘批次执行，
+    同一收盘桶再次执行时不会重写名单或行情文件，因此不能再仅凭文件修改
+    时间判断本轮更新失败。
     """
     snapshots = update_summary.get("snapshots")
     if not isinstance(snapshots, dict):

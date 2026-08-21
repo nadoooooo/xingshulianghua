@@ -39,16 +39,16 @@ report_generation_retries: 2    # 单份报告生成失败后的重试次数；�
 report_sync_retries: 2         # 报告文件同步失败后的重试次数。
 report_retry_delay_seconds: 2   # 报告生成/同步重试间隔，单位：秒。
 
-# ---------- 每日自动增量检查 ----------
+# ---------- 每日晚间收盘增量检查 ----------
 scheduled_incremental_update:   # 控制台内置的“检查并更新增量数据”任务；旧版 scheduled_full_update 仍兼容读取。
   enabled: true                 # true=启用每日自动检查；同一时段已经补齐的数据不会重复下载。
-  times:                        # 每天只执行午报和晚报两次完整更新。
-    - "12:00"                  # 午间更新行情和缺失数据，生成午间日报与执行计划。
+  times:                        # 每天只执行一次晚间收盘完整更新。
     - "20:30"                  # 晚间更新收盘数据，生成日报、周报、月报与执行计划。
   snapshot_times: []            # 不再单独执行盘中实时快照。
   history_retry_times: []       # 不再安排只补数据、不生成报告的独立批次。
   weekdays_only: true           # true=仅周一至周五触发；交易日历会识别法定节假日。
-  run_missed_after_start: true  # true=服务启动时检查最近应执行批次；缺少成功记录时补做最新一批增量检查。
+  run_missed_after_start: true  # true=服务启动时逐日核对并补跑回看范围内遗漏的晚间批次。
+  catchup_lookback_days: 60     # 启动时回看最近多少个自然日的晚间任务；遗漏日期逐批补数据，最后一批生成报告和邮件。
   timezone: Asia/Shanghai       # 调度时区；A股使用中国标准时间。
 
 # ---------- 数据刷新开关 ----------
@@ -60,7 +60,7 @@ refresh_aux_data: true          # 是否刷新龙虎榜、融资融券、公告�
 # ---------- 自动邮件通知 ----------
 # 授权码由前端保存到 data/private/email_credentials.json，不写入本配置文件。
 email_notifications:             # 邮件通知公开配置；授权码单独保存在本机私有文件。
-  enabled: false                 # true=按午间/晚间批次发送；首次配置后再开启。
+  enabled: false                 # true=按晚间收盘批次发送；首次配置后再开启。
   smtp_host: smtp.qq.com         # 常见：QQ邮箱 smtp.qq.com，163邮箱 smtp.163.com，Gmail smtp.gmail.com。
   smtp_port: 465                 # SSL 常用465；STARTTLS 常用587。
   security: ssl                  # ssl 或 starttls。
@@ -69,5 +69,5 @@ email_notifications:             # 邮件通知公开配置；授权码单独保
   recipients: []                 # 收件邮箱列表；前端支持逗号或分号分隔。
   cc: []                          # 抄送邮箱列表，可留空。
   attach_reports: true            # 是否把本批 Markdown 报告作为附件发送。
-  send_noon: true                 # 是否发送午间日报和执行计划。
+  send_noon: false                # 已停用午间邮件，保留字段以兼容旧配置。
   send_evening: true              # 是否发送晚间日报、周报、月报和执行计划。

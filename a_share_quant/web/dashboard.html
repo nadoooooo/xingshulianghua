@@ -936,7 +936,7 @@
           </div>
           <div class="actions">
             <button class="success" data-command="update_all_data">检查并更新增量数据</button>
-            <button class="success" data-command="update_history_cache">检查历史增量</button>
+            <button class="success" data-command="update_history_cache">补齐历史缺口（手动）</button>
             <button class="primary" data-command="run_all_reports">一键生成所有报告</button>
             <button class="primary" id="runSelectedAlgorithmBtn">按所选算法生成日报</button>
             <button id="overviewBtn">当前数据概况（实时）</button>
@@ -944,7 +944,7 @@
             <button id="refreshBtn">刷新页面数据</button>
             <button id="helpBtn">使用说明</button>
           </div>
-          <div class="status" id="dataUpdateStatus" style="margin-top:10px;">正在读取每日自动更新时间</div>
+          <div class="status" id="dataUpdateStatus" style="margin-top:10px;">正在读取晚间收盘自动更新时间</div>
         </div>
       </section>
 
@@ -1193,7 +1193,6 @@
             <label class="field wide"><span>抄送邮箱（可留空）</span><input type="text" id="emailCc" placeholder="" /></label>
             <label class="field"><span>SMTP授权码</span><input type="password" id="emailPassword" placeholder="留空表示保持原授权码" autocomplete="new-password" /></label>
             <label class="field"><span>发送报告附件</span><input type="checkbox" id="emailAttachReports" checked /></label>
-            <label class="field"><span>发送午间邮件</span><input type="checkbox" id="emailSendNoon" checked /></label>
             <label class="field"><span>发送晚间邮件</span><input type="checkbox" id="emailSendEvening" checked /></label>
           </div>
           <div class="actions" style="margin-top:10px;">
@@ -1677,7 +1676,7 @@
             <h3>按钮区别</h3>
             <ul>
               <li>检查并更新增量数据：检查完整范围，但只补齐缺失的名单快照、行情、辅助数据和数据库增量。</li>
-              <li>检查历史增量：只检查历史日线缺口，并把发生变化的标的同步入库；不重建名单和行情快照。</li>
+              <li>补齐历史缺口（手动）：只检查历史日线缺口，并把发生变化的标的同步入库；不重建名单和行情快照。</li>
               <li>日报/周报/月报：三个按钮只负责选择报告类型，不会立即运行；只有点击蓝色“按所选算法生成…”按钮才会真正生成报告。</li>
               <li>生成报告时会先自动校验并保存“报告参数与调试”中的全部参数，再按当前“报告范围”和“推荐算法”重新跑策略；四个范围分别保存。</li>
               <li>推荐算法：顶部选择框与“推荐算法与记录”使用同一份实时目录，只展示当前主页面真正用于生成报告的算法；日报、周报、月报是否可用会分别标明。</li>
@@ -1912,7 +1911,7 @@
       const reportLabels = { daily: '日报', weekly: '周报', monthly: '月报' };
       const operationLabelByCommand = {
         update_all_data: '检查并更新增量数据',
-        update_history_cache: '检查历史增量',
+        update_history_cache: '补齐历史缺口（手动）',
         run_all_reports: '一键生成所有报告',
         run_daily: '生成日报',
         run_weekly: '生成周报',
@@ -2479,7 +2478,7 @@
       function renderPortfolioValidationTrades(rows, columns) {
         const el = document.getElementById('portfolioValidationTradesTable');
         const filterHead = `<tr class="portfolio-validation-filter-row">${columns.map((column) => {
-          if (column.key === 'source_display') return `<th><select id="portfolioValidationSourceFilter" aria-label="筛选来源"><option value="">全部来源</option><option value="午报">午报</option><option value="晚报">晚报</option><option value="未知来源">未知来源</option></select></th>`;
+          if (column.key === 'source_display') return `<th><select id="portfolioValidationSourceFilter" aria-label="筛选来源"><option value="">全部来源</option><option value="午报">午报（历史）</option><option value="晚报">晚报</option><option value="未知来源">未知来源</option></select></th>`;
           if (column.key === 'asset_type_label') return `<th><select id="portfolioValidationAssetFilter" aria-label="筛选资产类型"><option value="">全部类型</option><option value="stock">个股</option><option value="etf">ETF</option></select></th>`;
           if (column.key === 'status_label') return `<th><select id="portfolioValidationStatusFilter" aria-label="筛选状态"><option value="">全部状态</option></select></th>`;
           if (column.key === 'symbol_display') return `<th><input id="portfolioValidationTradeSearch" type="search" aria-label="筛选代码或名称" placeholder="代码 / 名称" /></th>`;
@@ -4093,7 +4092,7 @@
             <thead><tr><th>代码</th><th>名称</th><th>最新价</th><th>涨跌幅</th><th>市值 / 规模</th><th>成交额</th><th>匹配来源</th><th>名单状态</th><th>操作</th></tr></thead>
             <tbody>${body}</tbody>
           </table>
-          <div class="pool-result-note">加入后会立即刷新上方统计和下方名单；历史日线将在下一次“检查历史增量”或“检查并更新增量数据”时按缺口补齐。</div>
+          <div class="pool-result-note">加入后会立即刷新上方统计和下方名单；历史日线将在下一次“补齐历史缺口（手动）”或“检查并更新增量数据”时按缺口补齐。</div>
         `;
       }
 
@@ -5266,9 +5265,13 @@
         const el = document.getElementById('dataUpdateStatus');
         if (!el) return;
         const schedule = update.enabled
-          ? `自动增量检查：${(update.times || []).join('、') || '未设置时间'}（${update.timezone || 'Asia/Shanghai'}）`
-          : '自动增量检查：已关闭';
+          ? `晚间收盘自动更新：${(update.times || []).join('、') || '未设置时间'}（${update.timezone || 'Asia/Shanghai'}）`
+          : '晚间收盘自动更新：已关闭';
         const next = update.next_scheduled_at ? `下次 ${update.next_scheduled_at.replace('T', ' ')}` : '暂无下次任务';
+        const catchupKeys = update.catchup_schedule_keys || [];
+        const catchup = Number(update.catchup_pending_count || 0) > 0
+          ? `待补跑 ${formatCount(update.catchup_pending_count)} 个晚间批次：${catchupKeys.join('、')}`
+          : '没有遗漏的晚间批次';
         const last = update.last_success_at ? `最近成功 ${update.last_success_at.replace('T', ' ')}` : '尚无成功记录';
         const portfolio = update.portfolio_refresh_at ? `模拟成交已刷新 ${String(update.portfolio_refresh_at).replace('T', ' ').slice(0, 19)}` : '模拟成交尚未刷新';
         const history = update.incremental_summary || {};
@@ -5305,7 +5308,7 @@
           el.textContent = `正在检查并补齐缺失数据：${trigger} · ${update.started_at || '-'}${queue}。已是最新的标的会直接跳过，不会重复下载。`;
           return;
         }
-        el.textContent = `${schedule} · ${next} · ${last} · ${portfolio}${target ? ` · ${target}` : ''}${snapshotText}。${batch}。人工点击只会重新检查缺口。`;
+        el.textContent = `${schedule} · ${next} · ${catchup} · ${last} · ${portfolio}${target ? ` · ${target}` : ''}${snapshotText}。${batch}。人工点击只会重新检查缺口。`;
       }
 
       async function loadStatus(options = {}) {
@@ -5512,7 +5515,6 @@
         document.getElementById('emailCc').value = (data.cc || []).join(', ');
         document.getElementById('emailPassword').value = '';
         document.getElementById('emailAttachReports').checked = data.attach_reports !== false;
-        document.getElementById('emailSendNoon').checked = data.send_noon !== false;
         document.getElementById('emailSendEvening').checked = data.send_evening !== false;
         document.getElementById('emailStatus').textContent = data.password_configured ? '已配置授权码（不会显示原文）' : '尚未配置授权码';
         return data;
@@ -5532,7 +5534,6 @@
             cc: emailFieldList('emailCc'),
             password: document.getElementById('emailPassword').value,
             attach_reports: document.getElementById('emailAttachReports').checked,
-            send_noon: document.getElementById('emailSendNoon').checked,
             send_evening: document.getElementById('emailSendEvening').checked,
           }),
         });
