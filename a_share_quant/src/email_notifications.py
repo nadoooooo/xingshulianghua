@@ -228,7 +228,8 @@ def latest_portfolio_refresh(db_path: Path, as_of: dt.date | None = None) -> dic
         rows = conn.execute(
             """SELECT r.*,
                       (SELECT COUNT(*) FROM executable_portfolio_items i
-                       WHERE i.decision_id = r.decision_id AND i.decision_type IN ('买入','新增','执行')) AS selected_count
+                       WHERE i.decision_id = r.decision_id
+                         AND i.decision_type IN ('selected','买入','新增','执行')) AS selected_count
                FROM executable_portfolio_runs r
                WHERE r.as_of_date = ? AND r.scope = 'all'
                ORDER BY r.created_at DESC""",
@@ -267,6 +268,122 @@ def _load_plan_items(db_path: Path, decisions: Iterable[dict] | None) -> list[di
     return [dict(row) for row in rows]
 
 
+def _load_trade_states(
+    db_path: Path,
+    decisions: Iterable[dict] | None,
+    as_of: dt.date,
+) -> list[dict]:
+    algorithms = [
+        str(item.get("algorithm") or "").strip()
+        for item in decisions or [] if isinstance(item, dict)
+    ]
+    algorithms = list(dict.fromkeys(value for value in algorithms if value))
+    if not algorithms or not Path(db_path).exists():
+        return []
+    placeholders = ",".join("?" for _ in algorithms)
+    with sqlite3.connect(db_path, timeout=30) as conn:
+        conn.row_factory = sqlite3.Row
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "portfolio_simulated_trades" not in tables:
+            return []
+        columns = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(portfolio_simulated_trades)")
+        }
+        active_clause = "COALESCE(is_superseded, 0) = 0" if "is_superseded" in columns else "1 = 1"
+        rows = conn.execute(
+            f"SELECT algorithm_key, algorithm_label, symbol, name, industry, status, "
+            f"target_weight_pct, actual_entry_date, actual_entry_price, actual_exit_date, "
+            f"actual_exit_price, exit_reason, unrealized_return_pct, net_return_pct "
+            f"FROM portfolio_simulated_trades WHERE {active_clause} "
+            f"AND algorithm_key IN ({placeholders}) "
+            f"AND (status = 'open' OR actual_exit_date = ?) "
+            f"ORDER BY algorithm_key, status, symbol",
+            [*algorithms, as_of.isoformat()],
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _decision_items(plan_items: Iterable[dict], decision_id: str) -> list[dict]:
+    return [
+        item for item in plan_items
+        if str(item.get("decision_id") or "") == str(decision_id or "")
+    ]
+
+
+def _selected_items(items: Iterable[dict]) -> list[dict]:
+    selected_types = {"selected", "买入", "新增", "执行"}
+    return [
+        item for item in items
+        if str(item.get("decision_type") or "").strip() in selected_types
+    ]
+
+
+def _instrument_label(item: dict) -> str:
+    name = str(item.get("name") or "未命名标的").strip()
+    symbol = str(item.get("symbol") or "-").strip()
+    return f"{name}（{symbol}）"
+
+
+def _decision_stock_text(items: Iterable[dict]) -> str:
+    selected = _selected_items(items)
+    if not selected:
+        return "无股票"
+    return "、".join(_instrument_label(item) for item in selected)
+
+
+def _format_weight_pct(value: object) -> str:
+    try:
+        number = float(value or 0)
+    except (TypeError, ValueError):
+        number = 0.0
+    # 正式组合以 0~1 小数保存，兼容旧测试/导入数据直接保存 0~100 的情况。
+    percentage = number * 100 if abs(number) <= 1 else number
+    return f"{percentage:.2f}%"
+
+
+def _decision_type_label(value: object) -> str:
+    labels = {
+        "selected": "选中/买入",
+        "holding": "持有",
+        "买入": "买入",
+        "新增": "新增",
+        "执行": "执行",
+    }
+    text = str(value or "计划").strip()
+    return labels.get(text, text)
+
+
+def _algorithm_trade_items(
+    trade_states: Iterable[dict],
+    algorithm: object,
+    category: str,
+    as_of: dt.date,
+) -> list[dict]:
+    key = str(algorithm or "").strip()
+    if category == "sold":
+        return [
+            item for item in trade_states
+            if str(item.get("algorithm_key") or "").strip() == key
+            and str(item.get("actual_exit_date") or "") == as_of.isoformat()
+        ]
+    return [
+        item for item in trade_states
+        if str(item.get("algorithm_key") or "").strip() == key
+        and str(item.get("status") or "") == "open"
+        and bool(item.get("actual_entry_date"))
+        and not item.get("actual_exit_date")
+    ]
+
+
+def _format_optional_pct(value: object) -> str:
+    if value is None or value == "":
+        return "-"
+    try:
+        return f"{float(value):.2f}%"
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def build_email_content(
     root: Path,
     db_path: Path,
@@ -282,6 +399,7 @@ def build_email_content(
     refresh = portfolio_refresh or {}
     decisions = [item for item in (refresh.get("decisions") or []) if isinstance(item, dict)]
     plan_items = _load_plan_items(db_path, decisions)
+    trade_states = _load_trade_states(db_path, decisions, now.date())
     subject = f"星枢量化｜{now:%Y-%m-%d}｜{session_label}｜日报周报月报与可执行计划"
 
     plain_lines = [subject, "", f"生成时间：{now:%Y-%m-%d %H:%M:%S}"]
@@ -291,16 +409,51 @@ def build_email_content(
         plain_lines.append(f"模拟成交：处理 {update.get('processed_trades', 0)} 笔，改变 {update.get('changed_trades', 0)} 笔，行情截至 {update.get('data_through') or '暂无'}。")
     plain_lines.extend(["", "算法裁决："])
     for decision in decisions:
-        plain_lines.append(f"- {decision.get('algorithm_label') or decision.get('algorithm')}: {decision.get('conclusion') or '未知'}，选中 {decision.get('selected_count', 0)} 只。{decision.get('conclusion_reason') or ''}")
-    plain_lines.extend(["", "执行计划："])
-    for item in plan_items:
-        plain_lines.append(
-            f"- {item.get('symbol')} {item.get('name') or ''}｜{item.get('decision_type') or '计划'}｜"
-            f"仓位 {item.get('target_weight_pct') or 0}%｜买入 {item.get('entry_price') or '-'}｜"
-            f"止损 {item.get('stop_price') or '-'}｜目标 {item.get('target_price') or '-'}｜{item.get('reason') or ''}"
+        decision_items = _decision_items(plan_items, decision.get("decision_id"))
+        selected = _selected_items(decision_items)
+        sold_items = _algorithm_trade_items(
+            trade_states, decision.get("algorithm"), "sold", now.date()
         )
-    if not plan_items:
-        plain_lines.append("- 当前没有通过风控的新增执行标的，可空仓观望。")
+        holding_items = _algorithm_trade_items(
+            trade_states, decision.get("algorithm"), "holding", now.date()
+        )
+        plain_lines.append(
+            f"- {decision.get('algorithm_label') or decision.get('algorithm')}: "
+            f"{decision.get('conclusion') or '未知'}，选中 {len(selected)} 只："
+            f"{_decision_stock_text(decision_items)}。{decision.get('conclusion_reason') or ''}"
+        )
+        plain_lines.append("  执行明细：")
+        if decision_items:
+            for item in decision_items:
+                plain_lines.append(
+                    f"  - {_instrument_label(item)}｜{_decision_type_label(item.get('decision_type'))}｜"
+                    f"仓位 {_format_weight_pct(item.get('target_weight_pct'))}｜买入 {item.get('entry_price') or '-'}｜"
+                    f"止损 {item.get('stop_price') or '-'}｜目标 {item.get('target_price') or '-'}｜{item.get('reason') or ''}"
+                )
+        else:
+            plain_lines.append("  - 本算法没有通过风控的执行标的。")
+        plain_lines.append(f"  今日已卖出（{len(sold_items)}只）：")
+        if sold_items:
+            for item in sold_items:
+                plain_lines.append(
+                    f"  - {_instrument_label(item)}｜卖出日 {item.get('actual_exit_date') or '-'}｜"
+                    f"卖出价 {item.get('actual_exit_price') or '-'}｜净收益 {_format_optional_pct(item.get('net_return_pct'))}｜"
+                    f"{item.get('exit_reason') or '按算法退出规则卖出'}"
+                )
+        else:
+            plain_lines.append("  - 本算法今日没有已完成的模拟卖出。")
+        plain_lines.append(f"  当前持仓（{len(holding_items)}只）：")
+        if holding_items:
+            for item in holding_items:
+                plain_lines.append(
+                    f"  - {_instrument_label(item)}｜仓位 {_format_weight_pct(item.get('target_weight_pct'))}｜"
+                    f"买入日 {item.get('actual_entry_date') or '-'}｜买入价 {item.get('actual_entry_price') or '-'}｜"
+                    f"浮动收益 {_format_optional_pct(item.get('unrealized_return_pct'))}"
+                )
+        else:
+            plain_lines.append("  - 本算法当前没有模拟持仓。")
+    if not decisions:
+        plain_lines.extend(["- 当前没有可用的算法裁决，可空仓观望。"])
     plain_lines.extend(["", "本批报告："])
     plain_lines.extend(f"- {row['algorithm']}｜{row['period']}｜{row['scope']}｜{row['path']}" for row in reports)
     if not reports:
@@ -310,23 +463,83 @@ def build_email_content(
         f"<h2>{_safe_text(subject)}</h2>",
         f"<p>生成时间：{_safe_text(now.strftime('%Y-%m-%d %H:%M:%S'))}</p>",
         f"<p>组合裁决：{int(refresh.get('algorithm_count', len(decisions)) or 0)} 个算法，新增模拟委托 {int(refresh.get('inserted_trades', 0) or 0)} 笔。</p>",
-        "<h3>算法裁决</h3><ul>",
+        "<h3>算法裁决</h3>",
     ]
-    html_lines.extend(
-        f"<li><b>{_safe_text(decision.get('algorithm_label') or decision.get('algorithm'))}</b>："
-        f"{_safe_text(decision.get('conclusion') or '未知')}，选中 {int(decision.get('selected_count', 0) or 0)} 只。"
-        f"{_safe_text(decision.get('conclusion_reason') or '')}</li>"
-        for decision in decisions
-    )
-    html_lines.append("</ul><h3>执行计划</h3><table border='1' cellpadding='6' cellspacing='0'><tr><th>标的</th><th>动作</th><th>仓位</th><th>买入</th><th>止损</th><th>目标</th><th>理由</th></tr>")
-    if plan_items:
-        html_lines.extend(
-            "<tr>" + "".join(f"<td>{_safe_text(item.get(key) if key != 'target_weight_pct' else str(item.get(key) or 0) + '%')}</td>" for key in ("symbol", "decision_type", "target_weight_pct", "entry_price", "stop_price", "target_price", "reason")) + "</tr>"
-            for item in plan_items
-        )
+    if decisions:
+        for decision in decisions:
+            decision_items = _decision_items(plan_items, decision.get("decision_id"))
+            selected = _selected_items(decision_items)
+            sold_items = _algorithm_trade_items(
+                trade_states, decision.get("algorithm"), "sold", now.date()
+            )
+            holding_items = _algorithm_trade_items(
+                trade_states, decision.get("algorithm"), "holding", now.date()
+            )
+            label = decision.get("algorithm_label") or decision.get("algorithm")
+            html_lines.extend([
+                f"<section><h4>{_safe_text(label)}</h4>",
+                f"<p>{_safe_text(decision.get('conclusion') or '未知')}，选中 {len(selected)} 只："
+                f"{_safe_text(_decision_stock_text(decision_items))}。"
+                f"{_safe_text(decision.get('conclusion_reason') or '')}</p>",
+                "<table border='1' cellpadding='6' cellspacing='0'><tr><th>股票名称</th><th>代码</th><th>动作</th><th>行业</th><th>仓位</th><th>买入</th><th>止损</th><th>目标</th><th>理由</th></tr>",
+            ])
+            if decision_items:
+                for item in decision_items:
+                    html_lines.append(
+                        "<tr>" + "".join([
+                            f"<td>{_safe_text(item.get('name') or '未命名标的')}</td>",
+                            f"<td>{_safe_text(item.get('symbol') or '-')}</td>",
+                            f"<td>{_safe_text(_decision_type_label(item.get('decision_type')))}</td>",
+                            f"<td>{_safe_text(item.get('industry') or '-')}</td>",
+                            f"<td>{_safe_text(_format_weight_pct(item.get('target_weight_pct')))}</td>",
+                            f"<td>{_safe_text(item.get('entry_price') or '-')}</td>",
+                            f"<td>{_safe_text(item.get('stop_price') or '-')}</td>",
+                            f"<td>{_safe_text(item.get('target_price') or '-')}</td>",
+                            f"<td>{_safe_text(item.get('reason') or '')}</td>",
+                        ]) + "</tr>"
+                    )
+            else:
+                html_lines.append("<tr><td colspan='9'>本算法没有通过风控的执行标的。</td></tr>")
+            html_lines.append("</table>")
+            html_lines.append(f"<h5>今日已卖出（{len(sold_items)}只）</h5>")
+            html_lines.append("<table border='1' cellpadding='6' cellspacing='0'><tr><th>股票名称</th><th>代码</th><th>行业</th><th>卖出日期</th><th>卖出价格</th><th>净收益</th><th>卖出原因</th></tr>")
+            if sold_items:
+                for item in sold_items:
+                    html_lines.append(
+                        "<tr>" + "".join([
+                            f"<td>{_safe_text(item.get('name') or '未命名标的')}</td>",
+                            f"<td>{_safe_text(item.get('symbol') or '-')}</td>",
+                            f"<td>{_safe_text(item.get('industry') or '-')}</td>",
+                            f"<td>{_safe_text(item.get('actual_exit_date') or '-')}</td>",
+                            f"<td>{_safe_text(item.get('actual_exit_price') or '-')}</td>",
+                            f"<td>{_safe_text(_format_optional_pct(item.get('net_return_pct')))}</td>",
+                            f"<td>{_safe_text(item.get('exit_reason') or '按算法退出规则卖出')}</td>",
+                        ]) + "</tr>"
+                    )
+            else:
+                html_lines.append("<tr><td colspan='7'>本算法今日没有已完成的模拟卖出。</td></tr>")
+            html_lines.append("</table>")
+            html_lines.append(f"<h5>当前持仓（{len(holding_items)}只）</h5>")
+            html_lines.append("<table border='1' cellpadding='6' cellspacing='0'><tr><th>股票名称</th><th>代码</th><th>行业</th><th>仓位</th><th>买入日期</th><th>买入价格</th><th>浮动收益</th></tr>")
+            if holding_items:
+                for item in holding_items:
+                    html_lines.append(
+                        "<tr>" + "".join([
+                            f"<td>{_safe_text(item.get('name') or '未命名标的')}</td>",
+                            f"<td>{_safe_text(item.get('symbol') or '-')}</td>",
+                            f"<td>{_safe_text(item.get('industry') or '-')}</td>",
+                            f"<td>{_safe_text(_format_weight_pct(item.get('target_weight_pct')))}</td>",
+                            f"<td>{_safe_text(item.get('actual_entry_date') or '-')}</td>",
+                            f"<td>{_safe_text(item.get('actual_entry_price') or '-')}</td>",
+                            f"<td>{_safe_text(_format_optional_pct(item.get('unrealized_return_pct')))}</td>",
+                        ]) + "</tr>"
+                    )
+            else:
+                html_lines.append("<tr><td colspan='7'>本算法当前没有模拟持仓。</td></tr>")
+            html_lines.append("</table></section>")
     else:
-        html_lines.append("<tr><td colspan='7'>当前没有通过风控的新增执行标的，可空仓观望。</td></tr>")
-    html_lines.append("</table><h3>本批报告</h3><ul>")
+        html_lines.append("<p>当前没有可用的算法裁决，可空仓观望。</p>")
+    html_lines.append("<h3>本批报告</h3><ul>")
     html_lines.extend(f"<li>{_safe_text(row['algorithm'])}｜{_safe_text(row['period'])}｜{_safe_text(row['scope'])}｜{_safe_text(row['path'])}</li>" for row in reports)
     if not reports:
         html_lines.append("<li>本批没有生成新的报告。</li>")
@@ -337,6 +550,7 @@ def build_email_content(
         "html": "".join(html_lines),
         "reports": reports,
         "plan_items": plan_items,
+        "trade_states": trade_states,
     }
 
 
