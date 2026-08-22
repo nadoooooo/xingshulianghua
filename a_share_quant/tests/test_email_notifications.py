@@ -200,3 +200,33 @@ def test_email_delivery_deduplication_is_scoped_to_schedule_batch(tmp_path, monk
     assert duplicate["status"] == "duplicate_skipped"
     assert later_batch["status"] == "sent"
     assert len(sent) == 2
+
+
+def test_latest_portfolio_refresh_returns_one_latest_decision_per_algorithm(tmp_path):
+    root = _root(tmp_path)
+    db = tmp_path / "data.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute("""CREATE TABLE executable_portfolio_runs (
+            decision_id TEXT PRIMARY KEY, created_at TEXT, as_of_date TEXT,
+            scope TEXT, algorithm_key TEXT, algorithm_label TEXT,
+            conclusion TEXT, target_total_weight_pct REAL,
+            source_run_ids TEXT, risk_config TEXT
+        )""")
+        conn.execute("""CREATE TABLE executable_portfolio_items (
+            decision_id TEXT, symbol TEXT, name TEXT, asset_type TEXT, industry TEXT,
+            decision_type TEXT, target_weight_pct REAL, entry_price REAL,
+            stop_loss REAL, predicted_sell_price REAL, reason TEXT
+        )""")
+        conn.executemany(
+            "INSERT INTO executable_portfolio_runs VALUES (?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("old", "2026-08-21T20:00:00", "2026-08-21", "all", "balanced", "综合平衡", "不交易", 0, "", "{}"),
+                ("new", "2026-08-21T21:30:00", "2026-08-21", "all", "balanced", "综合平衡", "执行组合", .5, "", "{}"),
+                ("cycle", "2026-08-21T21:30:00", "2026-08-21", "all", "cycle_turning", "周期顶底轮回", "执行组合", .5, "", "{}"),
+            ],
+        )
+        conn.execute("INSERT INTO executable_portfolio_items VALUES (?,?,?,?,?,?,?,?,?,?,?)", ("new", "600000.SH", "浦发银行", "stock", "银行", "selected", .5, 10, 9, 12, "测试"))
+    from src.email_notifications import latest_portfolio_refresh
+    result = latest_portfolio_refresh(db, __import__("datetime").date(2026, 8, 21))
+    assert [row["algorithm"] for row in result["decisions"]] == ["balanced", "cycle_turning"]
+    assert result["decisions"][0]["decision_id"] == "new"

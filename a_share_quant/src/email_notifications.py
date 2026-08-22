@@ -233,7 +233,14 @@ def latest_portfolio_refresh(db_path: Path, as_of: dt.date | None = None) -> dic
                          AND i.decision_type IN ('selected','买入','新增','执行')) AS selected_count
                FROM executable_portfolio_runs r
                WHERE r.as_of_date = ? AND r.scope = 'all'
-               ORDER BY r.created_at DESC""",
+                 AND r.created_at = (
+                     SELECT MAX(r2.created_at)
+                     FROM executable_portfolio_runs r2
+                     WHERE r2.as_of_date = r.as_of_date
+                       AND r2.scope = r.scope
+                       AND r2.algorithm_key = r.algorithm_key
+                 )
+               ORDER BY r.algorithm_key""",
             (day,),
         ).fetchall()
     decisions = [{
@@ -579,7 +586,33 @@ def send_email_notification(
     smtp_host = str(config.get("smtp_host") or "").strip()
     if not recipients or not username or not password or not smtp_host:
         return {"ok": False, "status": "not_configured", "message": "邮件已启用，但收件人、SMTP主机、用户名或授权码未配置"}
-    content = build_email_content(root, db_path, session=session, generated_reports=generated_reports, portfolio_refresh=portfolio_refresh)
+    effective_refresh = portfolio_refresh if isinstance(portfolio_refresh, dict) else {}
+    # 补跑或报告异步完成时，调用方可能暂时没有把组合裁决带回邮件函数。
+    # 按调度批次日期回读数据库，避免网页有执行组合而邮件显示全局空仓。
+    if not (effective_refresh.get("decisions") or []):
+        batch_date = str(batch_key or "").split("@", 1)[0].strip()
+        try:
+            as_of = dt.date.fromisoformat(batch_date) if batch_date else None
+        except ValueError:
+            as_of = None
+        recovered = latest_portfolio_refresh(db_path, as_of=as_of)
+        if recovered.get("decisions"):
+            effective_refresh = recovered
+    content = build_email_content(
+        root,
+        db_path,
+        session=session,
+        generated_reports=generated_reports,
+        portfolio_refresh=effective_refresh,
+        as_of=(
+            dt.datetime.combine(
+                dt.date.fromisoformat(str(batch_key).split("@", 1)[0]),
+                dt.time(20, 30),
+            )
+            if "@" in str(batch_key or "")
+            else None
+        ),
+    )
     attachment_paths = [path for row in content["reports"] if (path := _relative_attachment(root, row["path"])) is not None]
     digest = hashlib.sha256((session + "\n" + "\n".join(str(path) for path in attachment_paths)).encode("utf-8")).hexdigest()[:16]
     # 按具体调度批次去重。报告文件通常会被后续补跑覆盖，不能仅凭
