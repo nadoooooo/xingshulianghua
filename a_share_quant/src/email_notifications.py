@@ -564,6 +564,7 @@ def send_email_notification(
     portfolio_refresh: dict | None = None,
     force: bool = False,
     ignore_schedule: bool = False,
+    batch_key: str = "",
 ) -> dict:
     config = load_email_config(root)
     if not ignore_schedule and not bool(config.get("enabled", False)):
@@ -581,7 +582,10 @@ def send_email_notification(
     content = build_email_content(root, db_path, session=session, generated_reports=generated_reports, portfolio_refresh=portfolio_refresh)
     attachment_paths = [path for row in content["reports"] if (path := _relative_attachment(root, row["path"])) is not None]
     digest = hashlib.sha256((session + "\n" + "\n".join(str(path) for path in attachment_paths)).encode("utf-8")).hexdigest()[:16]
-    delivery_key = f"{dt.date.today().isoformat()}:{session}:{digest}"
+    # 按具体调度批次去重。报告文件通常会被后续补跑覆盖，不能仅凭
+    # 日期、会话和附件路径判断重复，否则白天补跑会吞掉晚间正式邮件。
+    delivery_scope = str(batch_key or "").strip() or dt.date.today().isoformat()
+    delivery_key = f"{delivery_scope}:{session}:{digest}"
     if not force and _already_sent(db_path, delivery_key):
         return {"ok": True, "status": "duplicate_skipped", "delivery_key": delivery_key}
     message = EmailMessage()

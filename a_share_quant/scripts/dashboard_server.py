@@ -5551,6 +5551,7 @@ def execute_data_update(
                         session=session,
                         generated_reports=(auto_reports or {}).get("reports", []),
                         portfolio_refresh=portfolio_refresh,
+                        batch_key=normalized_schedule_key or "",
                     )
             elif command != "update_market_snapshot":
                 try:
@@ -5572,6 +5573,7 @@ def execute_data_update(
                 session="evening",
                 generated_reports=latest_report_entries(selected_root),
                 portfolio_refresh=latest_portfolio_refresh(selected_db),
+                batch_key=normalized_schedule_key or "",
             )
         completed_at = dt.datetime.now().isoformat(timespec="seconds")
         with sqlite3.connect(selected_db, timeout=30) as conn:

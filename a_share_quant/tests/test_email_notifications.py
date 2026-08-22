@@ -163,3 +163,40 @@ def test_noon_email_is_always_disabled_even_when_legacy_payload_requests_it(tmp_
     assert result["send_noon"] is False
     status = email_config_status(root)
     assert status["send_noon"] is False
+
+
+def test_email_delivery_deduplication_is_scoped_to_schedule_batch(tmp_path, monkeypatch):
+    root = _root(tmp_path)
+    save_email_config(root, {
+        "enabled": True,
+        "smtp_host": "smtp.qq.com",
+        "smtp_port": 465,
+        "security": "ssl",
+        "username": "sender@example.com",
+        "recipients": ["receiver@example.com"],
+        "password": "secret-authorization-code",
+        "send_evening": True,
+    })
+    sent = []
+
+    class FakeSMTP:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def login(self, *args, **kwargs):
+            pass
+        def send_message(self, message, to_addrs=None):
+            sent.append(to_addrs)
+
+    monkeypatch.setattr("src.email_notifications.smtplib.SMTP_SSL", FakeSMTP)
+    db = tmp_path / "data.sqlite"
+    first = send_email_notification(root, db, session="evening", batch_key="2026-08-21@20:30")
+    duplicate = send_email_notification(root, db, session="evening", batch_key="2026-08-21@20:30")
+    later_batch = send_email_notification(root, db, session="evening", batch_key="2026-08-22@20:30")
+    assert first["status"] == "sent"
+    assert duplicate["status"] == "duplicate_skipped"
+    assert later_batch["status"] == "sent"
+    assert len(sent) == 2
