@@ -23,6 +23,7 @@ PID_FILE = DIRS["runtime"] / "dashboard.pid"
 STATE_FILE = DIRS["runtime"] / "dashboard.json"
 LOG_FILE = DIRS["logs"] / "dashboard_service.log"
 ERROR_LOG_FILE = DIRS["logs"] / "dashboard_service.error.log"
+DEFAULT_PORT_CANDIDATES = (8770, 8771, 8772, 8773, 8780)
 
 
 def _url(port: int) -> str:
@@ -31,10 +32,20 @@ def _url(port: int) -> str:
 
 def _ready(port: int, timeout: float = 1.0) -> bool:
     try:
-        with urllib.request.urlopen(f"{_url(port)}/", timeout=timeout) as response:
-            return 200 <= int(response.status) < 500
+        # 只把本系统的状态接口认定为“已运行”，避免把 sharingd、文件服务器
+        # 或其他占用端口的本地服务误判成量化控制台。
+        with urllib.request.urlopen(f"{_url(port)}/api/health", timeout=timeout) as response:
+            if int(response.status) < 200 or int(response.status) >= 300:
+                return False
+            payload = json.loads(response.read().decode("utf-8", errors="replace"))
+            return payload.get("service") == "xingshu-dashboard" and payload.get("platform") == "星枢量化"
     except Exception:
         return False
+
+
+def _candidate_ports(requested: int) -> list[int]:
+    values = [int(requested), *DEFAULT_PORT_CANDIDATES]
+    return list(dict.fromkeys(value for value in values if 1 <= value <= 65535))
 
 
 def _read_pid() -> int | None:
@@ -89,12 +100,6 @@ def start(port: int, open_browser: bool = True) -> int:
 
     environment = dict(os.environ)
     environment.update(cpu_environment())
-    command = [
-        str(virtualenv_python(ROOT)),
-        "-B",
-        str(ROOT / "scripts" / "dashboard_server.py"),
-        str(port),
-    ]
     creationflags = 0
     popen_kwargs: dict = {}
     if os.name == "nt":
@@ -103,31 +108,50 @@ def start(port: int, open_browser: bool = True) -> int:
     else:
         popen_kwargs["start_new_session"] = True
 
-    with LOG_FILE.open("ab") as output, ERROR_LOG_FILE.open("ab") as error:
-        process = subprocess.Popen(
-            command,
-            cwd=str(ROOT),
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=output,
-            stderr=error,
-            **popen_kwargs,
-        )
-    _write_state(process.pid, port)
+    attempted: list[int] = []
+    for candidate_port in _candidate_ports(port):
+        attempted.append(candidate_port)
+        command = [
+            str(virtualenv_python(ROOT)),
+            "-B",
+            str(ROOT / "scripts" / "dashboard_server.py"),
+            str(candidate_port),
+        ]
+        with LOG_FILE.open("ab") as output, ERROR_LOG_FILE.open("ab") as error:
+            process = subprocess.Popen(
+                command,
+                cwd=str(ROOT),
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=error,
+                **popen_kwargs,
+            )
+        _write_state(process.pid, candidate_port)
 
-    for _ in range(40):
-        if _ready(port):
-            print(f"星枢量化已启动：{_url(port)}")
-            if open_browser:
-                webbrowser.open(_url(port))
-            return 0
-        if process.poll() is not None:
-            break
-        time.sleep(0.5)
-
-    print(f"控制台未能启动，请查看日志：{ERROR_LOG_FILE}", file=sys.stderr)
-    if process.poll() is not None:
+        for _ in range(40):
+            if _ready(candidate_port):
+                print(f"星枢量化已启动：{_url(candidate_port)}")
+                if candidate_port != port:
+                    print(f"提示：首选端口 {port} 已被占用，已自动使用备用端口 {candidate_port}。")
+                if open_browser:
+                    webbrowser.open(_url(candidate_port))
+                return 0
+            if process.poll() is not None:
+                break
+            time.sleep(0.5)
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
         _clear_state()
+
+    print(
+        f"控制台未能启动：已尝试端口 {', '.join(str(value) for value in attempted)}；"
+        f"请查看日志：{ERROR_LOG_FILE}",
+        file=sys.stderr,
+    )
     return 1
 
 
@@ -165,9 +189,15 @@ def stop() -> int:
 
 def status(port: int) -> int:
     pid = _read_pid()
+    state_port = port
+    try:
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        state_port = int(state.get("port") or port)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        pass
     running = bool(pid and _process_exists(pid))
-    ready = _ready(port)
-    print(json.dumps({"running": running, "ready": ready, "pid": pid, "url": _url(port)}, ensure_ascii=False))
+    ready = _ready(state_port)
+    print(json.dumps({"running": running, "ready": ready, "pid": pid, "port": state_port, "url": _url(state_port)}, ensure_ascii=False))
     return 0 if ready else 1
 
 
@@ -189,4 +219,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

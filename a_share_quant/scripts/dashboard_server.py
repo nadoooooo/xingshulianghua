@@ -6948,6 +6948,9 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        if path == "/api/health":
+            self.send_json({"ok": True, "service": "xingshu-dashboard", "platform": PLATFORM_NAME})
+            return
         if path in ["/", "/dashboard.html"]:
             self.send_text((ROOT / "web" / "dashboard.html").read_text(encoding="utf-8"))
             return
