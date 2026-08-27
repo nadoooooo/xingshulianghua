@@ -25,15 +25,16 @@ report_dir: data/reports        # 日报、周报、月报输出目录，相对�
 cache_max_age_days: 1           # 缓存最大有效期，单位：天；超过后允许重新请求数据。
 history_start_date: "2019-01-01" # 股票和 ETF 历史日线统一请求起点；上市较晚的标的保留数据源返回的最早真实交易日，绝不人工补值。
 history_update_overlap_days: 15 # 增量更新历史日线时向前重拉的自然日数；用于覆盖最近数据修订并与旧缓存去重合并。
-history_request_retries: 3      # 单个历史行情数据源请求失败后的最多尝试次数；用于应对真实数据源的临时限流或连接中断。
+history_request_retries: 1      # 单个历史行情数据源最多尝试一次；失败保留旧缓存并在下轮重试。
+history_request_timeout_seconds: 20  # 单个行情请求的连接/读取硬超时，避免接口阻塞整批任务。
 history_retry_delay_seconds: 1.5 # 历史行情重试等待基数，单位：秒；每次失败后逐步延长等待，禁止用假数据替代失败请求。
 history_retry_cooldown_minutes: 30 # 单个标的联网失败后的冷却分钟数；冷却期内不重复请求。
 aux_retry_cooldown_minutes: 30 # 辅助数据接口失败后的冷却分钟数。
 fundamental_retry_cooldown_minutes: 30 # 基本面报告期接口失败后的冷却分钟数。
 calendar_retry_cooldown_minutes: 30 # 交易日历接口失败后的冷却分钟数。
 snapshot_retry_cooldown_minutes: 30 # 全市场快照接口失败后的冷却分钟数。
-data_update_workers: 4          # 批量更新个股/ETF历史行情的并发线程数；备用源另有4路并发上限，避免免费接口限流。
-data_update_timeout_hours: 1.5  # 单批数据更新最长运行小时数；超时会保存最后进度并按缓存状态下次续跑。
+data_update_workers: 8          # 批量更新个股/ETF历史行情的并发线程数；备用源仍受内部并发闸门限制。
+data_update_timeout_hours: 1.0  # 单批数据更新最长运行小时数；超时保存进度并按缓存状态下次续跑。
 report_prepare_workers: 12      # 一键生成所有报告时，并发预读本地历史数据并计算公共技术指标。
 report_generation_workers: 3    # 报告生成按算法并行；3个算法同时计算，各算法内部按日报/周报/月报顺序执行。
 report_generation_retries: 2    # 单份报告生成失败后的重试次数；只重试异常，不用旧报告冒充新报告。

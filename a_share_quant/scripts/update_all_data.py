@@ -1,5 +1,7 @@
 import datetime as dt
 import json
+import os
+import re
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -34,6 +36,29 @@ from src.symbols import is_beijing_stock
 
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "data" / "quant_data.sqlite"
+
+
+def configure_network_for_update() -> None:
+    """清除失效代理，并给 AkShare 的 requests 调用设置硬超时。"""
+    proxy_keys = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+    for key in proxy_keys:
+        value = str(os.environ.get(key) or "").strip()
+        if re.search(r"(?:127\.0\.0\.1|localhost):9(?:\D|$)", value, re.IGNORECASE):
+            os.environ.pop(key, None)
+    try:
+        import requests
+    except Exception:
+        return
+    request = requests.sessions.Session.request
+    if getattr(request, "_lianghua_timeout_wrapper", False):
+        return
+
+    def bounded_request(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", (8, 20))
+        return request(self, method, url, **kwargs)
+
+    bounded_request._lianghua_timeout_wrapper = True
+    requests.sessions.Session.request = bounded_request
 
 
 def read_csv(path: Path) -> pd.DataFrame:
@@ -1256,13 +1281,23 @@ def run_incremental_data_update(ak, *, now: dt.datetime | None = None) -> dict:
     errors: list[str] = []
     warnings: list[str] = []
     if calendar_summary.get("status") in {"failed", "skipped_retry_cooldown"}:
-        errors.append(f"交易日历检查失败：{calendar_summary.get('error') or '未知错误'}")
+        message = f"交易日历检查失败：{calendar_summary.get('error') or '未知错误'}"
+        # 只要本地仍有可用交易日历，就沿用缓存继续更新；不能因为日历源
+        # 短暂不可用把整批任务标红。
+        if trading_dates:
+            warnings.append(message + "；已沿用本地日历缓存")
+        else:
+            errors.append(message)
     for asset_type, item in snapshot_summary.items():
         if not item.get("ok", False):
-            errors.append(f"{asset_type} 行情快照检查失败：{item.get('error') or item.get('reason') or '未知错误'}")
+            warnings.append(
+                f"{asset_type} 行情快照检查失败：{item.get('error') or item.get('reason') or '未知错误'}；已沿用本地缓存"
+            )
     for asset_type, result in incremental["history"].items():
         if int(result.get("failed") or 0):
-            errors.append(f"{asset_type} 历史增量失败 {int(result.get('failed') or 0)} 个")
+            warnings.append(
+                f"{asset_type} 历史增量暂有 {int(result.get('failed') or 0)} 个标的未更新；已沿用旧缓存并安排后续重试"
+            )
         deferred = int(result.get("deferred") or 0)
         if deferred:
             warnings.append(f"{asset_type} 有 {deferred} 个标的连接中断，已保留旧缓存并安排后续重试")
@@ -1296,13 +1331,15 @@ def run_incremental_data_update(ak, *, now: dt.datetime | None = None) -> dict:
     fundamentals = incremental.get("fundamentals") or {}
     fundamental_errors = list(fundamentals.get("errors") or [])
     if fundamental_errors:
-        errors.append(f"基本面数据更新失败 {len(fundamental_errors)} 个报告期")
+        warnings.append(
+            f"基本面数据暂有 {len(fundamental_errors)} 个报告期未更新；已沿用旧缓存并安排后续重试"
+        )
     fundamental_cooldown = int(
         fundamentals.get("retry_cooldown_count")
         or len(fundamentals.get("retry_cooldown") or [])
     )
     if fundamental_cooldown:
-        errors.append(f"基本面数据仍在失败冷却期 {fundamental_cooldown} 个报告期")
+        warnings.append(f"基本面数据仍在失败冷却期 {fundamental_cooldown} 个报告期；已沿用旧缓存")
 
     ok = not errors
     summary = write_update_summary(
@@ -1379,6 +1416,7 @@ def run_target_date_data_update(ak, target_date: dt.date) -> dict:
 
 if __name__ == "__main__":
     import argparse
+    configure_network_for_update()
     import akshare as ak
 
     parser = argparse.ArgumentParser(description="检查并补齐量化系统本地数据")

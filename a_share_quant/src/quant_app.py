@@ -2090,6 +2090,10 @@ class QuantApp:
         source_lag_result_rows = 0
         errors: list[str] = []
         for func, kwargs in funcs:
+            endpoint_disabled = func in getattr(self, "_history_endpoint_disabled", set())
+            if endpoint_disabled:
+                errors.append(f"{func}: skipped after connection failure in this batch")
+                continue
             if not hasattr(ak, func):
                 continue
             for attempt in range(retries):
@@ -2152,6 +2156,18 @@ class QuantApp:
                     break
                 except Exception as exc:
                     errors.append(f"{func}: {type(exc).__name__}: {exc}")
+                    # 免费源一旦确认代理/连接不可用，本批后续标的直接熔断该源，
+                    # 避免每只股票重复等待同一个失效接口，再转备用源。
+                    if re.search(
+                        r"ProxyError|ConnectTimeout|ConnectionError|Max retries exceeded|127\.0\.0\.1:9",
+                        f"{type(exc).__name__}: {exc}",
+                        flags=re.IGNORECASE,
+                    ):
+                        disabled = getattr(self, "_history_endpoint_disabled", None)
+                        if disabled is None:
+                            disabled = set()
+                            self._history_endpoint_disabled = disabled
+                        disabled.add(func)
                     if attempt + 1 < retries and delay:
                         time.sleep(delay * (attempt + 1))
             if successful_response:
