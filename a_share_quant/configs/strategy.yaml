@@ -31,9 +31,9 @@ period_rules:                     # period_rules_v2 基础信号引擎参数。
 machine_learning:                 # 本地多模型训练、验证、模型注册与自动重训配置。
   enabled: true                   # true=报告算法可融合机器学习；模型缺失时自动回退规则基线。
   models:                         # 每次训练的候选模型；通过时序验证自动选择冠军并生成加权集成。
-    - random_forest               # 随机森林：学习非线性和变量交互。
-    - extra_trees                 # 极端随机树：降低树模型方差并增加模型多样性。
-  retired_models: [elastic_net, online_sgd, lightgbm, catboost, robust_hist_gradient_boosting, voting_ensemble, gradient_boosting, xgboost] # 样本外筛选后仅保留随机森林与极端随机树。
+    - gradient_boosting           # 直方图梯度提升：学习非线性收益结构。
+    - xgboost                     # XGBoost：使用正则化提升树补充收益排序能力。
+  retired_models: [elastic_net, online_sgd, lightgbm, catboost, robust_hist_gradient_boosting, voting_ensemble, random_forest] # 普通收益模型不再训练随机森林；周期顶底模型使用独立候选配置，不受影响。
   periods:                        # 分别预测不同持有周期，不能混用标签。
     - weekly                      # 未来 20 个交易日净收益。
   validation_folds: 2             # 清除式时间序列验证折数；训练集永远早于验证集。
@@ -62,7 +62,7 @@ cycle_turning:                    # 独立的周期顶底标签、训练、模�
   models:                         # 前台默认勾选的候选模型；训练后按短/中/长周期分别排名。
     - logistic_regression         # 逻辑回归：可解释、速度快，作为防过拟合基线。
     - random_forest               # 随机森林：学习指标间非线性组合。
-    - extra_trees                 # 极端随机树：增加模型多样性，适合顶底形态筛选。
+    - extra_trees                 # 周期顶底实验室内部候选，不会生成独立的ML收益推荐算法。
     - gradient_boosting           # 直方图梯度提升：拟合复杂的周期反转结构。
     - balanced_gradient_boosting  # 类别平衡直方图梯度提升：针对顶部/底部正样本较少的问题自动提高少数类权重。
   cycles: [short, medium, long]   # short=短线，medium=周报约20日中周期，long=长线；三者分开训练和验收。
@@ -98,96 +98,6 @@ cycle_turning:                    # 独立的周期顶底标签、训练、模�
   signal_top_probability: 0.80    # 报告输出周期顶部风险的最低概率。
   signal_probability_margin: 0.04 # 顶/底概率至少拉开 4 个百分点才输出，避免方向模糊。
   scan_limit: 120                 # 前台“扫描当前顶底”默认读取的高流动性标的数量。
-
-# ---------- 单吊·趋势加速 ----------
-concentrated_fusion:              # 集中持仓专用参数；只选个股，永远不超过2只。
-  maximum_holdings: 2             # 组合持股数硬上限。
-  enable_strong_pullback: false   # 强势首回路线永久关闭，不得由历史因子字段重新启用。
-  minimum_price: 5.0              # 排除5元以下低价股。
-  minimum_average_amount: 100000000 # 最近20日日均成交额至少1亿元，降低冲击成本。
-  minimum_final_score: {daily: 66, weekly: 66, monthly: 66} # 趋势、质量、形态与风险的综合门槛。
-  continuation_minimum_final_score: {daily: 66, weekly: 66, monthly: 66} # 中性市场允许建设性回调，但仍需排名靠前。
-  acceleration_minimum_final_score: {daily: 65, weekly: 65, monthly: 65} # 趋势加速路线保留更高分数要求。
-  minimum_quality_score: 40       # 基本面质量或历史截面技术质量下限。
-  minimum_momentum_score: 60      # 相对强度下限。
-  minimum_composite_score: 58     # 综合质量下限。
-  minimum_low_risk_score: 28      # 波动回撤下限。
-  minimum_ret60: 0.05             # 60日强度下限。
-  maximum_ret60: 0.42             # 60日涨幅超过42%视为趋势末端过热。
-  minimum_ret120: 0.00            # 120日趋势不再强制为正，允许中期整理后的再启动。
-  maximum_ret120: 0.85            # 过热趋势上限。
-  minimum_r2_60: 0.25             # 趋势稳定度下限。
-  maximum_volatility_percentile: 0.96 # 极端波动时不追入。
-  maximum_volatility20: 0.035     # 20日收益波动率上限。
-  maximum_ma20_atr: 2.50          # 买点距离20日均线的ATR倍数上限。
-  minimum_breakout_peak_gain: 0.030 # 突破后推动段至少达到3%，确认不是弱反弹。
-  maximum_breakout_peak_gain: 0.10  # 推动段超过10%视为过热，等待下一轮整理。
-  minimum_breakout_age: 3         # 突破后至少等待三天，避免首日回踩尚未稳定。
-  maximum_breakout_age: 12        # 突破超过12个交易日的整理不再追入，避免隔夜跳空风险。
-  minimum_pullback_days: 1        # 至少形成一天回踩。
-  maximum_pullback_days: 6        # 回踩过久视为趋势衰减。
-  maximum_pullback_volume_ratio: 1.35 # 相对突破阶段仍需缩量，容许横截面成交量口径误差。
-  minimum_restart_volume_ratio: 0.85 # 再启动必须恢复量能。
-  maximum_stop_risk: 0.050        # 兼容旧配置；新入口使用更严格的初始止损上限。
-  initial_stop_max_risk: 0.045    # 新入场初始止损最多4.5%。
-  continuation_stop_atr: 0.35     # 建设性回调使用支撑下方0.35ATR。
-  acceleration_stop_atr: 0.50     # 趋势加速使用MA20/MA60下方0.50ATR。
-  dynamic_exit: true              # 单吊信号启用动态保护、时间止损和ATR跟踪。
-  time_stop_days: 3               # 第3个交易日仍未达到0.5R则退出。
-  time_stop_min_r: 0.50           # 时间止损要求的最低进展。
-  max_hold_days: 8                # 最长持有8个交易日。
-  breakeven_trigger_r: 1.0        # 达到1R后上移到含成本的保本位。
-  profit_lock_trigger_r: 1.5      # 达到1.5R后锁定0.5R利润。
-  profit_lock_r: 0.5              # 锁定的利润R倍数。
-  trailing_trigger_r: 1.0         # 达到1R后允许启动ATR跟踪。
-  trailing_atr_multiple: 1.8      # 最高收盘价下方1.8ATR跟踪。
-  continuation_minimum_market_position: 0.55 # 建设性回调只在市场广度明显改善后启用。
-  acceleration_minimum_market_position: 0.35 # 中性市场允许半仓趋势加速，但仍需新高附近确认。
-  target_reward_risk: 2.00        # 首回与建设性回调目标为2.0R。
-  acceleration_target_reward_risk: 2.20 # 趋势加速路线保留更高收益弹性。
-  minimum_net_target_pct: 2.00    # 扣费后最低目标收益。
-  full_single_maximum_stop_risk: 0.025 # 单股满仓仅允许极窄结构止损。
-  maximum_pair_correlation: 0.65  # 两股最近60日收益相关系数上限。
-  maximum_score_gap_for_pair: 8   # 第二名不能明显落后。
-  full_second_score: 73           # 双股时第二名最低分。
-  full_market_position_at_least: 0.80 # 只有强市才允许满仓。
-  cash_market_position_below: 0.30 # 市场建议仓位低于30%时直接空仓。
-  full_single_score: 82           # 强市且第一名达82分，但无合格第二只时，才允许单股满仓。
-  single_half_position: 0.50      # 半仓单股的目标仓位。
-  single_full_position: 1.00      # 例外单股满仓的目标仓位。
-  pair_total_position: 1.00       # 双股满仓模式的总仓位。
-  pair_first_weight: 0.50         # 双股时等权，避免第一名过度集中。
-  score_weights: {quality: 0.20, momentum: 0.24, low_risk: 0.10, trend: 0.14, setup: 0.27, liquidity: 0.05} # 质量、强度和首回形态为主。
-  estimated_round_trip_cost_pct: 0.25 # 选股时预留约0.25个百分点的双边交易成本，避免毛利很薄的信号入选。
-  entry_routes:                  # 旧版兼容字段；新引擎不读取周期顶底或双通道配置。
-    trend_pullback:              # 综合算法主选趋势，周期算法只负责排除顶部风险和追高。
-      minimum_base_score: {daily: 55, weekly: 58, monthly: 60} # 综合平衡原始信号最低分。
-      minimum_final_score: {daily: 61, weekly: 63, monthly: 65} # 趋势通道融合分最低门槛。
-      maximum_top_probability: {daily: 0.78, weekly: 0.80, monthly: 0.82} # 周期只在顶部风险过高时否决趋势股。
-      minimum_reward_risk: {daily: 1.10, weekly: 1.30, monthly: 1.50} # 趋势交易必须保留较高盈亏比。
-      minimum_net_reward_pct: {daily: 0.80, weekly: 1.50, monthly: 3.00} # 扣除估算成本后的最低目标空间。
-      minimum_ret5: {daily: -0.03, weekly: -0.05, monthly: -0.06} # 排除趋势已经明显破坏的急跌。
-      maximum_ret5: {daily: 0.03, weekly: 0.05, monthly: 0.07} # 排除短期涨幅过大的追高。
-      minimum_ret20: {daily: -0.02, weekly: 0.00, monthly: 0.00} # 保证中短期趋势没有明显转弱。
-      maximum_ma20_atr: {daily: 1.80, weekly: 2.20, monthly: 3.00} # 限制价格偏离MA20的ATR倍数。
-      minimum_r2_60: {daily: 0.15, weekly: 0.15, monthly: 0.20} # 过滤方向反复、拟合度过低的趋势。
-    bottom_repair:               # 周期算法主选底部，但必须确认没有继续跌破中期趋势线。
-      minimum_base_score: {daily: 54, weekly: 56, monthly: 58} # 修复候选的综合平衡基础分下限。
-      minimum_final_score: {daily: 60, weekly: 62, monthly: 64} # 修复通道融合分最低门槛。
-      minimum_bottom_probability: {daily: 0.52, weekly: 0.54, monthly: 0.56} # 周期底部位置必须具备最低可信度。
-      maximum_top_probability: {daily: 0.64, weekly: 0.66, monthly: 0.68} # 同时排除顶部风险仍高的假底部。
-      minimum_cycle_margin: {daily: 0.03, weekly: 0.03, monthly: 0.04} # 底部概率必须领先顶部概率。
-      minimum_reward_risk: {daily: 0.75, weekly: 1.00, monthly: 1.25} # 高胜率修复交易允许略低但仍为正的盈亏结构。
-      minimum_net_reward_pct: {daily: 0.60, weekly: 1.20, monthly: 2.50} # 扣除成本后仍须保留可兑现利润空间。
-      minimum_ret5: {daily: -0.08, weekly: -0.12, monthly: -0.15} # 跌幅过深时等待进一步止跌。
-      maximum_ret5: {daily: 0.01, weekly: 0.02, monthly: 0.03} # 反弹过快后不再追修复行情。
-      minimum_ret1: {daily: -0.015, weekly: -0.025, monthly: -0.035} # 当日仍在加速下跌时不抄底。
-      minimum_ret60: {daily: 0.00, weekly: -0.03, monthly: -0.05} # 要求中期结构仍有支撑。
-      minimum_close_ma60_ratio: {daily: 1.00, weekly: 0.985, monthly: 0.97} # 日报必须站稳MA60，中长周期允许小幅容差。
-      maximum_ma20_atr_below: {daily: -3.20, weekly: -3.50, monthly: -4.00} # 距MA20过远说明仍可能处于下跌中继。
-  route_score_weights:           # 两条通道使用不同权重，但最终统一到百分制排序。
-    trend_pullback: {balanced: 0.24, cycle: 0.14, quality: 0.16, momentum: 0.10, low_risk: 0.10, liquidity: 0.05, setup: 0.12, payoff: 0.09} # 趋势通道重交易质量、稳定度和盈亏比。
-    bottom_repair: {balanced: 0.18, cycle: 0.25, quality: 0.18, momentum: 0.05, low_risk: 0.12, liquidity: 0.05, setup: 0.10, payoff: 0.07} # 修复通道提高周期、质量和低风险权重。
 
 # ---------- 多周期质量趋势轮动 ----------
 multi_timeframe_rotation:         # 新增独立策略，不复用或修改上面的生产规则候选。
@@ -250,7 +160,7 @@ multi_timeframe_rotation:         # 新增独立策略，不复用或修改上�
 # 所有算法均输出全部符合自身条件的标的，不设置固定推荐数量。
 recommendation_algorithms:        # 多算法推荐总配置。
   default: balanced               # 默认算法 ID；必须与 definitions 下某个算法键一致。
-  disabled: [momentum, reversal, defensive, ml_ensemble, ml_gradient_boosting, ml_random_forest, ml_xgboost, ml_online_sgd, ml_lightgbm, ml_catboost, ml_robust_hist_gradient_boosting, ml_voting_ensemble] # 样本外筛查后独立ML推荐只保留极端随机树。
+  disabled: [momentum, reversal, defensive, ml_ensemble, ml_gradient_boosting, ml_random_forest, ml_xgboost, ml_online_sgd, ml_lightgbm, ml_catboost, ml_robust_hist_gradient_boosting, ml_voting_ensemble] # 当前页面不提供独立ML推荐算法，只在综合平衡中使用通过验证的普通收益模型。
   definitions:                    # 算法定义集合；可以复制一组并改成新的英文算法 ID。
     balanced:                     # 算法 ID：综合平衡，作为基准组。
       label: 综合平衡             # 前台下拉框和报告中显示的中文算法名。
@@ -280,7 +190,7 @@ recommendation_algorithms:        # 多算法推荐总配置。
       period_overrides:           # 按周期独立调参，避免一套阈值硬套 5/20/60 日持有期。
         daily:                     # 日报（未来约5个交易日）独立门槛。
           min_algorithm_score: 70 # 历史训练段与后段兼顾后采用，过滤弱日报信号。
-          min_base_score: 90      # 日报基础分底线；剔除弱触发信号，避免市场状态/模型加分硬抬。
+          min_base_score: 93      # 日报基础分底线；剔除弱触发信号，避免市场状态/模型加分硬抬。
           max_stop_risk_pct: 0.15 # 日报止损风险不超过15%。
           min_reward_risk: 1.0    # 日报至少1:1预期盈亏比。
           included_strategies: [daily_trigger, daily_etf_trigger] # 低吸旧样本净收益和胜率偏低，暂不进入生产日报。
@@ -424,25 +334,6 @@ recommendation_algorithms:        # 多算法推荐总配置。
         - cycle_long_top           # 长线大周期顶部风险。
       excluded_strategies: []     # 无额外排除项。
 
-    concentrated_fusion:          # 集中持仓算法 ID。
-      label: 单吊·趋势加速  # 前台、日报、周报和月报的显示名称。
-      version: "6.0"             # v6关闭强势首回，只保留趋势加速和建设性回调两入口。
-      description: 质量趋势股票的趋势加速和建设性回调两入口，配合分阶段止损、时间止损和ATR跟踪，最多2只股且允许空仓。 # 算法定位。
-      signal_engine: concentrated_trend_acceleration_v6 # v6集中裁决引擎。
-      concentrated_fusion: true  # 使用0至2只的专用仓位逻辑。
-      provisional_report_enabled: true # 样本未达实盘准入门槛前仍每日生成研究/模拟报告，不得标记为已验证实盘策略。
-      automatic_report_update: true # 每日自动任务纳入本算法的日/周/月报。
-      ml_enabled: false           # 初版固定规则，先取得无泄漏样本后再训练元标签。
-      production_gate:           # 65%为模拟盘样本外准入目标，不是实盘保证。
-        required_periods: [daily, weekly, monthly] # 日、周、月三周期均要有可审计样本。
-        min_evaluated_count: 300  # 至少300笔完成交易后才评估是否达标。
-        min_win_rate: 65.0        # 目标胜率65%。
-        min_profit_factor: 1.5    # 盈利因子不低于1.5。
-        min_avg_return_pct: 0.0   # 扣费后平均收益必须为正。
-      asset_weights: {stock: 1.0, etf: 0.0} # 只选个股，ETF不进入单吊组合。
-      strategy_weights: {}        # 细分因子权重在上方 concentrated_fusion 配置中统一管理。
-      excluded_strategies: []     # 原始候选的可用类型由引擎按日/周/月硬约束。
-
     multi_timeframe_rotation:     # 新增的个股+ETF月周日联动算法。
       label: 多周期质量趋势轮动 # 前台推荐算法显示名称。
       version: "1.4"             # 第五版把个股最低总仓位固定为10%，常规过滤为空时仍保留分批建仓兜底。
@@ -484,7 +375,7 @@ recommendation_algorithms:        # 多算法推荐总配置。
     ml_ensemble:                  # 纯机器学习多模型集成推荐。
       label: ML多模型集成       # 前台显示名称。
       version: "2.1"             # 2.1 起在统一周期规则候选上运行；参数或模型逻辑重大变化时递增。
-      description: 在统一周期规则候选上融合随机森林、极端随机树、XGBoost和直方图提升，由随机历史截点样本外表现决定权重。 # 算法用途说明。
+      description: 在统一周期规则候选上融合当前启用且通过验证的收益模型，由随机历史截点样本外表现决定权重。 # 算法用途说明。
       min_algorithm_score: 25     # 最低最终评分；纯 ML 模式使用更严格的筛选。
       max_stop_risk_pct: 0.18     # 最大止损风险为买入价的 18%。
       min_reward_risk: 0.6        # 最低预期盈亏比为 0.6。
@@ -530,32 +421,6 @@ recommendation_algorithms:        # 多算法推荐总配置。
       asset_weights: {stock: 1.0, etf: 1.05} # ETF 加权 5%。
       strategy_weights: {}        # 基础策略权重；空对象表示保持原权重。
       excluded_strategies: []     # 排除策略；空列表表示不排除。
-
-    ml_extra_trees:               # 纯极端随机树推荐算法。
-      label: ML极端随机树          # 前台显示名称。
-      version: "2.1"              # 2.1 起在统一周期规则候选上运行。
-      description: 使用极端随机树增加模型多样性，降低单一树模型对特定行情的依赖。 # 算法用途说明。
-      min_algorithm_score: 25      # 最低最终评分。
-      max_stop_risk_pct: 0.18      # 最大止损风险为 18%。
-      min_reward_risk: 0.6         # 最低预期盈亏比。
-      risk_penalty: 0.5            # 风险扣分系数。
-      reward_risk_bonus: 1.0       # 盈亏比加分系数。
-      observation_weight: 0.70     # 观察类信号权重。
-      ml_enabled: true             # 启用机器学习预测。
-      ml_required: true            # 模型不可用时不输出该纯 ML 算法推荐。
-      ml_model_key: extra_trees    # 固定调用极端随机树模型。
-      ml_blend_weight: 0.75        # ML 对点位的基础融合权重。
-      ml_score_weight: 2.0         # ML 对最终评分的影响系数。
-      ml_min_probability: 0.50     # 方向能力可用时的最低上涨概率。
-      ml_min_expected_return_pct: -0.25 # 收益能力可用时的最低预期净收益。
-      ml_min_quality: 0.30         # 至少达到 30% 激活质量。
-      ml_adjust_sell_target: true  # 允许调整预测卖出点。
-      ml_adjust_stop_loss: true    # 允许收紧止损。
-      ml_scale_position: true      # 按置信度缩减仓位。
-      automatic_report_update: false # 定时数据更新不自动生成；只在人工点击更新或生成报告时运行。
-      asset_weights: {stock: 1.0, etf: 1.05} # ETF 加权 5%。
-      strategy_weights: {}         # 基础策略权重；空对象表示保持原权重。
-      excluded_strategies: []      # 排除策略；空列表表示不排除。
 
     ml_online_sgd:                # 可快速重训的在线 SGD 推荐算法。
       label: ML在线增量            # 前台显示名称。

@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from src.business_dates import latest_common_market_date
 from src.backtest_engine import (
     EXIT_REASON_LABELS,
     _load_history,
@@ -596,7 +597,11 @@ def update_portfolio_validation(
 ) -> dict:
     """用真实日线更新模拟委托；可推迟指定日期的卖出窗口到期退出。"""
     cfg = load_backtest_config(root)
-    as_of = as_of_date or dt.date.today()
+    as_of = as_of_date or latest_common_market_date(
+        db_path,
+        root,
+        fallback=dt.date.today(),
+    )
     now = dt.datetime.now().isoformat(timespec="microseconds")
     update_id = f"pv_{dt.datetime.now().strftime('%Y%m%dT%H%M%S%f')}"
     with sqlite3.connect(db_path) as conn:
@@ -790,22 +795,22 @@ def _sample_assessment(count: int) -> dict:
             "reason": f"当前 {count} 笔完成交易，距初步评估还差 {100-count} 笔；暂不评判算法好坏。"}
 
 
-def _equity_curve(trades: list[dict]) -> list[dict]:
+def _equity_period_returns(trades: list[dict]) -> list[dict]:
     completed = [row for row in trades if row.get("status") == "evaluated" and row.get("actual_exit_date")]
     if not completed:
         return []
     by_date: dict[str, list[dict]] = {}
     for row in completed:
         by_date.setdefault(str(row["actual_exit_date"]), []).append(row)
-    levels = {"strategy": 100.0, "equal_weight": 100.0, "hs300": 100.0, "csi500": 100.0, "csi1000": 100.0}
     result = []
     for date in sorted(by_date):
         rows = by_date[date]
         weights = np.asarray([max(0.0, _float(row.get("target_weight_pct"), 0.0) or 0.0) for row in rows])
-        if float(weights.sum()) <= 0:
-            weights = np.ones(len(rows))
-        weights = weights / weights.sum()
         strategy_values = np.asarray([_float(row.get("net_return_pct"), 0.0) or 0.0 for row in rows])
+        # 目标仓位是相对于整套组合本金的比例，不能在同一退出日重新归一化
+        # 为 100%；否则几只小仓位交易会被错误放大成整仓收益。
+        if float(weights.sum()) <= 0:
+            weights = np.zeros(len(rows), dtype=float)
         period_returns = {
             "strategy": float(np.dot(weights, strategy_values)),
             "equal_weight": float(np.mean(strategy_values)),
@@ -814,9 +819,17 @@ def _equity_curve(trades: list[dict]) -> list[dict]:
             values = [_float(row.get(f"benchmark_{key}_pct")) for row in rows]
             values = [value for value in values if value is not None]
             period_returns[key] = float(np.mean(values)) if values else 0.0
-        for key, value in period_returns.items():
-            levels[key] *= 1.0 + value / 100.0
-        result.append({"date": date, **{key: round(value, 4) for key, value in levels.items()}})
+        result.append({"date": date, **{key: round(value, 4) for key, value in period_returns.items()}})
+    return result
+
+
+def _equity_curve(trades: list[dict]) -> list[dict]:
+    levels = {"strategy": 100.0, "equal_weight": 100.0, "hs300": 100.0, "csi500": 100.0, "csi1000": 100.0}
+    result = []
+    for row in _equity_period_returns(trades):
+        for key in levels:
+            levels[key] *= 1.0 + float(row.get(key) or 0.0) / 100.0
+        result.append({"date": row["date"], **{key: round(value, 4) for key, value in levels.items()}})
     return result
 
 
@@ -899,16 +912,23 @@ def portfolio_validation_payload(
         return round(float(np.mean(values)), 2) if values else None
     sold_positive_count = sum(value > 0 for value in strategy_values)
     including_positive_count = sum(value > 0 for value in strategy_values + open_values)
-    comparison = [{"key": "strategy", "label": "风控可执行组合", **_metrics(strategy_values, f"strategy:{algorithm}:{scope}")}]
-    comparison.append({"key": "equal_weight", "label": "同批标的等权组合", **_metrics(strategy_values, f"equal:{algorithm}:{scope}")})
+    period_returns = _equity_period_returns(completed)
+    comparison = [{
+        "key": "strategy", "label": "风控可执行组合",
+        **_metrics([float(row["strategy"]) for row in period_returns], f"strategy:{algorithm}:{scope}"),
+    }]
+    comparison.append({
+        "key": "equal_weight", "label": "同批标的等权组合",
+        **_metrics([float(row["equal_weight"]) for row in period_returns], f"equal:{algorithm}:{scope}"),
+    })
     for key, meta in BENCHMARKS.items():
-        values = [float(row[f"benchmark_{key}_pct"]) for row in completed if _float(row.get(f"benchmark_{key}_pct")) is not None]
+        values = [float(row[key]) for row in period_returns]
         comparison.append({"key": key, "label": meta["label"], "note": meta["note"], **_metrics(values, f"{key}:{algorithm}:{scope}")})
     counts = {key: 0 for key in STATUS_LABELS}
     for row in all_rows:
-        status = str(row.get("status") or "pending")
-        counts[status] = counts.get(status, 0) + 1
-        row["status_label"] = STATUS_LABELS.get(status, status)
+        row_status = str(row.get("status") or "pending")
+        counts[row_status] = counts.get(row_status, 0) + 1
+        row["status_label"] = STATUS_LABELS.get(row_status, row_status)
         row["exit_reason_label"] = EXIT_REASON_LABELS.get(str(row.get("exit_reason") or ""), str(row.get("exit_reason") or ""))
     total = len(all_rows)
     total_pages = max(1, math.ceil(total / safe_size))
@@ -943,6 +963,8 @@ def portfolio_validation_payload(
             "sold_total_return_weighted_pct": sold_weighted_return_pct,
             "including_open_total_return_direct_pct": including_direct_return_pct,
             "including_open_total_return_weighted_pct": including_weighted_return_pct,
+            "sold_profitable_count": sold_positive_count,
+            "including_open_profitable_count": including_positive_count,
             "sold_profitable_count_pct": round(100.0 * sold_positive_count / len(strategy_values), 2) if strategy_values else None,
             "including_open_profitable_count_pct": round(100.0 * including_positive_count / len(strategy_values + open_values), 2) if strategy_values or open_values else None,
             "stock_average_holding_days": _avg_days(completed + open_rows, "stock"),
@@ -960,9 +982,9 @@ def portfolio_validation_payload(
         "methodology": {
             "confidence_interval": "基于完成交易净收益进行 2,000 次固定随机种子 Bootstrap，输出均值 95% 置信区间。",
             "worst_10pct": "将完成交易按净收益升序排列，取最差 10% 的平均净收益。",
-            "equity_curve": "按实际退出日结算，风控组合按目标仓位加权，等权组合对同批标的等权复利。",
-            "benchmark": "基准使用真实可交易 ETF 代理，并与每笔交易使用相同的成交和退出日期。",
-            "position_and_profit": "当前持仓总和按仍在持仓中的模拟交易目标仓位相加；盈利单数占比按收益大于0的交易笔数计算；总盈利收益率斜杠前为逐笔收益率直接加和，斜杠后为逐笔收益率乘目标仓位后的加权加和，‘含持仓’口径会把当前未实现收益一并计入。",
+            "equity_curve": "按实际退出日结算；风控组合使用净收益率×原始目标仓位，保留现金仓位，不把当日退出的小仓位重新放大到100%；等权组合用于展示同批标的满仓等权假设。",
+            "benchmark": "基准使用真实可交易 ETF 代理，并与每笔交易使用相同的成交和退出日期；算法对比统计与资金曲线统一按退出日收益序列计算。",
+            "position_and_profit": "当前持仓总和按仍在持仓中的模拟交易目标仓位相加；盈利单数按收益大于0的交易笔数计算；总盈利收益率斜杠前为逐笔收益率直接加和，斜杠后为逐笔收益率乘目标仓位后的加权加和，‘含持仓’口径会把当前未实现收益一并计入。",
         },
     }
 
@@ -1456,8 +1478,14 @@ def portfolio_pnl_calendar_payload(
     if safe_status not in PNL_CALENDAR_STATUS_LABELS:
         safe_status = "all"
     safe_algorithm = str(algorithm or "").strip()
-    anchor_date = _date(anchor) or dt.date.today()
-    today = dt.date.today()
+    # 日历默认定位到最新共同行情日，避免凌晨跨日后打开到一个尚未有行情的空白日。
+    latest_business_date = latest_common_market_date(
+        db_path,
+        _pnl_calendar_project_root(db_path),
+        fallback=dt.date.today(),
+    )
+    anchor_date = _date(anchor) or latest_business_date
+    today = latest_business_date
     project_root = _pnl_calendar_project_root(db_path)
 
     with sqlite3.connect(db_path) as conn:
@@ -1702,6 +1730,10 @@ def industry_volume_ranking_payload(db_path: Path, as_of_date: str = "") -> dict
             "latest_unclassified_stock_count": 0,
             "latest_unclassified_volume": 0.0,
             "latest_unclassified_volume_share_pct": None,
+            "raw_latest_date": None,
+            "raw_latest_stock_count": 0,
+            "minimum_required_stock_count": 0,
+            "incomplete_latest_skipped": False,
         },
         "daily": {"date": None, "previous_date": None, "rows": []},
         "weekly": {
@@ -1763,14 +1795,34 @@ def industry_volume_ranking_payload(db_path: Path, as_of_date: str = "") -> dict
         unclassified_codes = {row["code"] for row in universe_rows} - classified_codes
 
         requested_date = _date(as_of_date)
-        if requested_date:
-            latest_value = conn.execute(
-                "SELECT MAX(trade_date) FROM stock_hist WHERE trade_date <= ?",
-                (requested_date.isoformat(),),
-            ).fetchone()[0]
-        else:
-            latest_value = conn.execute("SELECT MAX(trade_date) FROM stock_hist").fetchone()[0]
-        latest_date = _date(latest_value)
+        date_limit = requested_date.isoformat() if requested_date else "9999-12-31"
+        coverage_rows = conn.execute("""
+            WITH enabled_stocks AS (
+                SELECT DISTINCT printf('%06d', CAST(code AS INTEGER)) AS code
+                FROM stock_list
+                WHERE COALESCE(enabled, 1) != 0
+            )
+            SELECT h.trade_date, COUNT(DISTINCT h.symbol) AS stock_count
+            FROM enabled_stocks s
+            JOIN stock_hist h
+              ON h.symbol IN (s.code || '.SH', s.code || '.SZ', s.code || '.BJ')
+            WHERE h.trade_date <= ?
+            GROUP BY h.trade_date
+            ORDER BY h.trade_date DESC
+            LIMIT 60
+        """, (date_limit,)).fetchall()
+        raw_latest_date = _date(coverage_rows[0][0]) if coverage_rows else None
+        raw_latest_stock_count = int(coverage_rows[0][1] or 0) if coverage_rows else 0
+        minimum_required_stock_count = max(1, int(math.ceil(enabled_count * 0.80))) if enabled_count else 1
+        latest_date = next(
+            (
+                parsed
+                for value, count in coverage_rows
+                if (parsed := _date(value)) is not None
+                and int(count or 0) >= minimum_required_stock_count
+            ),
+            raw_latest_date,
+        )
         if latest_date is None:
             return {
                 **empty_payload,
@@ -1837,7 +1889,11 @@ def industry_volume_ranking_payload(db_path: Path, as_of_date: str = "") -> dict
             "stock_count": stock_count,
         }
 
-    available_dates = sorted(all_market_by_date)
+    available_dates = sorted(
+        trade_date
+        for trade_date, values in all_market_by_date.items()
+        if int(values.get("stock_count") or 0) >= minimum_required_stock_count
+    )
     if not available_dates:
         return {
             **empty_payload,
@@ -1953,6 +2009,10 @@ def industry_volume_ranking_payload(db_path: Path, as_of_date: str = "") -> dict
             "latest_unclassified_stock_count": latest_unclassified_stock_count,
             "latest_unclassified_volume": round(unclassified_volume, 4),
             "latest_unclassified_volume_share_pct": round(100.0 * unclassified_volume / latest_volume, 4) if latest_volume > 0 else None,
+            "raw_latest_date": raw_latest_date.isoformat() if raw_latest_date else None,
+            "raw_latest_stock_count": raw_latest_stock_count,
+            "minimum_required_stock_count": minimum_required_stock_count,
+            "incomplete_latest_skipped": bool(raw_latest_date and raw_latest_date > latest_date),
         },
         "daily": {
             "date": latest_date.isoformat(),
@@ -1979,13 +2039,19 @@ def industry_volume_ranking_payload(db_path: Path, as_of_date: str = "") -> dict
             "rows": comparison_rows,
             "explanation": "默认按今日相对本周日均的升降温排列；同时比较今日行业名次与本周累计名次。",
         },
-        "message": "行业排行榜已按最新交易日重新计算。",
+        "message": (
+            f"最新原始交易日 {raw_latest_date.isoformat()} 仅覆盖 {raw_latest_stock_count}/{enabled_count} 只股票，"
+            f"排行榜已回退到覆盖率合格的 {latest_date.isoformat()}。"
+            if raw_latest_date and raw_latest_date > latest_date
+            else "行业排行榜已按最新覆盖率合格的交易日重新计算。"
+        ),
         "automation": "排行榜直接读取每日自动增量检查后的数据库；弹窗每次打开都会重新计算，已打开时也会在自动更新完成后刷新。",
         "methodology": {
             "unclassified": "未分类股票不参与行业名次，但仍计入全市场成交量、成交额和市场占比分母。",
             "weekly_comparison": "本周累计只与上一个有行情的交易周相同交易进度比较，避免用周初一两天直接对比完整五天。",
             "scope": "仅统计正式个股池中启用股票的真实历史日线；ETF不纳入行业排行榜。",
             "volume_unit": "不同数据源的原始成交量会先按成交额与收盘价核对，并统一换算成“手”后再排名。",
+            "coverage_gate": "交易日个股覆盖率达到正式启用股票池的 80% 后才参与日榜、周榜和日周对比，避免把未下载完整的增量数据误判为全市场缩量。",
         },
         "units": {"volume": "手", "amount": "元"},
     }
@@ -2005,9 +2071,17 @@ def portfolio_trade_detail_payload(root: Path, db_path: Path, trade_id: str) -> 
         if found is None:
             return {"ok": False, "status": 404, "error": "未找到这笔模拟交易"}
         trade = dict(found)
-        history = _load_validation_history(
-            conn, root, str(trade.get("asset_type") or "stock"), str(trade.get("symbol") or ""), dt.date.today(),
+        # 成交详情以这笔委托已经验证到的日期为上限；正式库不会越过共同
+        # 行情日，测试库和盘中临时行情则仍能展示刚写入的真实标记日。
+        business_date = (
+            _date(trade.get("data_through"))
+            or latest_common_market_date(db_path, root, fallback=dt.date.today())
         )
+        history = _load_validation_history(
+            conn, root, str(trade.get("asset_type") or "stock"), str(trade.get("symbol") or ""), business_date,
+        )
+        if not history.empty:
+            history = history[history["trade_date"] <= business_date].copy()
         code = str(trade.get("symbol") or "").split(".")[0]
         spot_quote = None
         try:

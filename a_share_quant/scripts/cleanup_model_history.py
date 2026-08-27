@@ -19,7 +19,7 @@ from src.ml_engine import _training_report
 
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "data" / "quant_data.sqlite"
-KEEP_ML_MODELS = {"random_forest", "extra_trees"}
+KEEP_ML_MODELS = {"gradient_boosting", "xgboost"}
 REMOVE_ALGORITHMS = {"ml_ensemble", "ml_gradient_boosting", "ml_xgboost", "ml_random_forest"}
 
 
@@ -111,7 +111,7 @@ def cleanup(apply: bool = False) -> dict:
     report = {
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "applied": bool(apply),
-        "kept_ml_recommendation_algorithms": ["ml_extra_trees"],
+        "kept_ml_recommendation_algorithms": [],
         "removed_ml_recommendation_algorithms": sorted(REMOVE_ALGORITHMS),
         "active_ml_training_run": active_ml_run,
         "active_cycle_training_runs": sorted(active_cycle_runs),
@@ -132,7 +132,7 @@ def cleanup(apply: bool = False) -> dict:
         calibrator["artifact_path"] = calibrator_target.relative_to(ROOT).as_posix()
         active_ml["outcome_calibrator"] = calibrator
 
-    # 现役清单、训练摘要和排名只保留两个胜出的树模型。
+    # 普通收益模型只保留当前允许的提升模型；周期顶底目录完全独立处理。
     for period_key, period in list((active_ml.get("periods") or {}).items()):
         period["models"] = {
             key: value for key, value in (period.get("models") or {}).items() if key in KEEP_ML_MODELS
@@ -170,11 +170,11 @@ def cleanup(apply: bool = False) -> dict:
     if config_path.exists():
         config = _read_json(config_path)
         config["models"] = sorted(KEEP_ML_MODELS)
-        config["retired_models"] = sorted(set(config.get("retired_models", [])) | {"gradient_boosting", "xgboost"})
+        config["retired_models"] = sorted(set(config.get("retired_models", [])) | {"random_forest"})
         _write_json(config_path, config)
         cleaned_ml_config = config
     _filter_csv(active_ml_dir / "model_ranking.csv", lambda row: row.get("model_key") in KEEP_ML_MODELS and row.get("period") in (active_ml.get("periods") or {}))
-    for path in [active_ml_dir / "weekly_gradient_boosting.joblib", active_ml_dir / "weekly_xgboost.joblib"]:
+    for path in active_ml_dir.glob("*_random_forest.joblib"):
         if path.exists():
             path.unlink()
 
@@ -212,9 +212,10 @@ def cleanup(apply: bool = False) -> dict:
             ]:
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                     conn.execute(f"DELETE FROM {table} WHERE {column} IN ({placeholders})", deleted_run_ids)
+        placeholders = ",".join("?" for _ in KEEP_ML_MODELS)
         conn.execute(
-            "DELETE FROM ml_model_registry WHERE training_run_id != ? OR model_key NOT IN (?, ?)",
-            (active_ml_run, "random_forest", "extra_trees"),
+            f"DELETE FROM ml_model_registry WHERE training_run_id != ? OR model_key NOT IN ({placeholders})",
+            [active_ml_run, *sorted(KEEP_ML_MODELS)],
         )
         conn.execute("DELETE FROM ml_training_runs WHERE training_run_id != ?", (active_ml_run,))
         if cleaned_ml_summary:

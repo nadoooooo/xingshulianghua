@@ -147,6 +147,7 @@
       .task-status.complete { color: var(--accent-2); }
       .task-status.failed { color: var(--danger); }
       .task-status.running { color: var(--warn); }
+      .task-status.terminated { color: var(--danger); }
       .historical-experiment {
         margin: 16px 0;
         border: 1px solid #b8d5ee;
@@ -800,6 +801,13 @@
       .pnl-calendar-return { font-size: 17px; font-weight: 800; font-variant-numeric: tabular-nums; }
       .pnl-calendar-meta { color: var(--muted); font-size: 11px; line-height: 1.45; }
       .pnl-calendar-detail-link { margin-top: auto; color: var(--accent); font-size: 11px; font-weight: 700; }
+      .backfill-calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(88px, 1fr)); gap: 8px; }
+      .backfill-calendar-day { min-height: 66px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: #fff; text-align: left; }
+      .backfill-calendar-day.missing { border-color: #e58b86; background: #fff1f0; color: #b42318; }
+      .backfill-calendar-day.selected { outline: 3px solid rgba(23, 105, 170, .25); border-color: var(--accent); }
+      .backfill-calendar-day input { margin-right: 5px; }
+      .backfill-calendar-legend { display:flex; gap:14px; flex-wrap:wrap; margin: 10px 0; color:var(--muted); font-size:12px; }
+      .backfill-calendar-legend .missing-dot { color:#b42318; }
       .pnl-calendar-detail-head { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 10px; margin-top: 18px; }
       .pnl-calendar-detail-head .subsection-title { margin: 0; }
       .pnl-status-tabs { margin: 0; }
@@ -937,6 +945,7 @@
           <div class="actions">
             <button class="success" data-command="update_all_data">检查并更新增量数据</button>
             <button class="success" data-command="update_history_cache">补齐历史缺口（手动）</button>
+            <button class="primary" data-command="backfill_data_reports">一键补齐数据报告</button>
             <button class="primary" data-command="run_all_reports">一键生成所有报告</button>
             <button class="primary" id="runSelectedAlgorithmBtn">按所选算法生成日报</button>
             <button id="overviewBtn">当前数据概况（实时）</button>
@@ -1727,6 +1736,25 @@
       </div>
     </div>
 
+    <div class="modal-backdrop" id="backfillCalendarModal">
+      <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="backfillCalendarTitle">
+        <div class="modal-head">
+          <div>
+            <div class="panel-title" id="backfillCalendarTitle">选择需要补齐的交易日</div>
+            <div class="status" id="backfillCalendarStatus">正在读取历史数据和报告缺口</div>
+          </div>
+          <button type="button" id="closeBackfillCalendarBtn">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="backfill-calendar-legend"><span class="missing-dot">● 红色：存在数据、报告或邮件缺口</span><span>● 白色：当前已齐全</span><span>可单选或多选后确认</span></div>
+          <div class="actions" style="margin-bottom:12px;"><button type="button" id="backfillSelectMissingBtn">全选缺失日期</button><button type="button" id="backfillClearSelectionBtn">清空选择</button></div>
+          <div class="backfill-calendar-grid" id="backfillCalendarGrid"></div>
+          <div class="status" id="backfillCalendarSelectionStatus" style="margin-top:12px;">未选择日期</div>
+        </div>
+        <div class="modal-foot"><button type="button" id="cancelBackfillCalendarBtn">取消</button><button type="button" class="primary" id="confirmBackfillCalendarBtn">确认补齐所选日期</button></div>
+      </div>
+    </div>
+
     <div class="modal-backdrop" id="overviewModal">
       <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="overviewTitle">
         <div class="modal-head">
@@ -1912,6 +1940,7 @@
       const operationLabelByCommand = {
         update_all_data: '检查并更新增量数据',
         update_history_cache: '补齐历史缺口（手动）',
+        backfill_data_reports: '一键补齐数据报告',
         run_all_reports: '一键生成所有报告',
         run_daily: '生成日报',
         run_weekly: '生成周报',
@@ -2533,12 +2562,14 @@
           { label: '执行中', value: counts.running || 0, className: 'warning-text' },
           { label: '已完成', value: counts.complete || 0, className: 'success-text' },
           { label: '失败', value: counts.failed || 0, className: 'danger-text' },
+          { label: '已终止', value: counts.terminated || 0, className: 'danger-text' },
         ].map((item) => `<div class="stat"><div class="stat-label">${item.label}</div><div class="stat-value ${item.className}">${formatCount(item.value)}</div></div>`).join('');
         const allChecked = rows.length && rows.every((row) => taskHistoryState.selected.has(row.task_id));
         const body = rows.length ? rows.map((row) => {
           const checked = taskHistoryState.selected.has(row.task_id) ? 'checked' : '';
           const disabled = row.status === 'running' ? 'disabled' : '';
-          const statusDisplay = row.status === 'complete' ? '完成' : row.status === 'failed' ? '失败' : '执行中';
+          const statusDisplay = row.status === 'complete' ? '完成' : row.status === 'failed' ? '失败' : row.status === 'terminated' ? '已终止' : '执行中';
+          const terminateDisabled = row.status === 'running' ? '' : 'disabled';
           const detail = shortOperationDetail(row.error || row.detail || row.current_step || '-', 320);
           return `
             <tr>
@@ -2550,13 +2581,14 @@
               <td class="nowrap">${escapeHtml(row.completed_at || '-')}</td>
               <td class="${row.status === 'failed' ? 'danger-text' : ''}">${escapeHtml(row.failure_step || '-')}</td>
               <td>${escapeHtml(detail)}</td>
+              <td class="nowrap"><button class="danger" data-task-terminate-id="${escapeHtml(row.task_id)}" ${terminateDisabled}>终止任务</button></td>
             </tr>
           `;
-        }).join('') : '<tr><td colspan="8" class="muted">尚无任务历史。</td></tr>';
+        }).join('') : '<tr><td colspan="9" class="muted">尚无任务历史。</td></tr>';
         document.getElementById('taskHistoryTable').innerHTML = `
           <thead><tr>
             <th><input type="checkbox" id="taskHistorySelectPage" ${allChecked ? 'checked' : ''} ${rows.length ? '' : 'disabled'} aria-label="选择本页任务历史"></th>
-            <th>开始时间</th><th>任务</th><th>状态</th><th>耗时</th><th>完成时间</th><th>失败步骤</th><th>结果 / 错误</th>
+            <th>开始时间</th><th>任务</th><th>状态</th><th>耗时</th><th>完成时间</th><th>失败步骤</th><th>结果 / 错误</th><th>操作</th>
           </tr></thead>
           <tbody>${body}</tbody>
         `;
@@ -2565,7 +2597,7 @@
         if (!operationLogEntries.length && rows.length) {
           const log = document.getElementById('log');
           log.textContent = rows.slice(0, 12).map((row) =>
-            `[${String(row.started_at || '').replace('T', ' ')}] 【${row.status === 'complete' ? '完成' : row.status === 'failed' ? '失败' : '执行中'}】${row.label}\n${shortOperationDetail(row.error || row.detail || row.current_step || '', 600)}`
+            `[${String(row.started_at || '').replace('T', ' ')}] 【${row.status === 'complete' ? '完成' : row.status === 'failed' ? '失败' : row.status === 'terminated' ? '已终止' : '执行中'}】${row.label}\n${shortOperationDetail(row.error || row.detail || row.current_step || '', 600)}`
           ).join('\n\n');
         }
       }
@@ -2626,6 +2658,27 @@
         }
       }
 
+      async function terminateHistoryTask(taskId, button) {
+        if (!taskId || !window.confirm('确定强制终止该任务及其子进程吗？任务已产生的部分数据会保留。')) return;
+        const label = '终止任务';
+        button.disabled = true;
+        appendSystemLog('执行中', label, `正在终止任务 ${taskId}`);
+        try {
+          const result = await api('/api/task-history/terminate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ task_id: taskId }),
+          });
+          if (result.ok === false) throw new Error(result.error || '终止失败');
+          appendSystemLog('完成', label, result.message || `任务 ${taskId} 已终止`);
+          showOperationToast('完成', label, result.message || '任务已终止');
+          await Promise.all([loadTaskHistory(), loadStatus({ refreshReport: false })]);
+        } catch (err) {
+          failOperation(label, err);
+          button.disabled = false;
+        }
+      }
+
       async function deleteAllTaskHistory() {
         if (!window.confirm('确定删除全部永久任务历史吗？此操作不可恢复。')) return;
         const label = '删除全部永久任务历史';
@@ -2653,7 +2706,8 @@
       }
 
       function renderFreshness(freshness = {}) {
-        const items = freshness.items || [];
+        // 推荐机器学习模型已从主页面任务区移除；周期顶底模型仍保留独立状态。
+        const items = (freshness.items || []).filter((item) => item.key !== 'ml_model');
         document.getElementById('freshnessGrid').innerHTML = items.map((item) => `
           <div class="freshness-item ${item.severity === 'danger' ? 'danger' : ''}">
             <div>${item.severity === 'danger' ? '⚠ ' : '✓ '}${escapeHtml(item.label)}：${item.status === 'fresh' ? '正常' : item.status === 'missing' ? '缺失' : '已过期'}</div>
@@ -2684,7 +2738,7 @@
       function renderTodayBrief(status = latestStatus) {
         if (!status) return;
         const freshness = status.freshness || {};
-        const danger = (freshness.items || []).filter((item) => item.severity === 'danger');
+        const danger = (freshness.items || []).filter((item) => item.severity === 'danger' && item.key !== 'ml_model');
         const actions = [];
         const stalePools = danger.filter((item) => item.category === 'pool');
         if (stalePools.length) actions.push({
@@ -2706,7 +2760,7 @@
             danger: true, button: '前往生成', reportPeriod: period,
           });
         });
-        danger.filter((item) => item.category === 'model').forEach((item) => {
+        danger.filter((item) => item.category === 'model' && item.key !== 'ml_model').forEach((item) => {
           const isCycleModel = item.key === 'cycle_model';
           actions.push({
             title: `重新验证${item.label}`,
@@ -2932,8 +2986,8 @@
           { label: '含持仓盈利成功率', value: formatPct(summary.including_open_win_rate_pct, 2) },
           { label: '已卖出总盈利收益率（直接加和 / 按仓位加权）', value: `${formatPct(summary.sold_total_return_direct_pct, 2, true)} / ${formatPct(summary.sold_total_return_weighted_pct, 2, true)}`, className: valueClass(summary.sold_total_return_weighted_pct) },
           { label: '含持仓总盈利收益率（直接加和 / 按仓位加权）', value: `${formatPct(summary.including_open_total_return_direct_pct, 2, true)} / ${formatPct(summary.including_open_total_return_weighted_pct, 2, true)}`, className: valueClass(summary.including_open_total_return_weighted_pct) },
-          { label: '已卖出盈利单数占比', value: formatPct(summary.sold_profitable_count_pct, 2) },
-          { label: '含持仓盈利单数占比', value: formatPct(summary.including_open_profitable_count_pct, 2) },
+          { label: '已卖出盈利单数', value: formatCount(summary.sold_profitable_count ?? 0) + ' 笔' },
+          { label: '含持仓盈利单数', value: formatCount(summary.including_open_profitable_count ?? 0) + ' 笔' },
           { label: '个股平均持仓天数', value: formatNumber(summary.stock_average_holding_days, 2) },
           { label: 'ETF平均持仓天数', value: formatNumber(summary.etf_average_holding_days, 2) },
           { label: '盈亏比', value: formatNumber(summary.profit_loss_ratio, 2) },
@@ -5264,6 +5318,11 @@
       function renderDataUpdateStatus(update = {}) {
         const el = document.getElementById('dataUpdateStatus');
         if (!el) return;
+        const backfill = latestStatus?.data_report_backfill || {};
+        if (backfill.running) {
+          el.textContent = `一键补齐数据报告：${backfill.message || '正在逐日补齐'}（${Number(backfill.percent || 0).toFixed(1)}%）`;
+          return;
+        }
         const schedule = update.enabled
           ? `晚间收盘自动更新：${(update.times || []).join('、') || '未设置时间'}（${update.timezone || 'Asia/Shanghai'}）`
           : '晚间收盘自动更新：已关闭';
@@ -5308,7 +5367,10 @@
           el.textContent = `正在检查并补齐缺失数据：${trigger} · ${update.started_at || '-'}${queue}。已是最新的标的会直接跳过，不会重复下载。`;
           return;
         }
-        el.textContent = `${schedule} · ${next} · ${catchup} · ${last} · ${portfolio}${target ? ` · ${target}` : ''}${snapshotText}。${batch}。人工点击只会重新检查缺口。`;
+        const backfillText = backfill.phase === 'complete' || backfill.phase === 'failed'
+          ? `；最近历史补齐：${backfill.message || backfill.phase}`
+          : '';
+        el.textContent = `${schedule} · ${next} · ${catchup} · ${last} · ${portfolio}${target ? ` · ${target}` : ''}${snapshotText}${backfillText}。${batch}。人工点击只会重新检查缺口。`;
       }
 
       async function loadStatus(options = {}) {
@@ -5593,10 +5655,91 @@
         return result;
       }
 
+      async function waitForDataReportBackfill() {
+        let lastMessage = '';
+        while (true) {
+          await new Promise((resolve) => setTimeout(resolve, 2500));
+          const state = await api('/api/data-report-backfill/status');
+          const message = `${state.message || '正在逐日补齐'}（${Number(state.percent || 0).toFixed(1)}%）`;
+          document.getElementById('dataUpdateStatus').textContent = message;
+          if (message !== lastMessage) {
+            appendSystemLog('执行中', '一键补齐数据报告', message);
+            lastMessage = message;
+          }
+          if (!state.running) return state;
+        }
+      }
+
+      const backfillCalendarState = { dates: [], selected: new Set() };
+
+      function renderBackfillCalendar() {
+        const grid = document.getElementById('backfillCalendarGrid');
+        const dates = backfillCalendarState.dates;
+        grid.innerHTML = dates.length ? dates.map((item) => {
+          const checked = backfillCalendarState.selected.has(item.date);
+          return `<label class="backfill-calendar-day ${item.missing ? 'missing' : ''} ${checked ? 'selected' : ''}">
+            <input type="checkbox" data-backfill-date="${escapeHtml(item.date)}" ${checked ? 'checked' : ''} ${item.missing ? '' : 'disabled'}>
+            <strong>${escapeHtml(item.date)}</strong><br><span>${item.missing ? '需要补齐' : '数据、报告已齐'}</span>
+          </label>`;
+        }).join('') : '<div class="muted">当前没有可检查的历史交易日。</div>';
+        document.getElementById('backfillCalendarSelectionStatus').textContent = backfillCalendarState.selected.size
+          ? `已选择 ${formatCount(backfillCalendarState.selected.size)} 个日期：${[...backfillCalendarState.selected].join('、')}`
+          : '未选择日期';
+        document.getElementById('confirmBackfillCalendarBtn').disabled = !backfillCalendarState.selected.size;
+      }
+
+      async function openBackfillCalendar() {
+        const modal = document.getElementById('backfillCalendarModal');
+        const status = document.getElementById('backfillCalendarStatus');
+        modal.classList.add('open');
+        status.textContent = '正在读取历史数据和报告缺口';
+        backfillCalendarState.dates = [];
+        backfillCalendarState.selected.clear();
+        renderBackfillCalendar();
+        try {
+          const data = await api('/api/data-report-backfill/preview');
+          backfillCalendarState.dates = data.dates || [];
+          renderBackfillCalendar();
+          status.textContent = data.message || '请选择需要补齐的交易日';
+        } catch (error) {
+          status.textContent = `读取缺口失败：${String(error)}`;
+        }
+      }
+
+      async function confirmBackfillCalendar() {
+        const dates = [...backfillCalendarState.selected].sort();
+        if (!dates.length) return;
+        const modal = document.getElementById('backfillCalendarModal');
+        const taskId = beginOperation('一键补齐数据报告', `已选择 ${dates.length} 个历史交易日：${dates.join('、')}`);
+        document.getElementById('confirmBackfillCalendarBtn').disabled = true;
+        try {
+          const result = await api('/api/data-report-backfill/start', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ task_id: taskId, selected_dates: dates }),
+          });
+          if (result.ok === false) throw new Error(result.error || '启动补齐失败');
+          modal.classList.remove('open');
+          const state = await waitForDataReportBackfill();
+          if (state.phase === 'failed') throw new Error(state.message || '历史补齐存在失败日期');
+          if (state.phase === 'terminated') throw new Error('历史补齐任务已终止');
+          completeOperation('一键补齐数据报告', state.message || '选定历史日期已补齐');
+          await Promise.all([loadStatus({ refreshReport: true }), loadAlgorithmRuns(), loadPortfolioValidation({ page: 1 })]);
+        } catch (error) {
+          failOperation('一键补齐数据报告', error);
+        } finally {
+          document.getElementById('confirmBackfillCalendarBtn').disabled = false;
+        }
+      }
+
       async function runCommand(command) {
         const buttons = [...document.querySelectorAll('button[data-command], button[data-report-period], #runSelectedAlgorithmBtn')];
         const reportKind = reportByCommand[command];
         const allReports = command === 'run_all_reports';
+        const backfillReports = command === 'backfill_data_reports';
+        if (backfillReports) {
+          await openBackfillCalendar();
+          return;
+        }
         const scope = document.getElementById('reportScope').value;
         const scopeLabel = document.getElementById('reportScope').selectedOptions[0]?.textContent || '全部';
         let algorithm = selectedAlgorithm();
@@ -5607,6 +5750,8 @@
           ? `范围：${scopeLabel}；算法：${algorithmLabel}`
           : allReports
             ? '将按算法可用周期生成全部、沪深股市、创业板、科创板报告。'
+            : backfillReports
+              ? '按缺失交易日逐日补齐数据、生成当天报告并重新补发当天邮件。'
             : '操作已提交，请等待最终结果。';
         const taskId = beginOperation(operationLabel, taskDetail);
         try {
@@ -5636,7 +5781,7 @@
           try {
             await loadStatus({ refreshReport: true });
             if (reportKind || allReports || autoReports) await Promise.all([loadAlgorithmRuns(), loadExecutablePortfolio()]);
-            if (['update_all_data', 'update_history_cache'].includes(command)) {
+            if (['update_all_data', 'update_history_cache', 'backfill_data_reports'].includes(command)) {
               await Promise.all([
                 loadPortfolioValidation({ page: 1 }),
                 refreshOpenRankingModals(),
@@ -5649,7 +5794,7 @@
             setDashboardModule('reports', { scroll: true });
           } else if (['test_vnpy', 'test_gateway'].includes(command)) {
             setDashboardModule('system', { scroll: true });
-          } else if (['update_all_data', 'update_history_cache'].includes(command)) {
+          } else if (['update_all_data', 'update_history_cache', 'backfill_data_reports'].includes(command)) {
             setDashboardModule('overview', { scroll: true });
           }
         } catch (err) {
@@ -5890,6 +6035,27 @@
       document.getElementById('taskHistoryRefreshBtn').addEventListener('click', () => runRefreshAction('刷新永久任务历史', loadTaskHistory).catch(() => {}));
       document.getElementById('taskHistoryDeleteBtn').addEventListener('click', deleteSelectedTaskHistory);
       document.getElementById('taskHistoryDeleteAllBtn').addEventListener('click', deleteAllTaskHistory);
+      document.getElementById('closeBackfillCalendarBtn').addEventListener('click', () => document.getElementById('backfillCalendarModal').classList.remove('open'));
+      document.getElementById('cancelBackfillCalendarBtn').addEventListener('click', () => document.getElementById('backfillCalendarModal').classList.remove('open'));
+      document.getElementById('backfillCalendarModal').addEventListener('click', (event) => {
+        if (event.target.id === 'backfillCalendarModal') event.target.classList.remove('open');
+      });
+      document.getElementById('backfillCalendarGrid').addEventListener('change', (event) => {
+        const input = event.target.closest('input[data-backfill-date]');
+        if (!input) return;
+        if (input.checked) backfillCalendarState.selected.add(input.dataset.backfillDate);
+        else backfillCalendarState.selected.delete(input.dataset.backfillDate);
+        renderBackfillCalendar();
+      });
+      document.getElementById('backfillSelectMissingBtn').addEventListener('click', () => {
+        backfillCalendarState.selected = new Set(backfillCalendarState.dates.filter((item) => item.missing).map((item) => item.date));
+        renderBackfillCalendar();
+      });
+      document.getElementById('backfillClearSelectionBtn').addEventListener('click', () => {
+        backfillCalendarState.selected.clear();
+        renderBackfillCalendar();
+      });
+      document.getElementById('confirmBackfillCalendarBtn').addEventListener('click', confirmBackfillCalendar);
       document.getElementById('taskHistoryPager').addEventListener('click', (event) => {
         const button = event.target.closest('button[data-task-history-page]');
         if (!button || button.disabled) return;
@@ -5912,6 +6078,11 @@
         if (input.checked) taskHistoryState.selected.add(input.dataset.taskHistoryId);
         else taskHistoryState.selected.delete(input.dataset.taskHistoryId);
         syncTaskHistoryDeleteButton();
+      });
+      document.getElementById('taskHistoryTable').addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-task-terminate-id]');
+        if (!button || button.disabled) return;
+        terminateHistoryTask(button.dataset.taskTerminateId, button);
       });
       document.getElementById('portfolioRefreshBtn').addEventListener('click', () => runRefreshAction('重新裁决今日可执行组合', loadExecutablePortfolio).catch(() => {}));
       document.getElementById('portfolioScope').addEventListener('change', () => loadExecutablePortfolio().catch((error) => failOperation('刷新今日可执行组合', error)));
@@ -6194,14 +6365,27 @@
       async function initializeDashboard() {
         setDashboardModule(dashboardModuleState.active);
         await loadAlgorithms();
-        await Promise.all([
-          loadStatus({ refreshReport: true }),
-          loadAlgorithmRuns(),
-          loadMLModelStatus(),
-          loadCycleTrainingStatus(),
-          loadConfigs(),
-          loadExecutablePortfolio(),
-        ]);
+        // /api/status 会同步报告并清理任务历史，先完成这个可能写数据库的
+        // 请求，再加载其余模块。单个模块失败不应让整个控制台变成“初始化失败”。
+        await loadStatus({ refreshReport: true });
+        const modules = [
+          ['报告生成记录', loadAlgorithmRuns],
+          ['机器学习状态', loadMLModelStatus],
+          ['周期模型状态', loadCycleTrainingStatus],
+          ['参数配置', loadConfigs],
+          ['可执行组合', loadExecutablePortfolio],
+        ];
+        const failures = [];
+        for (const [label, loader] of modules) {
+          try {
+            await loader();
+          } catch (error) {
+            failures.push(`${label}：${error?.message || error}`);
+          }
+        }
+        if (failures.length) {
+          failOperation('部分模块初始化', new Error(failures.join('；')));
+        }
         lastBackgroundRefreshKey = backgroundPortfolioRefreshKey(latestStatus);
         backgroundRefreshInitialized = true;
       }

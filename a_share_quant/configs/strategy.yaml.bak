@@ -31,9 +31,9 @@ period_rules:                     # period_rules_v2 基础信号引擎参数。
 machine_learning:                 # 本地多模型训练、验证、模型注册与自动重训配置。
   enabled: true                   # true=报告算法可融合机器学习；模型缺失时自动回退规则基线。
   models:                         # 每次训练的候选模型；通过时序验证自动选择冠军并生成加权集成。
-    - random_forest               # 随机森林：学习非线性和变量交互。
-    - extra_trees                 # 极端随机树：降低树模型方差并增加模型多样性。
-  retired_models: [elastic_net, online_sgd, lightgbm, catboost, robust_hist_gradient_boosting, voting_ensemble, gradient_boosting, xgboost] # 样本外筛选后仅保留随机森林与极端随机树。
+    - gradient_boosting           # 直方图梯度提升：学习非线性收益结构。
+    - xgboost                     # XGBoost：使用正则化提升树补充收益排序能力。
+  retired_models: [elastic_net, online_sgd, lightgbm, catboost, robust_hist_gradient_boosting, voting_ensemble, random_forest] # 普通收益模型不再训练随机森林；周期顶底模型使用独立候选配置，不受影响。
   periods:                        # 分别预测不同持有周期，不能混用标签。
     - weekly                      # 未来 20 个交易日净收益。
   validation_folds: 2             # 清除式时间序列验证折数；训练集永远早于验证集。
@@ -62,7 +62,7 @@ cycle_turning:                    # 独立的周期顶底标签、训练、模�
   models:                         # 前台默认勾选的候选模型；训练后按短/中/长周期分别排名。
     - logistic_regression         # 逻辑回归：可解释、速度快，作为防过拟合基线。
     - random_forest               # 随机森林：学习指标间非线性组合。
-    - extra_trees                 # 极端随机树：增加模型多样性，适合顶底形态筛选。
+    - extra_trees                 # 周期顶底实验室内部候选，不会生成独立的ML收益推荐算法。
     - gradient_boosting           # 直方图梯度提升：拟合复杂的周期反转结构。
     - balanced_gradient_boosting  # 类别平衡直方图梯度提升：针对顶部/底部正样本较少的问题自动提高少数类权重。
   cycles: [short, medium, long]   # short=短线，medium=周报约20日中周期，long=长线；三者分开训练和验收。
@@ -160,7 +160,7 @@ multi_timeframe_rotation:         # 新增独立策略，不复用或修改上�
 # 所有算法均输出全部符合自身条件的标的，不设置固定推荐数量。
 recommendation_algorithms:        # 多算法推荐总配置。
   default: balanced               # 默认算法 ID；必须与 definitions 下某个算法键一致。
-  disabled: [momentum, reversal, defensive, ml_ensemble, ml_gradient_boosting, ml_random_forest, ml_xgboost, ml_online_sgd, ml_lightgbm, ml_catboost, ml_robust_hist_gradient_boosting, ml_voting_ensemble] # 样本外筛查后独立ML推荐只保留极端随机树。
+  disabled: [momentum, reversal, defensive, ml_ensemble, ml_gradient_boosting, ml_random_forest, ml_xgboost, ml_online_sgd, ml_lightgbm, ml_catboost, ml_robust_hist_gradient_boosting, ml_voting_ensemble] # 当前页面不提供独立ML推荐算法，只在综合平衡中使用通过验证的普通收益模型。
   definitions:                    # 算法定义集合；可以复制一组并改成新的英文算法 ID。
     balanced:                     # 算法 ID：综合平衡，作为基准组。
       label: 综合平衡             # 前台下拉框和报告中显示的中文算法名。
@@ -375,7 +375,7 @@ recommendation_algorithms:        # 多算法推荐总配置。
     ml_ensemble:                  # 纯机器学习多模型集成推荐。
       label: ML多模型集成       # 前台显示名称。
       version: "2.1"             # 2.1 起在统一周期规则候选上运行；参数或模型逻辑重大变化时递增。
-      description: 在统一周期规则候选上融合随机森林、极端随机树、XGBoost和直方图提升，由随机历史截点样本外表现决定权重。 # 算法用途说明。
+      description: 在统一周期规则候选上融合当前启用且通过验证的收益模型，由随机历史截点样本外表现决定权重。 # 算法用途说明。
       min_algorithm_score: 25     # 最低最终评分；纯 ML 模式使用更严格的筛选。
       max_stop_risk_pct: 0.18     # 最大止损风险为买入价的 18%。
       min_reward_risk: 0.6        # 最低预期盈亏比为 0.6。
@@ -421,32 +421,6 @@ recommendation_algorithms:        # 多算法推荐总配置。
       asset_weights: {stock: 1.0, etf: 1.05} # ETF 加权 5%。
       strategy_weights: {}        # 基础策略权重；空对象表示保持原权重。
       excluded_strategies: []     # 排除策略；空列表表示不排除。
-
-    ml_extra_trees:               # 纯极端随机树推荐算法。
-      label: ML极端随机树          # 前台显示名称。
-      version: "2.1"              # 2.1 起在统一周期规则候选上运行。
-      description: 使用极端随机树增加模型多样性，降低单一树模型对特定行情的依赖。 # 算法用途说明。
-      min_algorithm_score: 25      # 最低最终评分。
-      max_stop_risk_pct: 0.18      # 最大止损风险为 18%。
-      min_reward_risk: 0.6         # 最低预期盈亏比。
-      risk_penalty: 0.5            # 风险扣分系数。
-      reward_risk_bonus: 1.0       # 盈亏比加分系数。
-      observation_weight: 0.70     # 观察类信号权重。
-      ml_enabled: true             # 启用机器学习预测。
-      ml_required: true            # 模型不可用时不输出该纯 ML 算法推荐。
-      ml_model_key: extra_trees    # 固定调用极端随机树模型。
-      ml_blend_weight: 0.75        # ML 对点位的基础融合权重。
-      ml_score_weight: 2.0         # ML 对最终评分的影响系数。
-      ml_min_probability: 0.50     # 方向能力可用时的最低上涨概率。
-      ml_min_expected_return_pct: -0.25 # 收益能力可用时的最低预期净收益。
-      ml_min_quality: 0.30         # 至少达到 30% 激活质量。
-      ml_adjust_sell_target: true  # 允许调整预测卖出点。
-      ml_adjust_stop_loss: true    # 允许收紧止损。
-      ml_scale_position: true      # 按置信度缩减仓位。
-      automatic_report_update: false # 定时数据更新不自动生成；只在人工点击更新或生成报告时运行。
-      asset_weights: {stock: 1.0, etf: 1.05} # ETF 加权 5%。
-      strategy_weights: {}         # 基础策略权重；空对象表示保持原权重。
-      excluded_strategies: []      # 排除策略；空列表表示不排除。
 
     ml_online_sgd:                # 可快速重训的在线 SGD 推荐算法。
       label: ML在线增量            # 前台显示名称。

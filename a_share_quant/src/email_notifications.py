@@ -589,7 +589,7 @@ def send_email_notification(
     effective_refresh = portfolio_refresh if isinstance(portfolio_refresh, dict) else {}
     # 补跑或报告异步完成时，调用方可能暂时没有把组合裁决带回邮件函数。
     # 按调度批次日期回读数据库，避免网页有执行组合而邮件显示全局空仓。
-    if not (effective_refresh.get("decisions") or []):
+    if not effective_refresh.get("skip_portfolio_recovery") and not (effective_refresh.get("decisions") or []):
         batch_date = str(batch_key or "").split("@", 1)[0].strip()
         try:
             as_of = dt.date.fromisoformat(batch_date) if batch_date else None

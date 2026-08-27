@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
 import threading
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ from src.backtest_engine import (
     evaluate_recommendation,
     update_backtest_results,
 )
+from src.business_dates import latest_common_market_date
 from src.cycle_engine import (
     CYCLE_FEATURE_COLUMNS,
     CYCLE_MODEL_LABELS,
@@ -57,6 +59,7 @@ from src.multi_timeframe_strategy import (
     stock_entry_mask,
 )
 from src.portfolio_engine import (
+    _latest_runs_and_items,
     _report_session,
     build_executable_portfolio,
     delete_portfolio_holding,
@@ -95,20 +98,74 @@ def test_app_init():
     assert DATABASE_DISPLAY_NAME == "星枢量化数据库"
 
 
-def test_machine_learning_algorithms_are_registered_and_rule_algorithms_are_upgraded():
+def test_retired_algorithms_are_not_registered():
     catalog = QuantApp().recommendation_algorithm_catalog()
     profiles = {row["key"]: row["parameters"] for row in catalog["algorithms"]}
-    assert "ml_extra_trees" in profiles
-    assert "ml_random_forest" not in profiles
     assert {
         "momentum", "reversal", "defensive", "ml_online_sgd", "ml_lightgbm",
         "ml_catboost", "ml_robust_hist_gradient_boosting", "ml_voting_ensemble",
-        "ml_ensemble", "ml_gradient_boosting", "ml_xgboost",
+        "ml_ensemble", "ml_gradient_boosting", "ml_xgboost", "ml_random_forest",
+        "ml_extra_trees", "concentrated_fusion",
     }.isdisjoint(profiles)
     assert profiles["balanced"]["ml_enabled"] is True
     assert profiles["balanced"]["version"] == "3.3"
-    assert profiles["ml_extra_trees"]["ml_required"] is True
-    assert profiles["ml_extra_trees"]["automatic_report_update"] is False
+
+
+def test_email_controls_and_routes_are_available():
+    html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
+    server = (dashboard_server.ROOT / "scripts" / "dashboard_server.py").read_text(encoding="utf-8")
+
+    assert "emailSaveBtn" in html
+    assert "emailTestBtn" in html
+    assert "/api/email/config" in server
+    assert "/api/email/test" in server
+
+
+def test_missing_data_report_dates_requires_successful_backfill_email(tmp_path, monkeypatch):
+    calendar = tmp_path / "data" / "cache" / "calendar" / "trade_dates.csv"
+    calendar.parent.mkdir(parents=True)
+    calendar.write_text("trade_date\n2026-07-31\n", encoding="utf-8")
+    report = tmp_path / "data" / "reports" / "daily" / "report.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("report", encoding="utf-8")
+    db = tmp_path / "data" / "quant_data.sqlite"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db) as conn:
+        conn.executescript("""
+            CREATE TABLE recommendation_runs (
+                report_date TEXT, algorithm_key TEXT, period TEXT,
+                scope TEXT, report_path TEXT, status TEXT
+            );
+            CREATE TABLE email_delivery_log (
+                delivery_key TEXT PRIMARY KEY, session TEXT, subject TEXT,
+                recipient_count INTEGER, sent_at TEXT, status TEXT, error TEXT
+            );
+        """)
+        conn.execute(
+            "INSERT INTO recommendation_runs VALUES (?, ?, ?, ?, ?, ?)",
+            ("2026-07-31", "balanced", "daily", "all", "data/reports/daily/report.md", "complete"),
+        )
+
+    monkeypatch.setattr(dashboard_server, "_data_update_config", lambda _root: {
+        "scheduled_incremental_update": {"catchup_lookback_days": 60}
+    })
+    monkeypatch.setattr(dashboard_server, "all_report_jobs", lambda *_args, **_kwargs: ([{
+        "algorithm": "balanced", "period": "daily", "scope": "all"
+    }], []))
+
+    missing = dashboard_server.missing_data_report_dates(tmp_path, db, dt.date(2026, 8, 1))
+    assert missing == [dt.date(2026, 7, 31)]
+
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO email_delivery_log VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("2026-07-31@backfill:evening:digest", "evening", "subject", 1,
+             "2026-08-01T09:00:00", "sent", ""),
+        )
+
+    assert dashboard_server.missing_data_report_dates(
+        tmp_path, db, dt.date(2026, 8, 1)
+    ) == []
 
 
 def test_balanced_reports_remain_clickable_without_matching_experiment(tmp_path):
@@ -143,7 +200,6 @@ def test_algorithm_guides_are_generated_saved_and_restricted(monkeypatch, tmp_pa
             ("balanced", "综合平衡"),
             ("cycle_turning", "周期顶底轮回"),
             ("multi_timeframe_rotation", "多周期质量趋势轮动"),
-            ("ml_extra_trees", "ML极端随机树"),
         ]
     ]
     monkeypatch.setattr(
@@ -155,7 +211,7 @@ def test_algorithm_guides_are_generated_saved_and_restricted(monkeypatch, tmp_pa
     payload = dashboard_server.algorithm_guides_payload(tmp_path)
     assert [row["key"] for row in payload["algorithms"]] == [row["key"] for row in algorithms]
     assert [row["key"] for row in payload["periods"]] == ["daily", "weekly", "monthly"]
-    assert len(list((tmp_path / "docs" / "algorithm_guides").glob("*.md"))) == 12
+    assert len(list((tmp_path / "docs" / "algorithm_guides").glob("*.md"))) == 9
     assert "完整分析流程" in payload["algorithms"][0]["guides"]["daily"]["content"]
 
     content = "# 人工编辑内容\n\n保存后应保持原文。\n"
@@ -1108,7 +1164,7 @@ def test_algorithm_report_periods_follow_experiment_and_model_quality_gates(tmp_
             "model_key": key, "model_label": key, "is_usable": True,
             "return_usable": True, "probability_usable": False,
         }
-        for key in ["extra_trees", "xgboost", "gradient_boosting", "random_forest"]
+        for key in ["xgboost", "gradient_boosting", "random_forest"]
     }
     (ml_dir / "active_manifest.json").write_text(json.dumps({
         "periods": {"weekly": {"models": usable_models}},
@@ -1129,8 +1185,7 @@ def test_algorithm_report_periods_follow_experiment_and_model_quality_gates(tmp_
     assert rows["cycle_turning"]["period_availability"]["weekly"]["enabled"] is True
     assert "20个交易日" in rows["cycle_turning"]["period_availability"]["weekly"]["reason"]
     assert "ml_random_forest" not in rows
-    assert rows["ml_extra_trees"]["available_periods"] == ["weekly"]
-    for key in ["ml_ensemble", "ml_gradient_boosting", "ml_xgboost"]:
+    for key in ["ml_ensemble", "ml_gradient_boosting", "ml_xgboost", "ml_extra_trees", "concentrated_fusion"]:
         assert key not in rows
 
 
@@ -1278,12 +1333,12 @@ def test_machine_learning_schema_and_training_config_validation(tmp_path):
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"ml_training_runs", "ml_model_registry", "ml_prediction_log"}.issubset(tables)
     config = validate_ml_training_config({
-        "models": ["random_forest", "gradient_boosting"],
+        "models": ["gradient_boosting", "xgboost"],
         "periods": ["daily", "monthly"],
         "validation_folds": 2,
         "max_training_rows": 10000,
     })
-    assert config["models"] == ["random_forest", "gradient_boosting"]
+    assert config["models"] == ["gradient_boosting", "xgboost"]
     assert config["periods"] == ["daily", "monthly"]
 
 
@@ -1292,12 +1347,12 @@ def test_ml_status_only_exposes_configured_models_and_periods(tmp_path):
     config_dir.mkdir(parents=True)
     (config_dir / "strategy.yaml").write_text(
         "machine_learning:\n"
-        "  models: [random_forest, extra_trees]\n"
+        "  models: [gradient_boosting]\n"
         "  periods: [weekly]\n",
         encoding="utf-8",
     )
     payload = ml_status_payload(tmp_path)
-    assert [row["key"] for row in payload["model_catalog"]] == ["random_forest", "extra_trees"]
+    assert [row["key"] for row in payload["model_catalog"]] == ["gradient_boosting"]
     assert [row["key"] for row in payload["period_catalog"]] == ["weekly"]
 
 
@@ -1544,7 +1599,7 @@ def test_generate_all_reports_retries_transient_generation_and_sync_errors(monke
     assert events[-1]["action"] == "complete"
 
 
-def test_scheduler_skips_manual_only_extra_trees_reports(monkeypatch):
+def test_scheduler_skips_manual_only_reports(monkeypatch):
     availability = {
         "daily": {"enabled": False, "reason": "日报不可用"},
         "weekly": {"enabled": True},
@@ -1558,7 +1613,7 @@ def test_scheduler_skips_manual_only_extra_trees_reports(monkeypatch):
                 "period_availability": availability,
             },
             {
-                "key": "ml_extra_trees", "label": "ML极端随机树",
+                "key": "manual_research", "label": "人工研究算法",
                 "parameters": {"automatic_report_update": False},
                 "period_availability": availability,
             },
@@ -1568,10 +1623,10 @@ def test_scheduler_skips_manual_only_extra_trees_reports(monkeypatch):
     manual_jobs, _ = dashboard_server.all_report_jobs(source="web")
     scheduled_jobs, scheduled_skipped = dashboard_server.all_report_jobs(source="scheduler")
 
-    assert {row["algorithm"] for row in manual_jobs} == {"balanced", "ml_extra_trees"}
+    assert {row["algorithm"] for row in manual_jobs} == {"balanced", "manual_research"}
     assert {row["algorithm"] for row in scheduled_jobs} == {"balanced"}
     assert any(
-        row["algorithm"] == "ml_extra_trees" and "仅人工更新" in row["reason"]
+        row["algorithm"] == "manual_research" and "仅人工更新" in row["reason"]
         for row in scheduled_skipped
     )
 
@@ -1739,6 +1794,75 @@ def test_task_history_recovers_stale_heartbeat_and_can_delete_all(tmp_path):
     assert dashboard_server.task_history_payload(db_path=db_path)["total"] == 0
 
 
+def test_task_history_concurrent_events_do_not_raise_database_locked(tmp_path):
+    db_path = tmp_path / "concurrent-tasks.sqlite"
+    errors = []
+
+    def write_task(index):
+        try:
+            task_id = f"parallel-{index}"
+            dashboard_server.record_task_event({
+                "action": "begin", "task_id": task_id, "label": f"并发任务{index}",
+            }, db_path)
+            dashboard_server.record_task_event({
+                "action": "complete", "task_id": task_id, "label": f"并发任务{index}",
+            }, db_path)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=write_task, args=(index,)) for index in range(12)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert dashboard_server.task_history_payload(db_path=db_path)["total"] == 12
+
+
+def test_task_history_terminate_only_running_and_preserves_terminated_status(tmp_path):
+    db_path = tmp_path / "terminate-tasks.sqlite"
+    assert dashboard_server.terminate_task("missing-task", db_path)["status"] == 404
+
+    dashboard_server.record_task_event({
+        "action": "begin", "task_id": "finished-task", "label": "已完成任务",
+    }, db_path)
+    dashboard_server.record_task_event({
+        "action": "complete", "task_id": "finished-task", "label": "已完成任务",
+    }, db_path)
+    assert dashboard_server.terminate_task("finished-task", db_path)["status"] == 409
+
+    dashboard_server.record_task_event({
+        "action": "begin", "task_id": "running-to-stop", "label": "执行中任务",
+        "current_step": "执行测试步骤",
+    }, db_path)
+    result = dashboard_server.terminate_task("running-to-stop", db_path)
+    assert result["ok"] is True
+    assert result["status"] == "terminated"
+    assert dashboard_server._task_cancelled("running-to-stop") is True
+
+    ignored = dashboard_server.record_task_event({
+        "action": "complete", "task_id": "running-to-stop", "label": "执行中任务",
+    }, db_path)
+    row = dashboard_server.task_history_payload(db_path=db_path)["runs"][0]
+    assert ignored["ignored"] is True
+    assert row["status"] == "terminated"
+    assert row["process_id"] is None
+
+
+def test_dashboard_initialization_serializes_database_modules_and_isolates_failures():
+    html = (dashboard_server.ROOT / "web" / "dashboard.html").read_text(encoding="utf-8")
+    start = html.index("async function initializeDashboard()")
+    end = html.index("initializeDashboard().catch", start)
+    initialization = html[start:end]
+
+    assert "await loadStatus({ refreshReport: true });" in initialization
+    assert "for (const [label, loader] of modules)" in initialization
+    assert "await loader();" in initialization
+    assert "Promise.all([" not in initialization
+    assert "failOperation('部分模块初始化'" in initialization
+
+
 def test_etf_classification_covers_common_unclassified_themes():
     assert classify_etf("券商ETF")[:2] == ("行业", "金融")
     assert classify_etf("电网设备ETF")[:2] == ("行业", "公用事业")
@@ -1750,7 +1874,7 @@ def test_freshness_flags_stale_quotes_reports_and_models(tmp_path):
     config_dir.mkdir(parents=True)
     (config_dir / "strategy.yaml").write_text(
         "machine_learning:\n"
-        "  models: [random_forest]\n"
+        "  models: [gradient_boosting]\n"
         "  periods: [weekly]\n"
         "  retrain_max_age_days: 7\n",
         encoding="utf-8",
@@ -1824,6 +1948,10 @@ def test_dashboard_contains_today_brief_freshness_and_permanent_task_history():
         assert f'id="{element_id}"' in html
     assert "/api/task-history/event" in html
     assert "/api/task-history/delete" in html
+    assert "/api/task-history/terminate" in html
+    assert 'data-task-terminate-id=' in html
+    assert "终止任务" in html
+    assert "<th>操作</th>" in html
     assert "失败步骤" in html
 
 
@@ -2534,6 +2662,33 @@ def test_manual_data_updates_are_serialized_but_each_request_executes(tmp_path):
     assert rows == [("complete",), ("complete",)]
 
 
+def test_data_update_timeout_is_recorded_with_actionable_progress(tmp_path):
+    db_path = tmp_path / "timeout.sqlite"
+
+    def timeout_runner(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(
+            cmd=["python", "update_all_data.py"],
+            timeout=7200,
+            output="stock_history_progress=1200/1792 success=1198",
+        )
+
+    result = dashboard_server.execute_data_update(
+        "update_all_data", "manual", db_path=db_path, runner=timeout_runner,
+        auto_generate_reports=False,
+    )
+
+    assert result["ok"] is False
+    assert "行情源响应缓慢或限流" in result["output"]
+    assert "stock_history_progress=1200/1792" in result["output"]
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT status, return_code, output, error FROM data_update_runs"
+        ).fetchone()
+    assert row[0] == "failed"
+    assert row[1] == 124
+    assert "stock_history_progress=1200/1792" in row[2]
+
+
 def test_scheduled_data_update_runs_once_per_schedule_key(tmp_path):
     db_path = tmp_path / "quant.sqlite"
     calls = []
@@ -3022,11 +3177,11 @@ def test_config_validation_ignores_retired_algorithm_model_keys_but_checks_activ
     parsed["strategy"]["recommendation_algorithms"]["definitions"]["ml_online_sgd"]["ml_model_key"] = "retired_model_key"
     dashboard_server.validate_config_values(parsed)
 
-    parsed["strategy"]["recommendation_algorithms"]["definitions"]["ml_extra_trees"]["ml_model_key"] = "unknown_active_model"
+    parsed["strategy"]["recommendation_algorithms"]["definitions"]["balanced"]["ml_model_key"] = "unknown_active_model"
     try:
         dashboard_server.validate_config_values(parsed)
     except ValueError as exc:
-        assert "ml_extra_trees.ml_model_key不受支持" in str(exc)
+        assert "balanced.ml_model_key不受支持" in str(exc)
     else:
         raise AssertionError("active algorithm model key should still be validated")
 
@@ -3093,6 +3248,124 @@ def test_report_date_window_skips_weekends():
     assert window["buy_start"] == "2026-08-03"
     assert window["buy_end"] == "2026-08-05"
     assert window["valid_until"] == "2026-08-05"
+
+
+def test_market_business_date_uses_latest_common_stock_and_etf_history(tmp_path):
+    db_path = tmp_path / "quant.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE stock_hist (symbol TEXT, trade_date TEXT)")
+        conn.execute("CREATE TABLE etf_hist (symbol TEXT, trade_date TEXT)")
+        conn.executemany("INSERT INTO stock_hist VALUES ('600001.SH', ?)", [
+            ("2026-08-26",), ("2026-08-27",),
+        ])
+        conn.executemany("INSERT INTO etf_hist VALUES ('510300.SH', ?)", [
+            ("2026-08-25",), ("2026-08-26",),
+        ])
+
+    resolved = latest_common_market_date(
+        db_path,
+        tmp_path,
+        today=dt.date(2026, 8, 27),
+    )
+    portfolio = build_executable_portfolio(
+        tmp_path,
+        db_path,
+        "all",
+        "balanced",
+    )
+
+    assert resolved == dt.date(2026, 8, 26)
+    assert portfolio["as_of_date"] == "2026-08-26"
+
+
+def test_portfolio_validation_marks_expired_window_without_history_as_no_data(tmp_path):
+    root = tmp_path / "project"
+    db_path = root / "data" / "quant.sqlite"
+    db_path.parent.mkdir(parents=True)
+    with sqlite3.connect(db_path) as conn:
+        ensure_portfolio_validation_schema(conn)
+        conn.execute(
+            "CREATE TABLE stock_hist (symbol TEXT, trade_date TEXT, open REAL, high REAL, low REAL, close REAL)"
+        )
+        conn.execute(
+            "INSERT INTO stock_hist VALUES ('600001.SH', '2026-08-07', 10, 10, 10, 10)"
+        )
+        conn.execute("""
+            INSERT INTO portfolio_simulated_trades (
+                trade_id, decision_id, created_at, recommendation_date, scope,
+                algorithm_key, symbol, asset_type, target_weight_pct,
+                recommended_entry_price, stop_loss, predicted_sell_price,
+                buy_start, buy_end, sell_start, sell_end, status
+            ) VALUES (
+                'expired-no-data', 'decision-1', '2026-08-10T10:00:00', '2026-08-10', 'all',
+                'balanced', '600001.SH', 'stock', 0.05,
+                10, 9, 12, '2026-08-10', '2026-08-12', '2026-08-11', '2026-08-20', 'pending'
+            )
+        """)
+
+    update_portfolio_validation(root, db_path, dt.date(2026, 8, 26))
+
+    with sqlite3.connect(db_path) as conn:
+        status, data_through = conn.execute(
+            "SELECT status, data_through FROM portfolio_simulated_trades WHERE trade_id = 'expired-no-data'"
+        ).fetchone()
+    assert status == "no_data"
+    assert data_through == "2026-08-07"
+
+
+def test_backfill_preview_marks_missing_dates_and_validates_selection(tmp_path, monkeypatch):
+    calendar_dir = tmp_path / "data" / "cache" / "calendar"
+    calendar_dir.mkdir(parents=True)
+    pd.DataFrame({"trade_date": ["2026-08-25", "2026-08-26", "2026-08-27"]}).to_csv(
+        calendar_dir / "trade_dates.csv", index=False
+    )
+    monkeypatch.setattr(dashboard_server, "all_report_jobs", lambda *_args, **_kwargs: (
+        [{"algorithm": "balanced", "period": "daily", "scope": "all"}], []
+    ))
+    preview = dashboard_server.data_report_backfill_preview_payload(
+        tmp_path, tmp_path / "quant.sqlite", dt.date(2026, 8, 27)
+    )
+    assert preview["missing_dates"] == ["2026-08-26"]
+    assert [item["date"] for item in preview["dates"] if item["missing"]] == preview["missing_dates"]
+
+    monkeypatch.setattr(dashboard_server, "missing_data_report_dates", lambda *_args, **_kwargs: [dt.date(2026, 8, 26)])
+    result = dashboard_server.start_data_report_backfill(
+        task_id="invalid-backfill", selected_dates=["2026-08-24"]
+    )
+    assert result["ok"] is False
+    assert result["status"] == 400
+
+
+def test_current_portfolio_does_not_mix_older_period_reports(tmp_path):
+    root = tmp_path
+    db_path = root / "quant.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript("""
+            CREATE TABLE recommendation_runs (
+                run_id TEXT PRIMARY KEY, created_at TEXT, report_date TEXT, period TEXT,
+                scope TEXT, algorithm_key TEXT, algorithm_label TEXT, status TEXT,
+                market_regime TEXT, market_position REAL, market_reason TEXT,
+                recommendation_count INTEGER
+            );
+            CREATE TABLE recommendation_items (run_id TEXT, rank INTEGER, symbol TEXT);
+        """)
+        conn.executemany("""
+            INSERT INTO recommendation_runs (
+                run_id, created_at, report_date, period, scope, algorithm_key,
+                algorithm_label, status, market_regime, market_position,
+                market_reason, recommendation_count
+            ) VALUES (?, ?, ?, ?, 'all', 'balanced', '综合平衡', 'complete', '震荡', 0.5, '', 0)
+        """, [
+            ("daily-new", "2026-08-26T20:30:00", "2026-08-26", "daily"),
+            ("weekly-old", "2026-08-25T20:30:00", "2026-08-25", "weekly"),
+            ("monthly-old", "2026-08-25T20:30:00", "2026-08-25", "monthly"),
+        ])
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        runs, _items = _latest_runs_and_items(conn, "all", "balanced", dt.date(2026, 8, 26))
+    assert set(runs) == {"daily"}
+    assert runs["daily"]["report_date"] == "2026-08-26"
 
 
 def test_config_validation_rejects_invalid_date_window():
@@ -3464,71 +3737,6 @@ def test_midday_defers_window_end_but_keeps_stop_and_target_exits_active():
     )
     assert targeted["outcome_status"] == "evaluated"
     assert targeted["exit_reason"] == "predicted_sell"
-
-
-def test_concentrated_dynamic_exit_uses_time_stop_and_profit_protection():
-    cfg = _zero_cost_backtest_config()
-    weak = evaluate_recommendation(
-        _backtest_item(
-            strategy_name="concentrated_fusion",
-            signal_type="单吊·建设性回调·半仓一只",
-            stop_loss=9.5,
-            invalid_price=9.5,
-            sell_end="2026-07-20",
-        ),
-        _backtest_history([
-            ("2026-07-01", 10.0, 10.1, 9.9, 10.0),
-            ("2026-07-02", 10.0, 10.1, 9.9, 10.0),
-            ("2026-07-03", 10.0, 10.15, 9.95, 10.1),
-            ("2026-07-06", 10.1, 10.2, 10.0, 10.05),
-        ]),
-        dt.date(2026, 7, 6),
-        cfg,
-    )
-    assert weak["exit_reason"] == "time_stop"
-    assert weak["holding_trade_days"] == 3
-
-    protected = evaluate_recommendation(
-        _backtest_item(
-            strategy_name="concentrated_fusion",
-            signal_type="单吊·趋势加速·半仓一只",
-            stop_loss=9.5,
-            invalid_price=9.5,
-            sell_end="2026-07-20",
-        ),
-        _backtest_history([
-            ("2026-07-01", 10.0, 10.1, 9.9, 10.0),
-            ("2026-07-02", 10.1, 10.6, 10.0, 10.5),
-            ("2026-07-03", 10.0, 10.2, 9.9, 10.0),
-        ]),
-        dt.date(2026, 7, 3),
-        cfg,
-    )
-    assert protected["exit_reason"] == "breakeven_stop_gap"
-    assert protected["exit_price"] == 10.0
-
-
-def test_concentrated_dynamic_exit_locks_half_r_after_one_and_half_r():
-    cfg = _zero_cost_backtest_config()
-    result = evaluate_recommendation(
-        _backtest_item(
-            strategy_name="concentrated_fusion",
-            signal_type="单吊·趋势加速·半仓一只",
-            stop_loss=9.5,
-            invalid_price=9.5,
-            sell_end="2026-07-20",
-        ),
-        _backtest_history([
-            ("2026-07-01", 10.0, 10.1, 9.9, 10.0),
-            ("2026-07-02", 10.1, 10.8, 10.0, 10.7),
-            ("2026-07-03", 10.4, 10.5, 10.2, 10.3),
-        ]),
-        dt.date(2026, 7, 3),
-        cfg,
-    )
-    assert result["exit_reason"] == "profit_lock_stop"
-    assert result["exit_price"] == 10.25
-    assert result["return_pct"] == 2.5
 
 
 def test_cycle_top_warning_backtest_scores_avoided_loss_instead_of_buying():
@@ -4430,10 +4638,15 @@ def test_portfolio_validation_uses_100_trade_gate_and_tail_metrics(tmp_path):
     assert payload["summary"]["including_open_total_return_weighted_pct"] is not None
     assert payload["summary"]["sold_profitable_count_pct"] == 45.0
     assert payload["summary"]["including_open_profitable_count_pct"] == 45.1
+    assert payload["summary"]["sold_profitable_count"] == 45
+    assert payload["summary"]["including_open_profitable_count"] == 46
     assert payload["summary"]["profit_loss_ratio"] is not None
     assert payload["summary"]["sharpe_ratio"] is not None
+    assert payload["filters"]["status"] == ""
     assert len(payload["comparison"]) == 5
     assert payload["equity_curve"]
+    assert payload["comparison"][0]["average_return_pct"] != payload["comparison"][1]["average_return_pct"]
+    assert payload["equity_curve"][-1]["strategy"] != payload["equity_curve"][-1]["equal_weight"]
 
 
 def test_portfolio_validation_frontend_has_metrics_benchmarks_and_trade_details():
@@ -4454,8 +4667,8 @@ def test_portfolio_validation_frontend_has_metrics_benchmarks_and_trade_details(
     assert "已卖出总盈利收益率" in html
     assert "含持仓总盈利收益率" in html
     assert "直接加和 / 按仓位加权" in html
-    assert "已卖出盈利单数占比" in html
-    assert "含持仓盈利单数占比" in html
+    assert "已卖出盈利单数" in html
+    assert "含持仓盈利单数" in html
     assert "个股平均持仓天数" in html
     assert "ETF平均持仓天数" in html
     assert "盈亏比" in html
@@ -4761,7 +4974,10 @@ def test_portfolio_pnl_calendar_uses_last_real_trading_day_for_weekend_mark(tmp_
     assert friday["data_through"] == "2026-08-14"
 
     sunday = portfolio_pnl_calendar_payload(db_path, view="daily", anchor="2026-08-16")
+    default_day = portfolio_pnl_calendar_payload(db_path, view="daily")
     assert sunday["selected_period"]["summary"]["holding_count"] == 0
+    assert default_day["anchor_date"] == "2026-08-14"
+    assert default_day["navigation"]["today_anchor"] == "2026-08-14"
     assert sunday["selected_period"]["summary"]["total_contribution_pct"] is None
     assert sunday["details"] == []
 
@@ -4802,12 +5018,18 @@ def test_industry_volume_ranking_compares_daily_and_same_week_progress(tmp_path)
                 amount = volume * 100.0 * close
                 history_rows.append((symbol, trade_date, raw_volume, amount, close))
         conn.executemany("INSERT INTO stock_hist VALUES (?, ?, ?, ?, ?)", history_rows)
+        conn.execute(
+            "INSERT INTO stock_hist VALUES ('600001.SH', '2026-08-12', 50000, 500000, 10)"
+        )
         conn.execute("CREATE TABLE meta (key TEXT, value TEXT)")
         conn.execute("INSERT INTO meta VALUES ('updated_at', '2026-08-11T16:00:00')")
 
     payload = industry_volume_ranking_payload(db_path)
 
     assert payload["data_through"] == "2026-08-11"
+    assert payload["coverage"]["raw_latest_date"] == "2026-08-12"
+    assert payload["coverage"]["raw_latest_stock_count"] == 1
+    assert payload["coverage"]["incomplete_latest_skipped"] is True
     assert payload["coverage"]["enabled_stock_count"] == 4
     assert payload["coverage"]["classified_stock_count"] == 3
     assert payload["coverage"]["unclassified_stock_count"] == 1

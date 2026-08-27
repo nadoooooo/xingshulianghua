@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+
+from src.business_dates import latest_common_market_date
 import yaml
 
-from src.concentrated_fusion import ALGORITHM_KEY as CONCENTRATED_FUSION_ALGORITHM_KEY
-from src.concentrated_fusion import merged_config as concentrated_fusion_config
 from src.portfolio_validation import register_portfolio_trades
 
 
@@ -429,15 +429,36 @@ def _protective_price(item: dict) -> float | None:
     return max(levels) if levels else None
 
 
-def _latest_runs_and_items(conn: sqlite3.Connection, scope: str, algorithm: str) -> tuple[dict, dict]:
+def _latest_runs_and_items(
+    conn: sqlite3.Connection,
+    scope: str,
+    algorithm: str,
+    as_of_date: dt.date | None = None,
+) -> tuple[dict, dict]:
     runs: dict[str, dict] = {}
     items: dict[str, list[dict]] = {}
+    if as_of_date is not None:
+        latest_row = conn.execute("""
+            SELECT MAX(report_date)
+            FROM recommendation_runs
+            WHERE scope = ? AND algorithm_key = ? AND status = 'complete' AND report_date <= ?
+        """, (scope, algorithm, as_of_date.isoformat())).fetchone()
+    else:
+        latest_row = conn.execute("""
+            SELECT MAX(report_date)
+            FROM recommendation_runs
+            WHERE scope = ? AND algorithm_key = ? AND status = 'complete'
+        """, (scope, algorithm)).fetchone()
+    latest_report_date = str((latest_row or [""])[0] or "")
+    if not latest_report_date:
+        return runs, items
     for period in PERIOD_ORDER:
         row = conn.execute("""
             SELECT * FROM recommendation_runs
-            WHERE period = ? AND scope = ? AND algorithm_key = ? AND status = 'complete'
+            WHERE period = ? AND scope = ? AND algorithm_key = ?
+              AND status = 'complete' AND report_date = ?
             ORDER BY created_at DESC, run_id DESC LIMIT 1
-        """, (period, scope, algorithm)).fetchone()
+        """, (period, scope, algorithm, latest_report_date)).fetchone()
         if row is None:
             continue
         run = dict(row)
@@ -785,96 +806,6 @@ def _allocate_candidates(
     return selected, rejected_reasons
 
 
-def _allocate_concentrated_candidates(
-    conn: sqlite3.Connection,
-    root: Path,
-    signals: list[dict],
-    total_cap: float,
-) -> tuple[list[dict], list[str]]:
-    """尊重单吊报告已完成的仓位裁决，但重新验证止损、行业和相关性。"""
-    try:
-        strategy = yaml.safe_load((root / "configs" / "strategy.yaml").read_text(encoding="utf-8")) or {}
-    except Exception:
-        strategy = {}
-    config = concentrated_fusion_config(strategy.get("concentrated_fusion", {}))
-    candidates = [
-        row for row in signals
-        if row.get("arbitration_status") == "候选可执行" and row.get("asset_type") == "stock"
-    ]
-    candidates.sort(key=lambda row: (row.get("consensus_count", 0), row.get("average_score", 0.0)), reverse=True)
-    maximum_holdings = min(2, max(1, int(config.get("maximum_holdings", 2))))
-    returns = {
-        row["symbol"]: _history_returns(conn, root, "stock", row["symbol"])
-        for row in candidates
-    }
-    selected: list[dict] = []
-    rejected: list[str] = []
-    remaining = max(0.0, min(1.0, float(total_cap)))
-    for row in candidates:
-        if len(selected) >= maximum_holdings:
-            break
-        entry = _float(row.get("entry_price"))
-        stop = _float(row.get("stop_loss"))
-        if not entry or not stop or not 0 < stop < entry:
-            row["arbitration_status"] = "风险不可验证"
-            row["arbitration_reason"] += " 单吊不允许没有保护止损的持仓。"
-            rejected.append(f"{row['symbol']}：缺少可验证止损")
-            continue
-        industry = str(row.get("industry") or "未分类")
-        if any(str(item.get("industry") or "未分类") == industry for item in selected):
-            row["arbitration_status"] = "风控剔除"
-            row["arbitration_reason"] += " 已有同行业单吊持仓。"
-            rejected.append(f"{row['symbol']}：与第一只股同行业")
-            continue
-        correlations = [
-            _correlation(returns[row["symbol"]], returns[item["symbol"]])
-            for item in selected
-        ]
-        correlations = [value for value in correlations if value is not None]
-        max_corr = max(correlations, default=None)
-        if selected and (max_corr is None or max_corr > float(config.get("maximum_pair_correlation", 0.70))):
-            row["arbitration_status"] = "风控剔除"
-            row["arbitration_reason"] += " 双股相关性数据不足或超过上限。"
-            rejected.append(f"{row['symbol']}：双股相关性未通过")
-            continue
-        reported = _float(row.get("max_position_pct"), 0.0) or 0.0
-        target = min(max(0.0, reported), remaining)
-        if target < 0.01:
-            rejected.append(f"{row['symbol']}：当前总仓上限不足")
-            continue
-        stop_risk = (entry - stop) / entry
-        selected_row = {
-            **row,
-            "stop_risk_pct": round(stop_risk, 6),
-            "risk_budget_pct": round(target * stop_risk, 6),
-            "target_weight_pct": round(target, 6),
-            "max_correlation": max_corr,
-            "optimizer_expected_return_pct": None,
-            "optimizer_volatility_pct": None,
-            "optimizer_cost_pct": None,
-            "optimizer_utility_score": row.get("average_score"),
-            "correlation_data_available": bool(correlations),
-            "selection_reason": (
-                f"{row.get('arbitration_reason', '')} 按单吊报告的集中仓位 {target:.0%} 执行；"
-                f"止损距离 {stop_risk:.2%}，对总资金的计划损失约 {target * stop_risk:.2%}。"
-            ),
-            "selection_source": (
-                row.get("period_report_sessions", {}).get("daily")
-                or next(iter(row.get("period_report_sessions", {}).values()), "未知来源")
-            ),
-            "recommendation_score": round(max(1.0, min(100.0, float(row.get("average_score", 0.0)))), 2),
-            "recommendation_rating": min(5, max(1, int((float(row.get("average_score", 0.0)) - 50.0) // 10.0) + 1)),
-        }
-        selected.append(selected_row)
-        row["arbitration_status"] = "纳入组合"
-        row["target_weight_pct"] = selected_row["target_weight_pct"]
-        row["max_correlation"] = max_corr
-        remaining -= target
-        if remaining < 0.01:
-            break
-    return selected, rejected
-
-
 def _holding_actions(
     conn: sqlite3.Connection,
     root: Path,
@@ -985,7 +916,11 @@ def build_executable_portfolio(
     algorithm: str,
     as_of_date: dt.date | None = None,
 ) -> dict:
-    as_of = as_of_date or dt.date.today()
+    as_of = as_of_date or latest_common_market_date(
+        db_path,
+        root,
+        fallback=dt.date.today(),
+    )
     cfg = _load_risk_config(root)
     meta = _instrument_meta(root)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1007,7 +942,7 @@ def build_executable_portfolio(
                 "risk_controls": cfg, "decision_id": "", "zero_cap_stock_override": False,
                 "zero_total_cap_stock_override": False, "manual_selection_symbols": [],
             }
-        runs, items_by_period = _latest_runs_and_items(conn, scope, algorithm)
+        runs, items_by_period = _latest_runs_and_items(conn, scope, algorithm, as_of)
         algorithm_label = next((str(run.get("algorithm_label") or "") for run in runs.values()), algorithm)
         signals = _aggregate_signals(
             items_by_period, meta, as_of, int(cfg["portfolio_min_confirming_periods"])
@@ -1042,17 +977,12 @@ def build_executable_portfolio(
         # 只要全部信号裁决已经达到执行门槛，就恢复原有单票、风险预算、行业和相关性约束。
         # 仅当组合总仓位本身也为 0 时，才只处理股票候选并把组合分配上限临时恢复到 100%。
         allocation_cap = 1.0 if zero_total_cap_stock_override else total_cap
-        if algorithm == CONCENTRATED_FUSION_ALGORITHM_KEY:
-            selected, rejected = _allocate_concentrated_candidates(
-                conn, root, signals, allocation_cap,
-            )
-        else:
-            selected, rejected = _allocate_candidates(
-                conn, root, signals, cfg, allocation_cap,
-                zero_cap_stock_override=zero_cap_stock_override,
-                zero_total_cap_stock_only=zero_total_cap_stock_override,
-                manual_symbols=eligible_manual_symbols,
-            )
+        selected, rejected = _allocate_candidates(
+            conn, root, signals, cfg, allocation_cap,
+            zero_cap_stock_override=zero_cap_stock_override,
+            zero_total_cap_stock_only=zero_total_cap_stock_override,
+            manual_symbols=eligible_manual_symbols,
+        )
         holding_actions = _holding_actions(conn, root, holdings, signals, selected, cfg)
         target_total = round(sum(float(row["target_weight_pct"]) for row in selected), 6)
         if selected:

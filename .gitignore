@@ -10,6 +10,9 @@ __pycache__/
 venv/
 env/
 a_share_quant/.venv/
+a_share_quant/lianghua-env/
+a_share_quant/.venv-windows/
+a_share_quant/src/*.egg-info/
 
 # Local/generated quant data and model artifacts
 a_share_quant/data/

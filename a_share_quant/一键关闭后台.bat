@@ -4,7 +4,7 @@ setlocal
 set "PROJECT_DIR=%~dp0"
 cd /d "%PROJECT_DIR%"
 
-set "PYTHON_EXE=%PROJECT_DIR%.venv-windows\Scripts\python.exe"
+set "PYTHON_EXE=%PROJECT_DIR%lianghua-env\Scripts\python.exe"
 if not exist "%PYTHON_EXE%" (
   where py >nul 2>nul
   if not errorlevel 1 (set "PYTHON_EXE=py -3") else (set "PYTHON_EXE=python")

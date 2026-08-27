@@ -31,6 +31,7 @@ def virtualenv_python(root: Path = ROOT, platform: str | None = None) -> Path:
     """Locate the project virtual-environment interpreter on either platform."""
     platform = platform or sys.platform
     windows_candidates = (
+        root / "lianghua-env" / "Scripts" / "python.exe",
         root / ".venv-windows" / "Scripts" / "python.exe",
         root / ".venv" / "Scripts" / "python.exe",
         root / ".venv" / "Scripts" / "python",

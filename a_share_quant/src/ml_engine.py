@@ -21,9 +21,7 @@ import yaml
 joblib = None
 clone = None
 ColumnTransformer = None
-ExtraTreesClassifier = ExtraTreesRegressor = None
 HistGradientBoostingClassifier = HistGradientBoostingRegressor = None
-RandomForestClassifier = RandomForestRegressor = None
 VotingClassifier = VotingRegressor = None
 SimpleImputer = None
 ElasticNet = LogisticRegression = SGDClassifier = SGDRegressor = None
@@ -42,9 +40,8 @@ ML_LIBRARY_ERROR = "" if ML_LIBRARY_AVAILABLE else "未安装 scikit-learn 或 j
 def _ensure_ml_imports() -> None:
     """延迟加载 sklearn，避免只使用规则模型或打开控制台时等待大型科学计算库初始化。"""
     global joblib, clone, ColumnTransformer
-    global ExtraTreesClassifier, ExtraTreesRegressor
     global HistGradientBoostingClassifier, HistGradientBoostingRegressor
-    global RandomForestClassifier, RandomForestRegressor, VotingClassifier, VotingRegressor
+    global VotingClassifier, VotingRegressor
     global SimpleImputer, ElasticNet, LogisticRegression, SGDClassifier, SGDRegressor
     global XGBClassifier, XGBRegressor, LGBMClassifier, LGBMRegressor
     global CatBoostClassifier, CatBoostRegressor
@@ -58,12 +55,8 @@ def _ensure_ml_imports() -> None:
         from sklearn.base import clone as loaded_clone
         from sklearn.compose import ColumnTransformer as loaded_column_transformer
         from sklearn.ensemble import (
-            ExtraTreesClassifier as loaded_extra_trees_classifier,
-            ExtraTreesRegressor as loaded_extra_trees_regressor,
             HistGradientBoostingClassifier as loaded_hist_classifier,
             HistGradientBoostingRegressor as loaded_hist_regressor,
-            RandomForestClassifier as loaded_random_forest_classifier,
-            RandomForestRegressor as loaded_random_forest_regressor,
             VotingClassifier as loaded_voting_classifier,
             VotingRegressor as loaded_voting_regressor,
         )
@@ -91,12 +84,8 @@ def _ensure_ml_imports() -> None:
         joblib = loaded_joblib
         clone = loaded_clone
         ColumnTransformer = loaded_column_transformer
-        ExtraTreesClassifier = loaded_extra_trees_classifier
-        ExtraTreesRegressor = loaded_extra_trees_regressor
         HistGradientBoostingClassifier = loaded_hist_classifier
         HistGradientBoostingRegressor = loaded_hist_regressor
-        RandomForestClassifier = loaded_random_forest_classifier
-        RandomForestRegressor = loaded_random_forest_regressor
         VotingClassifier = loaded_voting_classifier
         VotingRegressor = loaded_voting_regressor
         SimpleImputer = loaded_imputer
@@ -132,8 +121,6 @@ MODEL_VERSION = "3.0"
 PERIOD_HORIZONS = {"daily": 5, "weekly": 20, "monthly": 60}
 PERIOD_LABELS = {"daily": "日报", "weekly": "周报", "monthly": "月报"}
 MODEL_LABELS = {
-    "random_forest": "随机森林",
-    "extra_trees": "极端随机树",
     "gradient_boosting": "直方图梯度提升",
     "xgboost": "XGBoost 正则提升",
 }
@@ -182,7 +169,7 @@ FEATURE_COLUMNS = [
 DEFAULT_ML_CONFIG = {
     "enabled": True,
     "models": DEFAULT_MODEL_KEYS,
-    "retired_models": ["elastic_net", "online_sgd", "lightgbm", "catboost", "robust_hist_gradient_boosting", "voting_ensemble"],
+    "retired_models": ["elastic_net", "online_sgd", "lightgbm", "catboost", "robust_hist_gradient_boosting", "voting_ensemble", "random_forest"],
     "periods": ["weekly"],
     "validation_folds": 2,
     "validation_fraction": 0.15,
@@ -723,48 +710,6 @@ def _model_bundle(model_key: str, seed: int):
                 ("imputer", SimpleImputer(strategy="median")),
                 ("scaler", StandardScaler()),
                 ("model", LogisticRegression(C=0.7, max_iter=1500, class_weight="balanced", random_state=seed)),
-            ]
-        )
-    elif model_key == "random_forest":
-        regressor = Pipeline(
-            [
-                ("imputer", SimpleImputer(strategy="median")),
-                ("model", RandomForestRegressor(
-                    n_estimators=24, max_depth=8, min_samples_leaf=30,
-                    max_features=0.50, max_samples=0.18, bootstrap=True,
-                    n_jobs=cpu_thread_count(), random_state=seed,
-                )),
-            ]
-        )
-        classifier = Pipeline(
-            [
-                ("imputer", SimpleImputer(strategy="median")),
-                ("model", RandomForestClassifier(
-                    n_estimators=24, max_depth=8, min_samples_leaf=30,
-                    max_features=0.50, max_samples=0.18, bootstrap=True,
-                    class_weight="balanced_subsample", n_jobs=cpu_thread_count(), random_state=seed,
-                )),
-            ]
-        )
-    elif model_key == "extra_trees":
-        regressor = Pipeline(
-            [
-                ("imputer", SimpleImputer(strategy="median")),
-                ("model", ExtraTreesRegressor(
-                    n_estimators=30, max_depth=10, min_samples_leaf=25,
-                    max_features=0.55, max_samples=0.20, bootstrap=True,
-                    n_jobs=cpu_thread_count(), random_state=seed,
-                )),
-            ]
-        )
-        classifier = Pipeline(
-            [
-                ("imputer", SimpleImputer(strategy="median")),
-                ("model", ExtraTreesClassifier(
-                    n_estimators=30, max_depth=10, min_samples_leaf=25,
-                    max_features=0.55, max_samples=0.20, bootstrap=True,
-                    class_weight="balanced", n_jobs=cpu_thread_count(), random_state=seed,
-                )),
             ]
         )
     elif model_key == "gradient_boosting":

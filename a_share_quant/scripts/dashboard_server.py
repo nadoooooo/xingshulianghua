@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import signal
 import shutil
 import sqlite3
 import subprocess
@@ -18,6 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
+
+ORIGINAL_SUBPROCESS_RUN = subprocess.run
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -34,6 +37,13 @@ from src.backtest_engine import (
     backtest_analysis_payload,
     backtest_dashboard_payload,
     update_backtest_results,
+)
+from src.email_notifications import (
+    email_config_status,
+    latest_portfolio_refresh,
+    latest_report_entries,
+    save_email_config,
+    send_email_notification,
 )
 from src.cycle_engine import (
     CYCLE_FEATURE_COLUMNS,
@@ -64,13 +74,7 @@ from src.ml_engine import (
     validate_ml_training_config,
 )
 from src.incremental_update import parse_date_value, read_json
-from src.email_notifications import (
-    email_config_status,
-    latest_portfolio_refresh,
-    latest_report_entries,
-    save_email_config,
-    send_email_notification,
-)
+from src.business_dates import latest_common_market_date
 from src.model_governance import evaluate_challenger_promotion, model_governance_payload
 from src.portfolio_engine import (
     build_executable_portfolio,
@@ -106,10 +110,19 @@ DB_PATH = ROOT / "data" / "quant_data.sqlite"
 BACKTEST_LOCK = threading.Lock()
 REPORT_SYNC_LOCK = threading.Lock()
 REPORT_BATCH_LOCK = threading.Lock()
+DATA_REPORT_BACKFILL_LOCK = threading.Lock()
+DATA_REPORT_BACKFILL_STATE_LOCK = threading.Lock()
 POOL_WRITE_LOCK = threading.Lock()
 DATA_UPDATE_LOCK = threading.Lock()
 DATA_UPDATE_STATE_LOCK = threading.Lock()
 TASK_HISTORY_LOCK = threading.Lock()
+# SQLite 允许多读，但同一时刻只能有一个写事务。页面初始化会并发请求多个
+# 接口，而这些接口会做建表、报告同步和任务状态清理，因此需要统一的进程内
+# 写锁，并给跨进程（例如报告脚本）写入留出足够的 busy 等待时间。
+DB_WRITE_LOCK = threading.RLock()
+SQLITE_TIMEOUT_SECONDS = 60
+SQLITE_BUSY_TIMEOUT_MS = 60000
+DATA_UPDATE_TIMEOUT_SECONDS = 3 * 60 * 60
 DATA_UPDATE_STATE = {
     "running": False,
     "command": None,
@@ -121,7 +134,147 @@ DATA_UPDATE_STATE = {
     "last_error": None,
     "waiting_manual": 0,
 }
+DATA_REPORT_BACKFILL_STATE = {
+    "running": False,
+    "phase": "idle",
+    "message": "尚未启动历史数据报告补齐",
+    "percent": 0.0,
+    "started_at": None,
+    "completed_at": None,
+    "task_id": None,
+    "current_date": None,
+    "total_days": 0,
+    "completed_days": 0,
+    "failed_days": 0,
+    "dates": [],
+    "results": [],
+    "error": None,
+}
 DATA_UPDATE_SCHEDULER_STOP = threading.Event()
+TASK_PROCESS_LOCK = threading.RLock()
+TASK_PROCESS_IDS: dict[str, set[int]] = {}
+TASK_PROCESSES: dict[str, dict[int, subprocess.Popen]] = {}
+TASK_CANCEL_EVENTS: dict[str, threading.Event] = {}
+
+
+def _task_cancel_event(task_id: str) -> threading.Event:
+    key = str(task_id or "").strip()
+    with TASK_PROCESS_LOCK:
+        return TASK_CANCEL_EVENTS.setdefault(key, threading.Event())
+
+
+def _register_task_process(task_id: str, pid: int, process: subprocess.Popen | None = None) -> None:
+    if not task_id or not pid:
+        return
+    with TASK_PROCESS_LOCK:
+        TASK_PROCESS_IDS.setdefault(str(task_id), set()).add(int(pid))
+        if process is not None:
+            TASK_PROCESSES.setdefault(str(task_id), {})[int(pid)] = process
+
+
+def _unregister_task_process(task_id: str, pid: int) -> None:
+    with TASK_PROCESS_LOCK:
+        pids = TASK_PROCESS_IDS.get(str(task_id))
+        if pids:
+            pids.discard(int(pid))
+            processes = TASK_PROCESSES.get(str(task_id))
+            if processes:
+                processes.pop(int(pid), None)
+                if not processes:
+                    TASK_PROCESSES.pop(str(task_id), None)
+            if not pids:
+                TASK_PROCESS_IDS.pop(str(task_id), None)
+
+
+def _task_cancelled(task_id: str) -> bool:
+    with TASK_PROCESS_LOCK:
+        event = TASK_CANCEL_EVENTS.get(str(task_id))
+    return bool(event and event.is_set())
+
+
+def _terminate_task_processes(task_id: str, *, mark_cancel: bool = True) -> list[int]:
+    with TASK_PROCESS_LOCK:
+        event = TASK_CANCEL_EVENTS.setdefault(str(task_id), threading.Event())
+        if mark_cancel:
+            event.set()
+        pids = sorted(TASK_PROCESS_IDS.get(str(task_id), set()))
+    terminated: list[int] = []
+    for pid in pids:
+        stopped = False
+        try:
+            if os.name == "nt":
+                result = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, check=False)
+                if result.returncode == 0:
+                    stopped = True
+            else:
+                os.kill(pid, signal.SIGTERM)
+                stopped = True
+        except (OSError, ValueError):
+            pass
+        if not stopped:
+            with TASK_PROCESS_LOCK:
+                process = TASK_PROCESSES.get(str(task_id), {}).get(pid)
+            try:
+                if process is not None:
+                    process.kill()
+                else:
+                    os.kill(pid, signal.SIGTERM)
+                stopped = True
+            except (OSError, ValueError):
+                pass
+        if stopped:
+            terminated.append(pid)
+    return terminated
+
+
+def _set_task_process_pid(task_id: str, pid: int | None, db_path: Path | None = None) -> None:
+    """把当前任务的子进程 PID 镜像到任务历史，便于服务重载后仍可尝试终止。"""
+    if not task_id:
+        return
+    try:
+        with DB_WRITE_LOCK, open_dashboard_db(db_path or DB_PATH) as conn:
+            conn.execute(
+                "UPDATE system_task_runs SET process_id = ?, last_event_at = ? WHERE task_id = ? AND status = 'running'",
+                (int(pid) if pid else None, dt.datetime.now().isoformat(timespec="seconds"), str(task_id)),
+            )
+    except Exception:
+        # PID 镜像失败不应阻塞实际任务；内存登记仍可用于本进程内终止。
+        pass
+
+
+def _run_task_subprocess(task_id: str, command: list[str], *, cwd: str, timeout: int, env: dict, db_path: Path | None = None) -> tuple[int, str]:
+    """运行可被任务历史按钮终止的子进程。"""
+    if _task_cancelled(task_id):
+        return 130, "任务已被用户终止"
+    process = subprocess.Popen(
+        command, cwd=cwd, text=True, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, env=env,
+        creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0),
+    )
+    _register_task_process(task_id, process.pid, process)
+    _set_task_process_pid(task_id, process.pid, db_path)
+    try:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            _terminate_task_processes(task_id, mark_cancel=False)
+            output, _ = process.communicate(timeout=10)
+            return 124, f"{str(output or exc.stdout or '')[-12000:]}\n任务运行超过{timeout}秒，已终止。"
+        if _task_cancelled(task_id):
+            return 130, f"{str(output or '')[-12000:]}\n任务已被用户终止。"
+        return int(process.returncode or 0), str(output or "")[-12000:]
+    finally:
+        _unregister_task_process(task_id, process.pid)
+        _set_task_process_pid(task_id, None, db_path)
+
+
+def open_dashboard_db(db_path: Path | None = None, *, timeout: float = SQLITE_TIMEOUT_SECONDS):
+    """打开仪表盘 SQLite 连接并统一配置忙等待。"""
+    selected_db = db_path or DB_PATH
+    selected_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(selected_db, timeout=timeout)
+    conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+    return conn
 HISTORICAL_EXPERIMENT_RUN_LOCK = threading.Lock()
 HISTORICAL_EXPERIMENT_STATE_LOCK = threading.Lock()
 HISTORICAL_EXPERIMENT_STATE = {
@@ -223,6 +376,7 @@ COMMAND_LABELS = {
     "run_weekly": "生成周报",
     "run_monthly": "生成月报",
     "run_all_reports": "一键生成所有报告",
+    "backfill_data_reports": "一键补齐数据报告",
     "test_vnpy": "测试 vn.py 部署",
     "test_gateway": "测试网关安装",
 }
@@ -322,7 +476,7 @@ RECOMMENDATION_VOLUME_COLUMNS = {
     "cycle_confidence": "REAL",
     "cycle_explanation": "TEXT",
 }
-MARKDOWN_IGNORE_PARTS = {".git", ".venv", ".pytest_cache", "__pycache__"}
+MARKDOWN_IGNORE_PARTS = {".git", ".venv", ".venv-windows", "lianghua-env", ".pytest_cache", "__pycache__"}
 CONFIG_PATHS = {
     "data": ROOT / "configs" / "data.yaml",
     "strategy": ROOT / "configs" / "strategy.yaml",
@@ -453,6 +607,8 @@ def validate_config_values(parsed: dict[str, dict]) -> None:
         number(data_cfg["history_request_retries"], "data.history_request_retries", minimum=1, maximum=10)
     if "history_retry_delay_seconds" in data_cfg:
         number(data_cfg["history_retry_delay_seconds"], "data.history_retry_delay_seconds", minimum=0, maximum=30)
+    if "data_update_timeout_hours" in data_cfg:
+        number(data_cfg["data_update_timeout_hours"], "data.data_update_timeout_hours", minimum=0.25, maximum=12)
     for cooldown_key in [
         "history_retry_cooldown_minutes",
         "aux_retry_cooldown_minutes",
@@ -552,7 +708,7 @@ def validate_config_values(parsed: dict[str, dict]) -> None:
     if not isinstance(ml_cfg, dict):
         errors.append("strategy.machine_learning必须是键值对")
         ml_cfg = {}
-    supported_ml_models = {"random_forest", "extra_trees", "gradient_boosting", "xgboost"}
+    supported_ml_models = {"gradient_boosting", "xgboost"}
     configured_models = ml_cfg.get("models", list(supported_ml_models))
     if not isinstance(configured_models, list) or not configured_models:
         errors.append("strategy.machine_learning.models至少需要一个模型")
@@ -2141,51 +2297,6 @@ def _algorithm_guide_multi_timeframe(period: str, strategy_cfg: dict, risk_cfg: 
 """
 
 
-def _algorithm_guide_extra_trees(period: str, strategy_cfg: dict, profile: dict) -> str:
-    ml_cfg = strategy_cfg.get("machine_learning") or {}
-    period_enabled = period in {str(value) for value in ml_cfg.get("periods", [])}
-    availability_note = (
-        "当前训练配置包含本周期，人工训练且模型通过质量门槛后可输出推荐。"
-        if period_enabled else
-        "当前训练配置不包含本周期；由于本算法要求必须有模型输出，本周期不会产生推荐，除非人工把该周期加入训练配置并完成验证。"
-    )
-    return f"""## 完整分析流程
-
-1. 基础候选：先运行与综合平衡相同的{REPORT_PERIOD_LABELS[period]}规则引擎，生成趋势/轮动候选、规则推荐价、规则止损和规则目标价。
-2. 特征：为每个候选计算 {len(FEATURE_COLUMNS)} 个日线、均线、动量、波动、回撤、量价、换手和资产类型特征；至少半数特征有效才进入预测。
-3. 人工训练：极端随机树只在人工点击训练/更新或人工生成报告时使用，`automatic_report_update=false`，不会随定时数据任务自动更新本算法报告。
-4. 时序验证：训练日期严格早于验证日期；收益排序需Rank IC达到 {ml_cfg.get('promotion_min_rank_ic', 0.02)}，方向分类需AUC达到 {ml_cfg.get('promotion_min_auc', 0.515)} 且准确率达到 {ml_cfg.get('promotion_min_directional_accuracy', 0.51)}。
-5. 模型门禁：模型质量至少 {profile.get('ml_min_quality', 0.30):.0%}，上涨概率至少 {profile.get('ml_min_probability', 0.50):.0%}，预期净收益不低于 {profile.get('ml_min_expected_return_pct', -0.25)} 个百分点；不确定性过高或Meta-label拒绝时不推荐。
-6. 点位融合：规则目标价与模型目标价按基础权重 {profile.get('ml_blend_weight', 0.75):.0%} 再乘置信度融合；模型止损只能高于规则止损，不能放宽；仓位只按置信度缩减。
-7. 评分：最终分=基础分×资产/策略权重-风险扣分+盈亏比加分+模型调整+市场状态调整。模型调整系数为 {profile.get('ml_score_weight', 2.0)}。
-8. 报告输出：只保留最终分不低于 {profile.get('min_algorithm_score', 25)}、止损风险不高于 {profile.get('max_stop_risk_pct', 0.18):.0%}、盈亏比不低于 {profile.get('min_reward_risk', 0.6)} 的候选。
-
-> 当前周期状态：{availability_note}
-
-## 因子、权重与帮助大小（{len(FEATURE_COLUMNS)}个）
-
-极端随机树通过大量随机切分学习非线性关系，各因子没有固定手工权重；“帮助大小”由当前训练版本的特征重要性、样本覆盖和市场状态共同决定。算法级可控影响是：点位融合上限 {profile.get('ml_blend_weight', 0.75):.0%}、评分影响系数 {profile.get('ml_score_weight', 2.0)}、仓位只能缩减不能放大。
-
-{_algorithm_guide_ml_factor_table(FEATURE_COLUMNS)}
-
-## 训练与晋级参数
-
-{_algorithm_guide_table(["参数", "当前值", "作用"], [[key, ml_cfg.get(key), "机器学习训练、验证或晋级约束"] for key in [
-    "periods", "validation_folds", "validation_fraction", "max_training_rows",
-    "max_validation_rows", "min_training_rows", "min_outcome_samples", "random_seed",
-    "promotion_min_rank_ic", "promotion_min_auc", "promotion_min_directional_accuracy",
-    "promotion_min_long_short_spread_pct", "promotion_max_mae_ratio",
-    "promotion_min_top_quantile_return_pct", "promotion_min_quality_improvement",
-] if key in ml_cfg])}
-
-## 止盈、止损与仓位
-
-- 止盈：保留规则引擎的周期退出条件，同时将模型预期收益和预期上行空间折算成目标价；日报/周报/月报目标涨幅分别受12%至18%/25%至35%/40%至60%的ETF/个股上限约束。
-- 止损：从规则均线/ATR止损出发，结合模型预期回撤和不确定性；模型只能收紧止损，最终风险不得超过 {profile.get('max_stop_risk_pct', 0.18):.0%}。
-- 仓位：基础仓位乘20%至100%的模型置信乘数；ETF评分再乘 {float((profile.get('asset_weights') or {}).get('etf', 1.05)):.2f}，但仍受组合单票、行业、相关性和总仓位硬限制。
-"""
-
-
 def default_algorithm_guide(item: dict, period: str, root: Path | None = None) -> str:
     if period not in REPORT_PERIODS:
         raise ValueError("报告周期只支持 daily、weekly、monthly")
@@ -2219,8 +2330,6 @@ def default_algorithm_guide(item: dict, period: str, root: Path | None = None) -
         body = _algorithm_guide_cycle(period, strategy_cfg, profile)
     elif algorithm == "multi_timeframe_rotation":
         body = _algorithm_guide_multi_timeframe(period, strategy_cfg, risk_cfg)
-    elif algorithm == "ml_extra_trees":
-        body = _algorithm_guide_extra_trees(period, strategy_cfg, profile)
     else:
         body = f"""## 完整分析流程
 
@@ -2377,6 +2486,7 @@ def generate_all_reports(
     detail_prefix: str = "",
     scopes: tuple[str, ...] = BATCH_REPORT_SCOPES,
     periods: tuple[str, ...] = REPORT_PERIODS,
+    report_date: dt.date | None = None,
 ) -> dict:
     history_task_id = str(task_id or "").strip() or f"reports-all-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
     selected_periods = tuple(
@@ -2446,7 +2556,7 @@ def generate_all_reports(
             ),
             "current_step": "准备算法、周期和市场范围",
         })
-        app = QuantApp()
+        app = QuantApp(report_date=report_date) if report_date is not None else QuantApp()
         preparation = None
         preparation_seconds = 0.0
         prepare_batch = getattr(app, "prepare_report_batch", None)
@@ -2485,6 +2595,8 @@ def generate_all_reports(
             max_attempts = max(1, min(5, configured_retries + 1))
             retry_delay = max(0.0, min(30.0, retry_delay))
             for index, job in group:
+                if _task_cancelled(history_task_id):
+                    raise InterruptedError("任务已被用户终止")
                 step = (
                     f"{index}/{total} {job['algorithm_label']} · {job['period_label']} · "
                     f"{job['scope_label']}"
@@ -2502,6 +2614,8 @@ def generate_all_reports(
                 attempts = 0
                 for attempt in range(1, max_attempts + 1):
                     attempts = attempt
+                    if _task_cancelled(history_task_id):
+                        raise InterruptedError("任务已被用户终止")
                     try:
                         path = app.run(job["period"], scope=job["scope"], algorithm=job["algorithm"])
                         last_error = ""
@@ -2518,6 +2632,8 @@ def generate_all_reports(
                                 "error": last_error,
                             })
                             if retry_delay:
+                                if _task_cancelled(history_task_id):
+                                    raise InterruptedError("任务已被用户终止")
                                 time.sleep(retry_delay)
                 try:
                     if last_error:
@@ -2547,6 +2663,8 @@ def generate_all_reports(
         with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="report-generate") as executor:
             futures = [executor.submit(run_algorithm_jobs, group) for group in grouped_jobs.values()]
             for future in as_completed(futures):
+                if _task_cancelled(history_task_id):
+                    raise InterruptedError("任务已被用户终止")
                 completed_results.extend(future.result())
         for _index, item, succeeded in sorted(completed_results, key=lambda row: row[0]):
             (generated if succeeded else failures).append(item)
@@ -2628,6 +2746,9 @@ def generate_all_reports(
             "skipped_items": skipped,
             "preparation": preparation,
             "periods": list(selected_periods),
+            "report_date": (
+                getattr(app, "today", None) or report_date or dt.date.today()
+            ).isoformat(),
             "timing": {
                 "workers": worker_count,
                 "preparation_seconds": preparation_seconds,
@@ -3145,7 +3266,7 @@ def _insert_report_sync_items(conn: sqlite3.Connection, run_id: str, items: list
 
 
 def sync_report_files(db_path: Path | None = None, root: Path | None = None) -> dict:
-    with REPORT_SYNC_LOCK:
+    with DB_WRITE_LOCK, REPORT_SYNC_LOCK:
         return _sync_report_files(db_path, root)
 
 
@@ -3157,7 +3278,7 @@ def _sync_report_files(db_path: Path | None = None, root: Path | None = None) ->
     if not selected_db.exists() or not candidates:
         return {"ok": True, "scanned": len(candidates), "synced": 0, "skipped": len(candidates)}
     synced = skipped = 0
-    with sqlite3.connect(selected_db) as conn:
+    with open_dashboard_db(selected_db) as conn:
         conn.row_factory = sqlite3.Row
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         if not {"recommendation_runs", "recommendation_items"}.issubset(tables):
@@ -4272,6 +4393,8 @@ def start_historical_experiment(raw_config: dict | None, task_id: str = "") -> d
     def worker() -> None:
         try:
             def progress(values: dict) -> None:
+                if _task_cancelled(history_task_id):
+                    raise InterruptedError("任务已被用户终止")
                 _update_historical_experiment_state(values)
                 message = str((values or {}).get("message") or "").strip()
                 if message:
@@ -4295,6 +4418,11 @@ def start_historical_experiment(raw_config: dict | None, task_id: str = "") -> d
             record_task_event({
                 "action": "complete", "task_id": history_task_id, "label": "历史随机截点盲测",
                 "category": "training", "detail": f"完成并保存 {result.get('trade_count', 0)} 条推荐结果",
+            })
+        except InterruptedError:
+            _update_historical_experiment_state({
+                "running": False, "phase": "terminated", "message": "历史随机截点盲测已由用户终止",
+                "completed_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"), "error": None,
             })
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
@@ -4389,6 +4517,8 @@ def _execute_ml_training(
     progress_hook=None,
 ) -> dict:
     def progress(values: dict) -> None:
+        if _task_cancelled(history_task_id):
+            raise InterruptedError("任务已被用户终止")
         clean = dict(values or {})
         result = clean.get("result")
         if isinstance(result, dict):
@@ -4426,6 +4556,13 @@ def _execute_ml_training(
             "category": "training", "detail": "多模型训练、时序验证和冠军模型注册已完成",
         }, db_path)
         return {"ok": True, "result": result, "completed_at": completed_at}
+    except InterruptedError:
+        completed_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+        _update_ml_training_state({
+            "running": False, "phase": "terminated", "message": "机器学习训练已由用户终止",
+            "percent": 100.0, "completed_at": completed_at, "error": None,
+        })
+        return {"ok": False, "terminated": True, "completed_at": completed_at}
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         completed_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -4540,6 +4677,8 @@ def _execute_cycle_training(
     progress_hook=None,
 ) -> dict:
     def progress(values: dict) -> None:
+        if _task_cancelled(history_task_id):
+            raise InterruptedError("任务已被用户终止")
         clean = dict(values or {})
         result = clean.get("result")
         if isinstance(result, dict):
@@ -4577,6 +4716,13 @@ def _execute_cycle_training(
             "category": "training", "detail": "周期顶底训练、时序验证、模型筛选和本地报告已完成",
         }, db_path)
         return {"ok": True, "result": result, "completed_at": completed_at}
+    except InterruptedError:
+        completed_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+        _update_cycle_training_state({
+            "running": False, "phase": "terminated", "message": "周期顶底训练已由用户终止",
+            "percent": 100.0, "completed_at": completed_at, "error": None,
+        })
+        return {"ok": False, "terminated": True, "completed_at": completed_at}
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         completed_at = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -4671,6 +4817,11 @@ def _data_update_config(root: Path | None = None) -> dict:
     except Exception:
         timezone_name = "Asia/Shanghai"
         timezone = ZoneInfo(timezone_name)
+    try:
+        timeout_hours = float(data_cfg.get("data_update_timeout_hours", 1.5))
+    except (TypeError, ValueError):
+        timeout_hours = 1.5
+    timeout_hours = max(0.25, min(timeout_hours, 12.0))
     retry_cooldowns = []
     for key in (
         "history_retry_cooldown_minutes",
@@ -4701,6 +4852,7 @@ def _data_update_config(root: Path | None = None) -> dict:
         "catchup_lookback_days": max(7, int(raw.get("catchup_lookback_days", 60) or 60)),
         "timezone": timezone,
         "timezone_name": timezone_name,
+        "timeout_seconds": int(timeout_hours * 3600),
         # 整批失败后等到底层最长冷却结束再补跑，避免冷却期内空转失败。
         "failed_retry_minutes": max(retry_cooldowns, default=30),
     }
@@ -4722,8 +4874,7 @@ def task_stale_hours(category: str) -> int:
 
 def ensure_task_history_schema(db_path: Path | None = None) -> None:
     selected_db = db_path or DB_PATH
-    selected_db.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(selected_db, timeout=30) as conn:
+    with DB_WRITE_LOCK, open_dashboard_db(selected_db) as conn:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS system_task_runs (
                 task_id TEXT PRIMARY KEY,
@@ -4739,7 +4890,8 @@ def ensure_task_history_schema(db_path: Path | None = None) -> None:
                 current_step TEXT,
                 failure_step TEXT,
                 error TEXT,
-                last_event_at TEXT
+                last_event_at TEXT,
+                process_id INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_system_task_runs_recent
                 ON system_task_runs(started_at DESC, task_id DESC);
@@ -4749,6 +4901,8 @@ def ensure_task_history_schema(db_path: Path | None = None) -> None:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(system_task_runs)").fetchall()}
         if "last_event_at" not in columns:
             conn.execute("ALTER TABLE system_task_runs ADD COLUMN last_event_at TEXT")
+        if "process_id" not in columns:
+            conn.execute("ALTER TABLE system_task_runs ADD COLUMN process_id INTEGER")
         conn.execute("UPDATE system_task_runs SET last_event_at = COALESCE(NULLIF(last_event_at, ''), started_at)")
 
 
@@ -4773,11 +4927,21 @@ def record_task_event(payload: dict | None, db_path: Path | None = None) -> dict
     now_text = now.isoformat(timespec="seconds")
     selected_db = db_path or DB_PATH
     ensure_task_history_schema(selected_db)
-    with TASK_HISTORY_LOCK, sqlite3.connect(selected_db, timeout=30) as conn:
+    if action == "begin":
+        with TASK_PROCESS_LOCK:
+            TASK_CANCEL_EVENTS.setdefault(task_id, threading.Event()).clear()
+            TASK_PROCESS_IDS.pop(task_id, None)
+            TASK_PROCESSES.pop(task_id, None)
+    with DB_WRITE_LOCK, TASK_HISTORY_LOCK, open_dashboard_db(selected_db) as conn:
         conn.row_factory = sqlite3.Row
         existing = conn.execute(
             "SELECT * FROM system_task_runs WHERE task_id = ?", (task_id,)
         ).fetchone()
+        if action != "begin" and (
+            (existing is not None and str(existing["status"] or "") == "terminated")
+            or _task_cancelled(task_id)
+        ):
+            return {"ok": True, "task_id": task_id, "status": "terminated", "ignored": True}
         if action == "begin":
             started_at = _task_text(values.get("started_at"), 40) or now_text
             conn.execute("""
@@ -4790,6 +4954,11 @@ def record_task_event(payload: dict | None, db_path: Path | None = None) -> dict
                     category=excluded.category,
                     source=excluded.source,
                     status='running',
+                    completed_at=NULL,
+                    duration_ms=NULL,
+                    failure_step=NULL,
+                    error=NULL,
+                    process_id=NULL,
                     detail=CASE WHEN excluded.detail != '' THEN excluded.detail ELSE system_task_runs.detail END,
                     current_step=CASE WHEN excluded.current_step != '' THEN excluded.current_step ELSE system_task_runs.current_step END,
                     last_event_at=excluded.last_event_at
@@ -4854,6 +5023,57 @@ def record_task_event(payload: dict | None, db_path: Path | None = None) -> dict
     return {"ok": True, "task_id": task_id, "status": "running" if action in {"begin", "step"} else action}
 
 
+def terminate_task(task_id: str, db_path: Path | None = None) -> dict:
+    """强制终止任务进程树，并将任务历史标记为已终止。"""
+    safe_id = _task_text(task_id, 160)
+    if not safe_id:
+        return {"ok": False, "status": 400, "error": "缺少任务编号"}
+    selected_db = db_path or DB_PATH
+    ensure_task_history_schema(selected_db)
+    with DB_WRITE_LOCK, TASK_HISTORY_LOCK, open_dashboard_db(selected_db) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT task_id, status, started_at, current_step, process_id FROM system_task_runs WHERE task_id = ?",
+            (safe_id,),
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "status": 404, "error": "任务不存在"}
+        if str(row["status"] or "") != "running":
+            return {"ok": False, "status": 409, "error": f"任务当前状态为 {row['status']}，无需终止"}
+        escaped_id = safe_id.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        related_rows = conn.execute("""
+            SELECT task_id, process_id
+            FROM system_task_runs
+            WHERE status = 'running' AND (task_id = ? OR task_id LIKE ? ESCAPE '!')
+        """, (safe_id, f"{escaped_id}:%")).fetchall()
+        started_at = row["started_at"]
+    related_ids = [str(item["task_id"]) for item in related_rows] or [safe_id]
+    terminated: list[int] = []
+    for related in related_rows:
+        persisted_pid = int(related["process_id"] or 0)
+        if persisted_pid:
+            _register_task_process(str(related["task_id"]), persisted_pid)
+    for related_id in related_ids:
+        terminated.extend(_terminate_task_processes(related_id))
+    now_text = dt.datetime.now().isoformat(timespec="seconds")
+    started = pd.to_datetime(started_at, errors="coerce")
+    duration_ms = max(0, int((pd.Timestamp.now() - started).total_seconds() * 1000)) if not pd.isna(started) else 0
+    message = "用户手动终止任务" + (f"；已结束进程 {','.join(map(str, terminated))}" if terminated else "；已提交停止请求")
+    placeholders = ",".join("?" for _ in related_ids)
+    with DB_WRITE_LOCK, TASK_HISTORY_LOCK, open_dashboard_db(selected_db) as conn:
+        conn.execute("""
+            UPDATE system_task_runs
+            SET status='terminated', completed_at=?, duration_ms=?,
+                failure_step=COALESCE(NULLIF(current_step, ''), '任务执行中'),
+                error=?, detail=?, last_event_at=?, process_id=NULL
+            WHERE task_id IN ({placeholders}) AND status = 'running'
+        """.format(placeholders=placeholders), (now_text, duration_ms, message, message, now_text, *related_ids))
+    return {
+        "ok": True, "task_id": safe_id, "status": "terminated",
+        "terminated_pids": sorted(set(terminated)), "terminated_tasks": related_ids, "message": message,
+    }
+
+
 def task_history_payload(
     limit: int | None = None,
     db_path: Path | None = None,
@@ -4866,7 +5086,7 @@ def task_history_payload(
     selected_page = max(1, int(page or 1))
     offset = (selected_page - 1) * selected_page_size
     now_text = dt.datetime.now().isoformat(timespec="seconds")
-    with TASK_HISTORY_LOCK, sqlite3.connect(selected_db, timeout=30) as conn:
+    with DB_WRITE_LOCK, TASK_HISTORY_LOCK, open_dashboard_db(selected_db) as conn:
         conn.row_factory = sqlite3.Row
         for category, hours in TASK_STALE_HOURS.items():
             stale_before = (dt.datetime.now() - dt.timedelta(hours=hours)).isoformat(timespec="seconds")
@@ -4896,7 +5116,7 @@ def task_history_payload(
         total = int(conn.execute("SELECT COUNT(*) FROM system_task_runs").fetchone()[0])
         rows = [dict(row) for row in conn.execute("""
             SELECT task_id, label, category, source, status, requested_at, started_at,
-                   completed_at, duration_ms, detail, current_step, failure_step, error, last_event_at
+                   completed_at, duration_ms, detail, current_step, failure_step, error, last_event_at, process_id
             FROM system_task_runs
             ORDER BY started_at DESC, task_id DESC
             LIMIT ? OFFSET ?
@@ -4926,7 +5146,7 @@ def delete_task_history(
     selected_db = db_path or DB_PATH
     ensure_task_history_schema(selected_db)
     if delete_all:
-        with TASK_HISTORY_LOCK, sqlite3.connect(selected_db, timeout=30) as conn:
+        with DB_WRITE_LOCK, TASK_HISTORY_LOCK, open_dashboard_db(selected_db) as conn:
             cursor = conn.execute("DELETE FROM system_task_runs")
             deleted = int(cursor.rowcount or 0)
         return {
@@ -4943,7 +5163,7 @@ def delete_task_history(
     if not safe_ids:
         return {"ok": False, "status": 400, "error": "请选择要删除的任务历史"}
     placeholders = ",".join("?" for _ in safe_ids)
-    with TASK_HISTORY_LOCK, sqlite3.connect(selected_db, timeout=30) as conn:
+    with DB_WRITE_LOCK, TASK_HISTORY_LOCK, open_dashboard_db(selected_db) as conn:
         conn.row_factory = sqlite3.Row
         rows = [dict(row) for row in conn.execute(
             f"SELECT task_id, status FROM system_task_runs WHERE task_id IN ({placeholders})",
@@ -5164,7 +5384,7 @@ def _execute_scheduled_update_batches(
     selected_root: Path,
     selected_db: Path,
 ) -> None:
-    """按日期顺序串行补跑，最后一批才生成当前报告和邮件。"""
+    """按日期顺序串行补跑，最后一批才生成当前报告。"""
     for batch in batches:
         execute_data_update(
             command=batch.get("command", "update_all_data"),
@@ -5287,6 +5507,11 @@ def refresh_portfolio_validation_after_reports(
     validation_update = None
     validation_error = ""
     started = dt.datetime.now()
+    business_date = latest_common_market_date(
+        selected_db,
+        selected_root,
+        fallback=dt.date.today(),
+    )
     record_task_event({
         "action": "begin",
         "task_id": history_task_id,
@@ -5306,7 +5531,20 @@ def refresh_portfolio_validation_after_reports(
             "current_step": f"{index}/{len(algorithm_keys)} 重新裁决 {label}",
         }, selected_db)
         try:
-            decision = build_executable_portfolio(selected_root, selected_db, scope, algorithm)
+            try:
+                decision = build_executable_portfolio(
+                    selected_root,
+                    selected_db,
+                    scope,
+                    algorithm,
+                    as_of_date=business_date,
+                )
+            except TypeError as exc:
+                # 保持与外部调用方/旧版测试替换函数的兼容；正式实现始终
+                # 走显式业务日期，避免凌晨跨日把组合写成自然日当天。
+                if "as_of_date" not in str(exc):
+                    raise
+                decision = build_executable_portfolio(selected_root, selected_db, scope, algorithm)
             decisions.append({
                 "algorithm": algorithm,
                 "algorithm_label": decision.get("algorithm_label") or label,
@@ -5377,6 +5615,320 @@ def refresh_portfolio_validation_after_reports(
         "validation_error": validation_error,
         "output": output,
     }
+
+
+def data_report_backfill_status_payload() -> dict:
+    with DATA_REPORT_BACKFILL_STATE_LOCK:
+        return json.loads(json.dumps(DATA_REPORT_BACKFILL_STATE, ensure_ascii=False, default=str))
+
+
+def data_report_backfill_preview_payload(
+    root: Path | None = None,
+    db_path: Path | None = None,
+    today: dt.date | None = None,
+) -> dict:
+    """返回历史交易日缺口，供页面日历选择具体补齐日期。"""
+    selected_root = Path(root or ROOT)
+    selected_db = Path(db_path or DB_PATH)
+    current_day = today or dt.date.today()
+    missing = missing_data_report_dates(selected_root, selected_db, current_day)
+    calendar_path = selected_root / "data" / "cache" / "calendar" / "trade_dates.csv"
+    calendar = pd.read_csv(calendar_path) if calendar_path.exists() else pd.DataFrame()
+    date_column = next((column for column in ("trade_date", "日期", "date") if column in calendar.columns), None)
+    floor = current_day - dt.timedelta(days=max(1, min(365, int((_data_update_config(selected_root).get("scheduled_incremental_update") or {}).get("catchup_lookback_days", 60)))))
+    dates = sorted({parsed for raw in (calendar[date_column].tolist() if date_column else []) if (parsed := parse_date_value(raw)) is not None and floor <= parsed < current_day})
+    missing_set = set(missing)
+    return {
+        "ok": True,
+        "today": current_day.isoformat(),
+        "dates": [{"date": day.isoformat(), "missing": day in missing_set} for day in dates],
+        "missing_dates": [day.isoformat() for day in missing],
+        "message": f"发现 {len(missing)} 个交易日存在数据、报告或邮件缺口。",
+    }
+
+
+def _set_data_report_backfill_state(**values) -> None:
+    with DATA_REPORT_BACKFILL_STATE_LOCK:
+        DATA_REPORT_BACKFILL_STATE.update(values)
+
+
+def missing_data_report_dates(
+    root: Path | None = None,
+    db_path: Path | None = None,
+    today: dt.date | None = None,
+) -> list[dt.date]:
+    """返回回看范围内报告组合不完整的历史交易日，不包含今天。"""
+    selected_root = Path(root or ROOT)
+    selected_db = Path(db_path or DB_PATH)
+    current_day = today or dt.date.today()
+    config = _data_update_config(selected_root)
+    scheduled = config.get("scheduled_incremental_update") or config.get("scheduled_full_update") or {}
+    lookback_days = max(1, min(365, int(scheduled.get("catchup_lookback_days", 60))))
+    calendar_path = selected_root / "data" / "cache" / "calendar" / "trade_dates.csv"
+    calendar = pd.read_csv(calendar_path) if calendar_path.exists() else pd.DataFrame()
+    date_column = next(
+        (column for column in ("trade_date", "日期", "date") if column in calendar.columns),
+        None,
+    )
+    trade_dates = sorted({
+        parsed
+        for raw in (calendar[date_column].tolist() if date_column else [])
+        if (parsed := parse_date_value(raw)) is not None and parsed < current_day
+    })
+    if not trade_dates:
+        return []
+    floor = current_day - dt.timedelta(days=lookback_days)
+    jobs, _skipped = all_report_jobs(selected_root, source="web")
+    expected = {(str(job["algorithm"]), str(job["period"]), str(job["scope"])) for job in jobs}
+    if not expected:
+        return []
+
+    completed: dict[dt.date, set[tuple[str, str, str]]] = {}
+    emailed_dates: set[dt.date] = set()
+    known_dates: list[dt.date] = []
+    if selected_db.exists():
+        with sqlite3.connect(selected_db, timeout=60) as conn:
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "recommendation_runs" in tables:
+                rows = conn.execute("""
+                    SELECT report_date, algorithm_key, period, scope, report_path
+                    FROM recommendation_runs
+                    WHERE status = 'complete' AND report_date < ? AND report_date >= ?
+                """, (current_day.isoformat(), floor.isoformat())).fetchall()
+                for report_date_text, algorithm, period, scope, report_path in rows:
+                    report_date = parse_date_value(report_date_text)
+                    if report_date is None:
+                        continue
+                    known_dates.append(report_date)
+                    report_file = (selected_root / str(report_path or "")).resolve()
+                    try:
+                        report_file.relative_to(selected_root.resolve())
+                    except ValueError:
+                        continue
+                    if report_file.exists():
+                        completed.setdefault(report_date, set()).add(
+                            (str(algorithm), str(period), str(scope))
+                        )
+            if "email_delivery_log" in tables:
+                rows = conn.execute("""
+                    SELECT delivery_key
+                    FROM email_delivery_log
+                    WHERE status = 'sent' AND delivery_key LIKE '%@backfill:%'
+                """).fetchall()
+                for (delivery_key,) in rows:
+                    date_text = str(delivery_key or "").split("@", 1)[0].strip()
+                    report_date = parse_date_value(date_text)
+                    if report_date is not None:
+                        emailed_dates.add(report_date)
+    scan_floor = max(floor, min(known_dates) if known_dates else current_day - dt.timedelta(days=1))
+    return [
+        day for day in trade_dates
+        if day >= scan_floor and (
+            not expected.issubset(completed.get(day, set()))
+            or day not in emailed_dates
+        )
+    ]
+
+
+def _run_data_report_backfill(task_id: str, selected_dates: list[str] | None = None) -> None:
+    started = dt.datetime.now()
+    missing_dates = missing_data_report_dates()
+    allowed = {day.isoformat() for day in missing_dates}
+    dates = [day for day in missing_dates if not selected_dates or day.isoformat() in set(selected_dates)]
+    total = len(dates)
+    _set_data_report_backfill_state(
+        running=True,
+        phase="running",
+        message=(f"发现 {total} 个缺失交易日，开始逐日补齐" if total else "没有需要补齐的历史交易日"),
+        percent=0.0 if total else 100.0,
+        started_at=started.isoformat(timespec="seconds"),
+        completed_at=None,
+        task_id=task_id,
+        current_date=None,
+        total_days=total,
+        completed_days=0,
+        failed_days=0,
+        dates=[day.isoformat() for day in dates],
+        results=[],
+        error=None,
+    )
+    record_task_event({
+        "action": "begin",
+        "task_id": task_id,
+        "label": COMMAND_LABELS["backfill_data_reports"],
+        "category": "data",
+        "source": "web",
+        "detail": f"按交易日逐日补齐，共 {total} 天；每一天独立补数据、生成当天报告并补发邮件。",
+        "current_step": "扫描缺失交易日",
+    })
+    results: list[dict] = []
+    failed_days = 0
+    try:
+        for index, report_date in enumerate(dates, start=1):
+            if _task_cancelled(task_id):
+                raise InterruptedError("任务已被用户终止")
+            date_text = report_date.isoformat()
+            _set_data_report_backfill_state(
+                current_date=date_text,
+                message=f"{index}/{total} 正在补齐 {date_text} 的数据",
+                percent=round((index - 1) / max(1, total) * 100, 1),
+            )
+            record_task_event({
+                "action": "step",
+                "task_id": task_id,
+                "label": COMMAND_LABELS["backfill_data_reports"],
+                "category": "data",
+                "current_step": f"{index}/{total} 补齐 {date_text} 数据",
+            })
+            day_result = {"date": date_text, "data": None, "reports": None, "email": None, "ok": False}
+            try:
+                with DATA_UPDATE_LOCK:
+                    update_timeout = int(_data_update_config(ROOT).get(
+                        "timeout_seconds", DATA_UPDATE_TIMEOUT_SECONDS
+                    ))
+                    return_code, update_output = _run_task_subprocess(
+                        task_id,
+                        [*COMMANDS["update_all_data"], "--target-date", date_text],
+                        cwd=str(ROOT),
+                        timeout=update_timeout,
+                        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                    )
+                    day_result["data"] = {
+                        "ok": return_code == 0,
+                        "return_code": return_code,
+                        "output": update_output[-6000:],
+                    }
+                    if return_code == 130 or _task_cancelled(task_id):
+                        raise InterruptedError("任务已被用户终止")
+                    if return_code != 0:
+                        raise RuntimeError(day_result["data"]["output"] or f"数据补齐返回码 {return_code}")
+                    _set_data_report_backfill_state(message=f"{index}/{total} 正在生成 {date_text} 的独立报告")
+                    reports = generate_all_reports(
+                        task_id=f"{task_id}:{date_text}:reports",
+                        source="backfill",
+                        detail_prefix=f"历史日期 {date_text} 独立补跑",
+                        report_date=report_date,
+                    )
+                    if _task_cancelled(task_id):
+                        raise InterruptedError("任务已被用户终止")
+                    day_result["reports"] = reports
+                    if not reports.get("ok"):
+                        raise RuntimeError(reports.get("output") or "历史报告生成失败")
+                    # 历史补齐只生成历史报告和邮件，不写入当前可执行组合或模拟委托。
+                    portfolio_refresh = {
+                        "ok": True,
+                        "created_at": dt.datetime.combine(report_date, dt.time(20, 30)).isoformat(timespec="seconds"),
+                        "scope": "all",
+                        "decisions": [],
+                        "algorithm_count": 0,
+                        "inserted_trades": 0,
+                        "historical_report_date": date_text,
+                        "skip_portfolio_recovery": True,
+                    }
+                    day_result["portfolio"] = portfolio_refresh
+                    _set_data_report_backfill_state(message=f"{index}/{total} 正在补发 {date_text} 的邮件")
+                    email = send_email_notification(
+                        ROOT,
+                        DB_PATH,
+                        session="evening",
+                        generated_reports=list(reports.get("reports") or []),
+                        portfolio_refresh=portfolio_refresh,
+                        force=True,
+                        ignore_schedule=True,
+                        batch_key=f"{date_text}@backfill",
+                    )
+                    day_result["email"] = email
+                    if not email.get("ok"):
+                        raise RuntimeError(email.get("message") or "历史邮件补发失败")
+                day_result["ok"] = True
+            except Exception as exc:
+                if isinstance(exc, InterruptedError) or _task_cancelled(task_id):
+                    raise InterruptedError("任务已被用户终止") from exc
+                day_result["error"] = f"{type(exc).__name__}: {exc}"
+                failed_days += 1
+            results.append(day_result)
+            _set_data_report_backfill_state(
+                results=list(results),
+                completed_days=index,
+                failed_days=failed_days,
+                percent=round(index / max(1, total) * 100, 1),
+                message=(
+                    f"{date_text} 补齐完成"
+                    if day_result["ok"]
+                    else f"{date_text} 补齐失败，已记录并继续下一天"
+                ),
+            )
+        completed_at = dt.datetime.now().isoformat(timespec="seconds")
+        output = (
+            "没有发现缺失的历史交易日。"
+            if not dates
+            else f"逐日补齐完成：共 {total} 天，成功 {total - failed_days} 天，失败 {failed_days} 天。"
+        )
+        _set_data_report_backfill_state(
+            running=False,
+            phase="failed" if failed_days else "complete",
+            message=output,
+            percent=100.0,
+            completed_at=completed_at,
+            current_date=None,
+            error=("部分日期补齐失败，请查看逐日结果" if failed_days else None),
+        )
+        record_task_event({
+            "action": "failed" if failed_days else "complete",
+            "task_id": task_id,
+            "label": COMMAND_LABELS["backfill_data_reports"],
+            "category": "data",
+            "source": "web",
+            "detail": output,
+            "duration_ms": int((dt.datetime.now() - started).total_seconds() * 1000),
+            "failure_step": "逐日补齐" if failed_days else "",
+            "error": "部分日期补齐失败" if failed_days else "",
+        })
+    except InterruptedError:
+        message = "历史数据报告补齐任务已由用户终止"
+        _set_data_report_backfill_state(
+            running=False, phase="terminated", message=message,
+            completed_at=dt.datetime.now().isoformat(timespec="seconds"),
+            current_date=None, error=None, results=list(results),
+        )
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        _set_data_report_backfill_state(
+            running=False,
+            phase="failed",
+            message="历史数据报告补齐任务异常中止",
+            completed_at=dt.datetime.now().isoformat(timespec="seconds"),
+            error=error,
+        )
+        record_task_event({
+            "action": "failed", "task_id": task_id,
+            "label": COMMAND_LABELS["backfill_data_reports"], "category": "data",
+            "source": "web", "failure_step": "逐日补齐调度", "error": error,
+        })
+    finally:
+        DATA_REPORT_BACKFILL_LOCK.release()
+
+
+def start_data_report_backfill(task_id: str = "", selected_dates: list[str] | None = None) -> dict:
+    if not DATA_REPORT_BACKFILL_LOCK.acquire(blocking=False):
+        return {"ok": False, "status": 409, "error": "一键补齐数据报告任务正在运行"}
+    selected_task_id = str(task_id or "").strip() or (
+        f"backfill-data-reports-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    )
+    missing_dates = missing_data_report_dates()
+    allowed = {day.isoformat() for day in missing_dates}
+    normalized_dates = list(dict.fromkeys(str(value).strip()[:10] for value in (selected_dates or []) if str(value).strip()[:10] in allowed))
+    if selected_dates and not normalized_dates:
+        DATA_REPORT_BACKFILL_LOCK.release()
+        return {"ok": False, "status": 400, "error": "所选日期均不在当前缺口列表中"}
+    thread = threading.Thread(
+        target=_run_data_report_backfill,
+        args=(selected_task_id, normalized_dates or None),
+        name="data-report-backfill",
+        daemon=True,
+    )
+    thread.start()
+    return {"ok": True, "status": 202, "task_id": selected_task_id, "message": "逐日补齐任务已启动"}
 
 
 def _scheduled_report_periods(trigger: str = "", schedule_key: str = "") -> tuple[str, ...]:
@@ -5478,18 +6030,27 @@ def execute_data_update(
                 "UPDATE data_update_runs SET status = 'running', started_at = ? WHERE run_id = ?",
                 (started_at, run_id),
             )
-        proc = selected_runner(
-            list(COMMANDS[command]),
-            cwd=str(selected_root),
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=7200,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        update_command = list(COMMANDS[command])
+        update_timeout = _data_update_config(selected_root).get(
+            "timeout_seconds", DATA_UPDATE_TIMEOUT_SECONDS
         )
-        output = str(proc.stdout or "")[-20000:]
-        ok = int(proc.returncode) == 0
-        error = None if ok else (output[-2000:] or f"return code {proc.returncode}")
+        if runner is None and selected_runner is ORIGINAL_SUBPROCESS_RUN:
+            return_code, output = _run_task_subprocess(
+                history_task_id, update_command, cwd=str(selected_root),
+                timeout=update_timeout, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                db_path=selected_db,
+            )
+        else:
+            proc = selected_runner(
+                update_command, cwd=str(selected_root), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                timeout=update_timeout, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+            return_code = int(proc.returncode)
+            output = str(proc.stdout or "")[-20000:]
+        output = str(output or "")[-20000:]
+        ok = return_code == 0
+        error = None if ok else (output[-2000:] or f"return code {return_code}")
         validation_update = None
         validation_error = None
         auto_reports = None
@@ -5508,6 +6069,8 @@ def execute_data_update(
                 and selected_db.resolve() == DB_PATH.resolve()
             )
             if production_incremental_update:
+                if _task_cancelled(history_task_id):
+                    raise InterruptedError("任务已被用户终止")
                 report_periods = _scheduled_report_periods(trigger, normalized_schedule_key or "")
                 report_period_text = "、".join(
                     REPORT_PERIOD_LABELS[period] for period in report_periods
@@ -5525,6 +6088,8 @@ def execute_data_update(
                     detail_prefix="检查并更新增量数据完成后自动执行",
                     periods=report_periods,
                 )
+                if _task_cancelled(history_task_id):
+                    raise InterruptedError("任务已被用户终止")
                 record_task_event({
                     "action": "step",
                     "task_id": history_task_id,
@@ -5540,6 +6105,8 @@ def execute_data_update(
                     source="scheduler" if str(trigger).startswith("scheduled@") else "web",
                     defer_window_end_date=defer_window_end_date,
                 )
+                if _task_cancelled(history_task_id):
+                    raise InterruptedError("任务已被用户终止")
                 validation_update = portfolio_refresh.get("validation_update")
                 validation_error = portfolio_refresh.get("validation_error") or None
                 if str(trigger).startswith("scheduled@"):
@@ -5581,7 +6148,7 @@ def execute_data_update(
                 UPDATE data_update_runs
                 SET completed_at = ?, status = ?, return_code = ?, output = ?, error = ?
                 WHERE run_id = ?
-            """, (completed_at, "complete" if ok else "failed", int(proc.returncode), output, error, run_id))
+            """, (completed_at, "complete" if ok else "failed", return_code, output, error, run_id))
         with DATA_UPDATE_STATE_LOCK:
             DATA_UPDATE_STATE.update({
                 "running": False,
@@ -5613,6 +6180,32 @@ def execute_data_update(
             "portfolio_refresh": portfolio_refresh,
             "auto_reports": auto_reports,
             "email_delivery": email_delivery,
+        }
+    except subprocess.TimeoutExpired as exc:
+        completed_at = dt.datetime.now().isoformat(timespec="seconds")
+        partial_output = str(exc.stdout or "")[-20000:]
+        error = (
+            f"数据更新超过 {max(1, int(update_timeout // 3600))} 小时，已终止本批任务。"
+            "通常是行情源响应缓慢或限流；已保留子进程最后输出，下一轮会按缓存状态继续。"
+        )
+        if partial_output:
+            error = f"{error}\n最后进度：\n{partial_output[-8000:]}"
+        with sqlite3.connect(selected_db, timeout=30) as conn:
+            conn.execute(
+                "UPDATE data_update_runs SET completed_at = ?, status = 'failed', return_code = 124, output = ?, error = ? WHERE run_id = ?",
+                (completed_at, partial_output, error, run_id),
+            )
+        with DATA_UPDATE_STATE_LOCK:
+            DATA_UPDATE_STATE.update({"running": False, "completed_at": completed_at, "last_error": error})
+        record_task_event({
+            "action": "failed", "task_id": history_task_id,
+            "label": COMMAND_LABELS.get(command, command), "category": "data",
+            "detail": error, "failure_step": "执行数据更新", "error": error,
+        }, selected_db)
+        return {
+            "ok": False, "output": error, "run_id": run_id, "command": command,
+            "trigger": trigger, "requested_at": requested_at,
+            "started_at": started_at, "completed_at": completed_at,
         }
     except Exception as exc:
         completed_at = dt.datetime.now().isoformat(timespec="seconds")
@@ -6908,6 +7501,7 @@ def status_payload() -> dict:
         # 页面每 10 秒轮询状态，因此磁盘报告更新后也会自动增量解析入库。
         "report_sync": report_sync,
         "data_update": data_update_status_payload(),
+        "data_report_backfill": data_report_backfill_status_payload(),
         "email_notifications": email_config_status(ROOT),
         "freshness": freshness_payload(),
         "task_history": task_history_payload(page=1, page_size=20),
@@ -6960,6 +7554,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/email/config":
             try:
                 self.send_json(email_config_status(ROOT))
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+        if path == "/api/data-report-backfill/status":
+            self.send_json(data_report_backfill_status_payload())
+            return
+        if path == "/api/data-report-backfill/preview":
+            try:
+                self.send_json(data_report_backfill_preview_payload())
             except Exception as exc:
                 self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
             return
@@ -7110,7 +7713,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": "unknown algorithm"}, status=400)
                 return
             try:
-                self.send_json(build_executable_portfolio(ROOT, DB_PATH, scope, algorithm))
+                # 组合裁决必须锚定股票和 ETF 共同覆盖的最新行情日；
+                # 凌晨跨日时不能把“今天”当成已有收盘数据。
+                business_date = latest_common_market_date(
+                    DB_PATH,
+                    ROOT,
+                    fallback=dt.date.today(),
+                )
+                self.send_json(build_executable_portfolio(
+                    ROOT,
+                    DB_PATH,
+                    scope,
+                    algorithm,
+                    as_of_date=business_date,
+                ))
             except Exception as exc:
                 self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
             return
@@ -7310,6 +7926,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
             return
 
+        if path == "/api/data-report-backfill/start":
+            result = start_data_report_backfill(
+                str(payload.get("task_id") or "") if isinstance(payload, dict) else "",
+                payload.get("selected_dates") if isinstance(payload, dict) and isinstance(payload.get("selected_dates"), list) else None,
+            )
+            status = int(result.pop("status", 202 if result.get("ok") else 400))
+            self.send_json(result, status=status)
+            return
+
+
         if path == "/api/algorithm-guides/save":
             try:
                 result = save_algorithm_guide(
@@ -7331,6 +7957,16 @@ class Handler(BaseHTTPRequestHandler):
                 result = delete_task_history(
                     task_ids if isinstance(task_ids, list) else [],
                     delete_all=delete_all,
+                )
+                self.send_json(result, status=200 if result.get("ok") else int(result.get("status") or 500))
+            except Exception as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
+            return
+
+        if path == "/api/task-history/terminate":
+            try:
+                result = terminate_task(
+                    str(payload.get("task_id") or "") if isinstance(payload, dict) else ""
                 )
                 self.send_json(result, status=200 if result.get("ok") else int(result.get("status") or 500))
             except Exception as exc:
@@ -7631,6 +8267,13 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         command = payload.get("command")
+        if command == "backfill_data_reports":
+            result = start_data_report_backfill(
+                str(payload.get("task_id") or "") if isinstance(payload, dict) else ""
+            )
+            status = int(result.pop("status", 202 if result.get("ok") else 400))
+            self.send_json(result, status=status)
+            return
         if command == "run_all_reports":
             task_id = str(payload.get("task_id") or "").strip() or f"server-{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
             result = generate_all_reports(task_id=task_id, source="web")
@@ -7710,21 +8353,10 @@ class Handler(BaseHTTPRequestHandler):
             "current_step": "执行报告生成脚本" if command in REPORT_COMMANDS else "执行系统测试脚本",
         })
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(ROOT),
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=1800,
+            return_code, output = _run_task_subprocess(
+                task_id, cmd, cwd=str(ROOT), timeout=1800,
                 env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
             )
-            return_code = int(proc.returncode)
-            output = str(proc.stdout or "")[-12000:]
-        except subprocess.TimeoutExpired as exc:
-            return_code = 124
-            output = str(exc.stdout or "")[-12000:]
-            output = f"{output}\n{task_label}运行超过30分钟，已终止并记录失败。".strip()
         except Exception as exc:
             return_code = 1
             output = f"{task_label}启动失败：{type(exc).__name__}: {exc}"

@@ -11,16 +11,16 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if not exist ".venv-windows\Scripts\python.exe" (
+if not exist "lianghua-env\Scripts\python.exe" (
   echo 正在创建 Windows 专用虚拟环境...
-  py -3 -m venv .venv-windows
+  py -3 -m venv lianghua-env
   if errorlevel 1 goto :failed
 )
 
 echo 正在安装纯 CPU 依赖，这一步可能需要几分钟...
-.venv-windows\Scripts\python.exe -m pip install --upgrade pip setuptools wheel
+lianghua-env\Scripts\python.exe -m pip install --upgrade pip setuptools wheel
 if errorlevel 1 goto :failed
-.venv-windows\Scripts\python.exe -m pip install -e . pytest vnpy==4.4.0 vnpy_okx==2026.6.10
+lianghua-env\Scripts\python.exe -m pip install -e . pytest vnpy==4.4.0 vnpy_okx==2026.6.10
 if errorlevel 1 goto :failed
 
 echo.

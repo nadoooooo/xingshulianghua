@@ -1331,14 +1331,78 @@ def run_incremental_data_update(ak, *, now: dt.datetime | None = None) -> dict:
     }
 
 
+def run_target_date_data_update(ak, target_date: dt.date) -> dict:
+    """按指定历史交易日独立补齐日线、辅助数据并同步数据库。"""
+    target_now = dt.datetime.combine(target_date, dt.time(20, 30))
+    app = QuantApp(report_date=target_date)
+    app.akshare_client = ak
+    incremental = run_incremental_history_and_aux(
+        include_aux=True,
+        target_trade_date=target_date,
+        now=target_now,
+        app=app,
+    )
+    changed_symbols = {
+        asset_type: list(incremental.get("history", {}).get(asset_type, {}).get("changed_symbols") or [])
+        for asset_type in ("stock", "etf")
+    }
+    changed_tables = {
+        key
+        for key, item in (incremental.get("auxiliary", {}).get("components") or {}).items()
+        if key in {"lhb", "margin", "announcements", "northbound"}
+        and str(item.get("status") or "") == "updated"
+        and int(item.get("rows_received") or 0) > 0
+    }
+    counts = sync_database(
+        changed_symbols,
+        incremental.get("universes") or {"stock": [], "etf": []},
+        changed_tables=changed_tables,
+    )
+    errors = list(incremental.get("errors") or [])
+    for asset_type in ("stock", "etf"):
+        failed = int(incremental.get("history", {}).get(asset_type, {}).get("failed") or 0)
+        if failed:
+            errors.append(f"{asset_type} 历史增量失败 {failed} 个")
+    result = {
+        "ok": not errors,
+        "target_trade_date": target_date.isoformat(),
+        "errors": errors,
+        "incremental": incremental,
+        "database_counts": counts,
+    }
+    write_json(
+        ROOT / "data" / "runtime" / f"backfill_data_{target_date.isoformat()}.json",
+        result,
+    )
+    return result
+
+
 if __name__ == "__main__":
+    import argparse
     import akshare as ak
+
+    parser = argparse.ArgumentParser(description="检查并补齐量化系统本地数据")
+    parser.add_argument("--target-date", default="", help="仅补齐指定历史交易日，格式 YYYY-MM-DD")
+    args = parser.parse_args()
+    target_date = parse_date_value(args.target_date)
+    if args.target_date and target_date is None:
+        parser.error("--target-date 必须使用 YYYY-MM-DD 格式")
 
     with nonblocking_process_lock(ROOT / "data" / "runtime" / "data_update.lock") as acquired:
         if not acquired:
             print("incremental_update_skipped=another_update_process_running")
             raise SystemExit(0)
-        result = run_incremental_data_update(ak)
+        result = (
+            run_target_date_data_update(ak, target_date)
+            if target_date is not None
+            else run_incremental_data_update(ak)
+        )
+    if target_date is not None:
+        print(f"target_trade_date={result['target_trade_date']}")
+        print(f"backfill_ok={str(bool(result.get('ok'))).lower()}")
+        for error in result.get("errors") or []:
+            print(f"incremental_update_error={error}")
+        raise SystemExit(0 if result.get("ok") else 1)
     print(f"target_trade_date={result['target_trade_date']}")
     for asset_type in ("stock", "etf"):
         item = result["incremental"]["incremental_summary"].get(f"{asset_type}_history", {})

@@ -32,7 +32,8 @@ aux_retry_cooldown_minutes: 30 # 辅助数据接口失败后的冷却分钟数�
 fundamental_retry_cooldown_minutes: 30 # 基本面报告期接口失败后的冷却分钟数。
 calendar_retry_cooldown_minutes: 30 # 交易日历接口失败后的冷却分钟数。
 snapshot_retry_cooldown_minutes: 30 # 全市场快照接口失败后的冷却分钟数。
-data_update_workers: 4          # 批量更新个股/ETF历史行情的并发线程数；降低并发可避免免费接口限流和原生依赖崩溃。
+data_update_workers: 4          # 批量更新个股/ETF历史行情的并发线程数；备用源另有4路并发上限，避免免费接口限流。
+data_update_timeout_hours: 1.5  # 单批数据更新最长运行小时数；超时会保存最后进度并按缓存状态下次续跑。
 report_prepare_workers: 12      # 一键生成所有报告时，并发预读本地历史数据并计算公共技术指标。
 report_generation_workers: 3    # 报告生成按算法并行；3个算法同时计算，各算法内部按日报/周报/月报顺序执行。
 report_generation_retries: 2    # 单份报告生成失败后的重试次数；只重试异常，不用旧报告冒充新报告。
@@ -67,7 +68,7 @@ email_notifications:             # 邮件通知公开配置；授权码单独保
   username: ""                   # 发件邮箱地址；前端可修改。
   from: ""                       # 留空则使用发件邮箱。
   recipients: []                 # 收件邮箱列表；前端支持逗号或分号分隔。
-  cc: []                          # 抄送邮箱列表，可留空。
-  attach_reports: true            # 是否把本批 Markdown 报告作为附件发送。
-  send_noon: false                # 已停用午间邮件，保留字段以兼容旧配置。
-  send_evening: true              # 是否发送晚间日报、周报、月报和执行计划。
+  cc: []                         # 抄送邮箱列表，可留空。
+  attach_reports: true           # 是否把本批 Markdown 报告作为附件发送。
+  send_noon: false               # 已停用午间邮件，保留字段以兼容旧配置。
+  send_evening: true             # 是否发送晚间日报、周报、月报和执行计划。
